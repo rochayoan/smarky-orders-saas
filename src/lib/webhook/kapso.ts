@@ -1,0 +1,382 @@
+import { verifyHmacSha256 } from '@/lib/security/compare';
+import { normalizePhone } from '@/lib/phone';
+import { extractMessageContext, isBatchedPayload, parseNfmReply } from '@/lib/flow/nfm';
+import { parseLocationMessage } from '@/lib/flow/location-message';
+import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
+import type { EnsureLocationResult } from '@/lib/orders/location';
+import type { AttachLocationInput, AttachLocationResult } from '@/lib/orders/attach-location';
+
+/**
+ * Webhook de Kapso — seguridad, idempotencia y procesamiento de `nfm_reply`
+ * y `location` (Fases 3.1 + 3.2 + 3.3A/B). Módulo puro (sin `server-only`): el
+ * acceso a datos y la lógica de negocio se inyectan para probar sin base de datos.
+ *
+ * Fuera de alcance aquí: mensaje final "ubicación recibida", Kapso Function,
+ * flow.json, Workflow.
+ */
+
+export const KAPSO_SUPPORTED_EVENT = 'whatsapp.message.received';
+export const KAPSO_PAYLOAD_VERSION = 'v2';
+
+export interface WebhookHeaders {
+  signature: string | null;
+  version: string | null;
+  event: string | null;
+  idempotencyKey: string | null;
+}
+
+export interface InsertProcessingInput {
+  event_id: string;
+  event_name: string;
+  message_id: string | null;
+  payload: unknown;
+}
+
+export type WebhookEventStatus = 'received' | 'processing' | 'processed' | 'failed';
+
+export interface WebhookEventStore {
+  findByKey(key: string): Promise<{ id: string; status: WebhookEventStatus } | null>;
+  insertProcessing(
+    input: InsertProcessingInput,
+  ): Promise<{ id: string } | { duplicate: true }>;
+  claimFailedForRetry(id: string): Promise<boolean>;
+  markProcessed(id: string): Promise<void>;
+  markFailed(id: string, errorMessage: string): Promise<void>;
+}
+
+/** Confirmador de pedidos inyectado (la implementación real usa Supabase). */
+export type ConfirmOrder = (input: ConfirmOrderInput) => Promise<ConfirmOrderResult>;
+
+/** Solicitud de ubicación inyectada (la implementación real usa Supabase + Kapso). */
+export type EnsureLocationRequest = (orderId: string) => Promise<EnsureLocationResult>;
+
+/** Asociación de ubicación entrante inyectada (la implementación real usa Supabase). */
+export type AttachOrderLocation = (input: AttachLocationInput) => Promise<AttachLocationResult>;
+
+/**
+ * Fallo real al enviar la solicitud de ubicación: el caller marca el evento
+ * `failed` (reintentable) y responde 500. El mensaje solo lleva el código de
+ * error tipado (nunca teléfono, API keys ni bodies).
+ */
+export class LocationRequestError extends Error {
+  constructor(code: string) {
+    super(`location_request_failed:${code}`);
+    this.name = 'LocationRequestError';
+  }
+}
+
+/**
+ * `attachLocation` devolvió `concurrent_update`: la carrera de guardado no
+ * terminó en un estado estable (ni ganó esta ejecución ni se observó una
+ * ubicación ya adjuntada al releer). Se trata como fallo TRANSITORIO, no
+ * determinista: el caller marca el evento `failed` (reintentable vía el mismo
+ * mecanismo failed → processing ya implementado) y responde 500. El mensaje no
+ * lleva coordenadas ni datos sensibles.
+ */
+export class LocationAttachRetryError extends Error {
+  constructor() {
+    super('location_attach_failed:concurrent_update');
+    this.name = 'LocationAttachRetryError';
+  }
+}
+
+export interface WebhookResult {
+  status: number;
+  body: Record<string, unknown>;
+  outcome:
+    | 'invalid_signature'
+    | 'unsupported_version'
+    | 'unsupported_batch'
+    | 'ignored'
+    | 'missing_idempotency_key'
+    | 'duplicate'
+    | 'in_progress'
+    | 'processed'
+    | 'failed';
+}
+
+export interface HandleKapsoWebhookParams {
+  rawBody: string;
+  headers: WebhookHeaders;
+  secret: string;
+  store: WebhookEventStore;
+  confirmOrder: ConfirmOrder;
+  ensureLocationRequest: EnsureLocationRequest;
+  attachOrderLocation: AttachOrderLocation;
+}
+
+const DUPLICATE: WebhookResult = {
+  status: 200,
+  body: { ok: true, duplicate: true },
+  outcome: 'duplicate',
+};
+
+const IN_PROGRESS: WebhookResult = {
+  status: 200,
+  body: { ok: true, in_progress: true },
+  outcome: 'in_progress',
+};
+
+function tryParseJson(raw: string): unknown {
+  try {
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Cuerpo de respuesta operativa temporal (no se envían mensajes por Kapso aún). */
+function confirmationBody(confirm: ConfirmOrderResult): Record<string, unknown> {
+  switch (confirm.result) {
+    case 'confirmed':
+    case 'already_confirmed':
+      return {
+        ok: true,
+        handled: 'nfm_reply',
+        order_id: confirm.order.id,
+        order_number: confirm.order.order_number,
+        status: confirm.order.status,
+        result: confirm.result,
+      };
+    case 'already_confirmed_by_another_message':
+      return {
+        ok: true,
+        handled: 'nfm_reply',
+        order_id: confirm.order.id,
+        order_number: confirm.order.order_number,
+        status: confirm.order.status,
+        result: 'conflict',
+      };
+    case 'conflict':
+      return { ok: true, handled: 'nfm_reply', result: 'conflict' };
+    // Rechazos deterministas (no reintentar): se marcan processed, no failed.
+    case 'not_found':
+    case 'flow_token_mismatch':
+    case 'phone_mismatch':
+    case 'empty_order':
+      return { ok: false, handled: 'nfm_reply', result: 'rejected', reason: confirm.result };
+  }
+}
+
+/**
+ * Cuerpo de respuesta para la asociación de ubicación (sin coordenadas/teléfono).
+ *
+ * `concurrent_update` queda EXCLUIDO del tipo: es un fallo transitorio y se
+ * lanza como `LocationAttachRetryError` antes de llegar aquí (ver
+ * `processMessage`), nunca se mapea a una respuesta 200.
+ */
+function locationBody(
+  attach: Exclude<AttachLocationResult, { result: 'concurrent_update' }>,
+): Record<string, unknown> {
+  switch (attach.result) {
+    case 'attached':
+    case 'already_attached':
+      return {
+        ok: true,
+        handled: 'location',
+        order_id: attach.order.id,
+        order_number: attach.order.order_number,
+        status: attach.order.status,
+        result: attach.result,
+      };
+    case 'location_conflict':
+      return { ok: true, handled: 'location', result: 'conflict' };
+    // Rechazos deterministas (no reintentar): se marcan processed, no failed.
+    case 'not_found':
+    case 'phone_mismatch':
+    case 'invalid_status':
+      return { ok: false, handled: 'location', result: 'rejected', reason: attach.result };
+  }
+}
+
+/**
+ * Procesa el mensaje recibido. Devuelve el body a responder. Lanza solo ante
+ * fallos reales (confirmador, envío de solicitud de ubicación o asociación de
+ * ubicación) → el caller marca el evento `failed` (reintentable).
+ */
+async function processMessage(
+  message: Record<string, unknown> | undefined,
+  conversationPhone: string | null,
+  from: string | null,
+  confirmOrder: ConfirmOrder,
+  ensureLocationRequest: EnsureLocationRequest,
+  attachOrderLocation: AttachOrderLocation,
+): Promise<Record<string, unknown>> {
+  // Ubicación entrante (Fase 3.3B): se comprueba antes que nfm_reply porque
+  // `location` no es un mensaje `interactive`.
+  if (message?.type === 'location') {
+    const parsedLocation = parseLocationMessage(message);
+    if (!parsedLocation.ok) {
+      // 'not_location' no debería ocurrir aquí (ya filtramos por type), pero se
+      // trata igual que un payload inválido: no reintentar.
+      return { ok: false, handled: 'location', result: 'invalid', reason: parsedLocation.reason };
+    }
+
+    const phoneDigits = normalizePhone(conversationPhone ?? from ?? '');
+    const attach = await attachOrderLocation({
+      contextId: parsedLocation.data.contextId,
+      customerPhoneDigits: phoneDigits,
+      latitude: parsedLocation.data.latitude,
+      longitude: parsedLocation.data.longitude,
+      address: parsedLocation.data.address ?? null,
+      name: parsedLocation.data.name ?? null,
+    });
+
+    if (attach.result === 'concurrent_update') {
+      // Fallo transitorio: el evento queda failed y puede reclamarse de nuevo.
+      throw new LocationAttachRetryError();
+    }
+
+    return locationBody(attach);
+  }
+
+  const parsed = parseNfmReply(message);
+
+  if (!parsed.ok) {
+    if (parsed.reason === 'not_nfm') {
+      // Tipos de mensaje aún no soportados: procesados e ignorados.
+      return { ok: true, handled: 'ignored', result: 'ignored' };
+    }
+    // missing / invalid_json / invalid_shape: payload inválido, no reintentar.
+    return { ok: false, handled: 'nfm_reply', result: 'invalid', reason: parsed.reason };
+  }
+
+  const messageId = typeof message?.id === 'string' ? message.id : null;
+  if (!messageId) {
+    return { ok: false, handled: 'nfm_reply', result: 'invalid', reason: 'missing_message_id' };
+  }
+
+  const phoneDigits = normalizePhone(conversationPhone ?? from ?? '');
+  const confirm = await confirmOrder({
+    orderDraftId: parsed.data.order_draft_id,
+    flowToken: parsed.data.flow_token,
+    customerPhoneDigits: phoneDigits,
+    sourceMessageId: messageId,
+  });
+
+  const body = confirmationBody(confirm);
+
+  // Fase 3.3A: solicitud de ubicación para delivery. Se decide SOLO por el
+  // estado guardado del pedido (awaiting_location), nunca por datos del Flow.
+  const needsLocation =
+    (confirm.result === 'confirmed' || confirm.result === 'already_confirmed') &&
+    confirm.order.status === 'awaiting_location';
+
+  if (needsLocation) {
+    const loc = await ensureLocationRequest(confirm.order.id);
+
+    if (loc.result === 'send_failed') {
+      // Sin wamid inventado; el pedido queda awaiting_location y el evento
+      // quedará failed para reintentar el envío.
+      throw new LocationRequestError(loc.error);
+    }
+    if (loc.result === 'requested') {
+      return { ...body, result: 'location_requested' };
+    }
+    if (loc.result === 'already_requested') {
+      // Idempotente: no se volvió a llamar a Kapso. Si esta ejecución fue la que
+      // confirmó, reporta location_requested; si fue un reproceso, mantiene
+      // already_confirmed con el mismo estado del pedido.
+      return confirm.result === 'confirmed' ? { ...body, result: 'location_requested' } : body;
+    }
+    // 'not_applicable': el estado cambió entremedio; responder lo confirmado.
+  }
+
+  return body;
+}
+
+/**
+ * Valida y registra un webhook de Kapso; si es `nfm_reply`, confirma el pedido.
+ */
+export async function handleKapsoWebhook(
+  params: HandleKapsoWebhookParams,
+): Promise<WebhookResult> {
+  const { rawBody, headers, secret, store, confirmOrder, ensureLocationRequest, attachOrderLocation } =
+    params;
+
+  // 1. Firma HMAC SHA-256 sobre el body crudo (comparación en tiempo constante).
+  if (!secret || !verifyHmacSha256(rawBody, headers.signature ?? '', secret)) {
+    return { status: 401, body: { error: 'invalid_signature' }, outcome: 'invalid_signature' };
+  }
+
+  // 2. Versión del payload.
+  if (headers.version !== KAPSO_PAYLOAD_VERSION) {
+    return {
+      status: 400,
+      body: { error: 'unsupported_version' },
+      outcome: 'unsupported_version',
+    };
+  }
+
+  const payload = tryParseJson(rawBody);
+
+  // 3. Batch (buffering activado) = mala configuración. No lo procesamos; se
+  // responde 422 para que la entrega falle visiblemente en Kapso (no silencioso).
+  if (isBatchedPayload(payload)) {
+    return {
+      status: 422,
+      body: { ok: false, error: 'unsupported_batch' },
+      outcome: 'unsupported_batch',
+    };
+  }
+
+  // 4. Solo procesamos whatsapp.message.received; el resto se ignora con 200.
+  if (headers.event !== KAPSO_SUPPORTED_EVENT) {
+    return { status: 200, body: { ok: true, ignored: true }, outcome: 'ignored' };
+  }
+
+  // 5. Idempotency key obligatorio.
+  const key = headers.idempotencyKey ?? '';
+  if (!key) {
+    return {
+      status: 400,
+      body: { error: 'missing_idempotency_key' },
+      outcome: 'missing_idempotency_key',
+    };
+  }
+
+  // Contexto del mensaje (payload V2 canónico en la raíz).
+  const ctx = extractMessageContext(payload);
+
+  // 6. Idempotencia por estado.
+  const existing = await store.findByKey(key);
+  let rowId: string;
+
+  if (existing) {
+    if (existing.status === 'processed') return DUPLICATE;
+    if (existing.status === 'failed') {
+      const claimed = await store.claimFailedForRetry(existing.id);
+      if (!claimed) return IN_PROGRESS;
+      rowId = existing.id;
+    } else {
+      return IN_PROGRESS; // 'processing' / 'received'
+    }
+  } else {
+    const inserted = await store.insertProcessing({
+      event_id: key,
+      event_name: headers.event,
+      message_id: ctx.messageId,
+      payload,
+    });
+    if ('duplicate' in inserted) return IN_PROGRESS;
+    rowId = inserted.id;
+  }
+
+  // 7. Procesamiento -> processed | failed.
+  try {
+    const body = await processMessage(
+      ctx.message,
+      ctx.conversationPhone,
+      ctx.from,
+      confirmOrder,
+      ensureLocationRequest,
+      attachOrderLocation,
+    );
+    await store.markProcessed(rowId);
+    return { status: 200, body, outcome: 'processed' };
+  } catch (error) {
+    // Solo fallos reales de procesamiento/infra vuelven a `failed` (reintentable).
+    await store.markFailed(rowId, error instanceof Error ? error.message : 'unknown');
+    return { status: 500, body: { error: 'internal_error' }, outcome: 'failed' };
+  }
+}

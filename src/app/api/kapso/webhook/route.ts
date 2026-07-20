@@ -1,0 +1,142 @@
+import { NextResponse } from 'next/server';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { getServerEnv } from '@/lib/env/env';
+import { getSupabaseAdmin } from '@/lib/supabase/server';
+import { log } from '@/lib/log';
+import {
+  attachLocationForOrder,
+  confirmDraftOrder,
+  ensureLocationRequestForOrder,
+} from '@/lib/orders/service';
+import {
+  handleKapsoWebhook,
+  type InsertProcessingInput,
+  type WebhookEventStatus,
+  type WebhookEventStore,
+} from '@/lib/webhook/kapso';
+
+// Requiere APIs de Node (crypto, service_role) — no Edge. Siempre dinámico.
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/** Código Postgres de violación de unicidad. */
+const UNIQUE_VIOLATION = '23505';
+
+/** Store de `webhook_events` respaldado por Supabase (service_role). */
+function createSupabaseWebhookStore(supabase: SupabaseClient): WebhookEventStore {
+  return {
+    async findByKey(key: string) {
+      const { data, error } = await supabase
+        .from('webhook_events')
+        .select('id, status')
+        .eq('event_id', key)
+        .maybeSingle();
+      if (error) throw new Error(`webhook.findByKey: ${error.message}`);
+      if (!data) return null;
+      return { id: data.id as string, status: data.status as WebhookEventStatus };
+    },
+
+    async claimFailedForRetry(id: string): Promise<boolean> {
+      // Transición atómica failed -> processing: el WHERE status='failed' hace
+      // que solo una ejecución concurrente actualice la fila.
+      const { data, error } = await supabase
+        .from('webhook_events')
+        .update({ status: 'processing', error_message: null })
+        .eq('id', id)
+        .eq('status', 'failed')
+        .select('id');
+      if (error) throw new Error(`webhook.claimFailedForRetry: ${error.message}`);
+      return (data?.length ?? 0) > 0;
+    },
+
+    async insertProcessing(input: InsertProcessingInput) {
+      const { data, error } = await supabase
+        .from('webhook_events')
+        .insert({
+          event_id: input.event_id,
+          event_name: input.event_name,
+          message_id: input.message_id,
+          payload: input.payload as never,
+          status: 'processing',
+        })
+        .select('id')
+        .single();
+
+      if (error) {
+        if (error.code === UNIQUE_VIOLATION) return { duplicate: true as const };
+        throw new Error(`webhook.insertProcessing: ${error.message}`);
+      }
+      return { id: data.id as string };
+    },
+
+    async markProcessed(id: string): Promise<void> {
+      const { error } = await supabase
+        .from('webhook_events')
+        .update({ status: 'processed', processed_at: new Date().toISOString() })
+        .eq('id', id);
+      if (error) throw new Error(`webhook.markProcessed: ${error.message}`);
+    },
+
+    async markFailed(id: string, errorMessage: string): Promise<void> {
+      const { error } = await supabase
+        .from('webhook_events')
+        .update({ status: 'failed', error_message: errorMessage })
+        .eq('id', id);
+      if (error) throw new Error(`webhook.markFailed: ${error.message}`);
+    },
+  };
+}
+
+/**
+ * POST /api/kapso/webhook — base segura (Fase 3.1).
+ *
+ * Valida firma HMAC sobre el body crudo, versión y evento; registra el evento en
+ * `webhook_events` con idempotencia. Sin procesamiento de negocio todavía.
+ */
+export async function POST(request: Request): Promise<Response> {
+  const env = getServerEnv();
+
+  // El body crudo es necesario para validar el HMAC de la firma.
+  const rawBody = await request.text();
+
+  const headers = {
+    signature: request.headers.get('x-webhook-signature'),
+    version: request.headers.get('x-webhook-payload-version'),
+    event: request.headers.get('x-webhook-event'),
+    idempotencyKey: request.headers.get('x-idempotency-key'),
+  };
+
+  try {
+    const result = await handleKapsoWebhook({
+      rawBody,
+      headers,
+      secret: env.KAPSO_WEBHOOK_SECRET ?? '',
+      store: createSupabaseWebhookStore(getSupabaseAdmin()),
+      confirmOrder: confirmDraftOrder,
+      ensureLocationRequest: ensureLocationRequestForOrder,
+      attachOrderLocation: attachLocationForOrder,
+    });
+
+    // Logs estructurados sin secretos (nunca firma, secreto ni payload completo).
+    const logFields = { event: headers.event, outcome: result.outcome };
+    if (result.outcome === 'unsupported_batch') {
+      // Mala configuración: el webhook de Kapso debe estar SIN buffering.
+      log.warn('webhook_unsupported_batch', {
+        ...logFields,
+        hint: 'configure_kapso_webhook_without_buffering',
+      });
+    } else if (result.outcome === 'invalid_signature') {
+      log.warn('webhook_rejected', logFields);
+    } else {
+      log.info('webhook_handled', logFields);
+    }
+
+    return NextResponse.json(result.body, { status: result.status });
+  } catch (error) {
+    log.error('webhook_unhandled_error', {
+      event: headers.event,
+      reason: error instanceof Error ? error.message : 'unknown',
+    });
+    return NextResponse.json({ error: 'internal_error' }, { status: 500 });
+  }
+}
