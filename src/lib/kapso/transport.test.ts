@@ -1,6 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { createKapsoTransport } from './transport';
-import { LOCATION_REQUEST_BODY_TEXT } from './messages';
+import {
+  LOCATION_REQUEST_BODY_TEXT,
+  MENU_CTA_BODY_TEXT,
+  MENU_CTA_BUTTON_TEXT,
+  MENU_URL,
+} from './messages';
 
 // URL base oficial confirmada por la documentación de Kapso (client.ts la usa
 // como default; aquí se inyecta explícitamente para no depender del env).
@@ -138,5 +143,100 @@ describe('createKapsoTransport.sendLocationRequest', () => {
     const client = createKapsoTransport({ ...CONFIG, fetchImpl: failingFetch });
     const res = await client.sendLocationRequest('59170000001');
     expect(res).toEqual({ ok: false, error: 'network_error' });
+  });
+});
+
+describe('createKapsoTransport.sendMenuCtaUrl (Fase 5.2A)', () => {
+  it('envía el CTA URL con el botón "Ver menú" y la URL de la tienda', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.CTA_1' }] }, captured),
+    });
+
+    const res = await client.sendMenuCtaUrl('59170000001');
+    expect(res).toEqual({ ok: true, wamid: 'wamid.CTA_1' });
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0].method).toBe('POST');
+    expect(captured[0].headers['x-api-key']).toBe('test-api-key');
+    expect(captured[0].body).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '59170000001',
+      type: 'interactive',
+      interactive: {
+        type: 'cta_url',
+        body: { text: MENU_CTA_BODY_TEXT },
+        action: {
+          name: 'cta_url',
+          parameters: { display_text: MENU_CTA_BUTTON_TEXT, url: MENU_URL },
+        },
+      },
+    });
+  });
+
+  it('los textos son EXACTAMENTE los pedidos', () => {
+    expect(MENU_CTA_BODY_TEXT).toBe('🍔 Mira nuestro menú, elige tus productos y arma tu pedido.');
+    expect(MENU_CTA_BUTTON_TEXT).toBe('Ver menú');
+    expect(MENU_URL).toBe('https://la-fija-orders.vercel.app/menu');
+  });
+
+  it('usa el phone_number_id indicado en la ruta (no el del entorno)', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.CTA_2' }] }, captured),
+    });
+
+    await client.sendMenuCtaUrl('59170000001', { phoneNumberId: 'pnid-evento' });
+    expect(captured[0].url).toBe(
+      'https://api.kapso.ai/meta/whatsapp/v24.0/pnid-evento/messages',
+    );
+  });
+
+  it('sin phone_number_id explícito usa el del entorno', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.CTA_3' }] }, captured),
+    });
+
+    await client.sendMenuCtaUrl('59170000001', { phoneNumberId: null });
+    expect(captured[0].url).toBe('https://api.kapso.ai/meta/whatsapp/v24.0/pnid-1/messages');
+  });
+
+  it('normaliza el teléfono destinatario', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.CTA_4' }] }, captured),
+    });
+
+    await client.sendMenuCtaUrl('+591 7000-0001');
+    expect((captured[0].body as { to: string }).to).toBe('59170000001');
+  });
+
+  it('propaga los errores tipados igual que el envío de ubicación', async () => {
+    const captured: Captured[] = [];
+    const noPhone = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
+    });
+    expect(await noPhone.sendMenuCtaUrl('')).toEqual({ ok: false, error: 'invalid_phone' });
+    expect(captured).toHaveLength(0);
+
+    const httpError = createKapsoTransport({ ...CONFIG, fetchImpl: fakeFetch(500, {}) });
+    expect(await httpError.sendMenuCtaUrl('59170000001')).toEqual({
+      ok: false,
+      error: 'http_error',
+      status: 500,
+    });
+
+    const badShape = createKapsoTransport({ ...CONFIG, fetchImpl: fakeFetch(200, { messages: [] }) });
+    expect(await badShape.sendMenuCtaUrl('59170000001')).toEqual({
+      ok: false,
+      error: 'invalid_response',
+    });
   });
 });

@@ -8,6 +8,7 @@ import {
   confirmDraftOrder,
   ensureLocationRequestForOrder,
 } from '@/lib/orders/service';
+import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import {
   handleKapsoWebhook,
   type InsertProcessingInput,
@@ -115,6 +116,7 @@ export async function POST(request: Request): Promise<Response> {
       confirmOrder: confirmDraftOrder,
       ensureLocationRequest: ensureLocationRequestForOrder,
       attachOrderLocation: attachLocationForOrder,
+      sendMenuCta: sendMenuCtaMessage,
     });
 
     // Logs estructurados sin secretos (nunca firma, secreto ni payload completo).
@@ -127,6 +129,10 @@ export async function POST(request: Request): Promise<Response> {
       });
     } else if (result.outcome === 'invalid_signature') {
       log.warn('webhook_rejected', logFields);
+    } else if (result.body.handled === 'menu_cta' && result.body.result === 'sent') {
+      // Fase 5.2A. Sin teléfono (ni siquiera enmascarado) ni URL de la API:
+      // el wamid del CTA no se persiste porque no hay pedido al que asociarlo.
+      log.info('menu_cta_sent', logFields);
     } else {
       log.info('webhook_handled', logFields);
     }

@@ -8,9 +8,12 @@ import {
   type ConfirmOrder,
   type EnsureLocationRequest,
   type InsertProcessingInput,
+  type SendMenuCta,
+  type SendMenuCtaInput,
   type WebhookEventStatus,
   type WebhookEventStore,
 } from './kapso';
+import { MENU_TRIGGER_TEXT } from './menu-trigger';
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
 import type { EnsureLocationResult } from '@/lib/orders/location';
 import type { AttachLocationInput, AttachLocationResult } from '@/lib/orders/attach-location';
@@ -109,8 +112,16 @@ const CONFIRMED_PICKUP: ConfirmOrderResult = {
 
 // ── Construcción de payloads/headers ──────────────────────────────────────
 
-function messageBody(message: unknown, conversationPhone = '59170000000') {
-  return JSON.stringify({ message, conversation: { phone_number: conversationPhone } });
+function messageBody(
+  message: unknown,
+  conversationPhone = '59170000000',
+  phoneNumberId?: string,
+) {
+  return JSON.stringify({
+    message,
+    conversation: { phone_number: conversationPhone },
+    ...(phoneNumberId === undefined ? {} : { phone_number_id: phoneNumberId }),
+  });
 }
 
 function nfmKapsoMessage() {
@@ -136,6 +147,11 @@ function headers(rawBody: string, overrides: Partial<Record<string, string | nul
 const NOOP_ENSURE: EnsureLocationRequest = async () => ({ result: 'not_applicable' });
 const NOOP_ATTACH: AttachOrderLocation = async () => ({ result: 'not_found' });
 
+/** Envío de CTA que falla el test si se invoca sin querer. */
+const NEVER_SEND_CTA: SendMenuCta = async () => {
+  throw new Error('sendMenuCta no debía llamarse');
+};
+
 function call(
   store: WebhookEventStore,
   confirmOrder: ConfirmOrder,
@@ -143,6 +159,7 @@ function call(
   hdrs = headers(rawBody),
   ensureLocationRequest: EnsureLocationRequest = NOOP_ENSURE,
   attachOrderLocation: AttachOrderLocation = NOOP_ATTACH,
+  sendMenuCta: SendMenuCta = NEVER_SEND_CTA,
 ) {
   return handleKapsoWebhook({
     rawBody,
@@ -152,6 +169,7 @@ function call(
     confirmOrder,
     ensureLocationRequest,
     attachOrderLocation,
+    sendMenuCta,
   });
 }
 
@@ -759,5 +777,256 @@ describe('handleKapsoWebhook — mensaje entrante location (3.3B)', () => {
     const attach = fakeAttach(ATTACHED_RESULT);
     await call(store, NOOP_CONFIRM, raw, headers(raw), NOOP_ENSURE, attach.fn);
     expect(store.lastInsert?.message_id).toBe('wamid.LOC_MSG_1');
+  });
+});
+
+// ── Fase 5.2A — CTA "Ver menú" ────────────────────────────────────────────
+
+const CUSTOMER_PHONE = '59171112222';
+
+function textMessage(body: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'wamid.TEXT_1',
+    type: 'text',
+    from: CUSTOMER_PHONE,
+    text: { body },
+    ...overrides,
+  };
+}
+
+/** sendMenuCta falso: captura las llamadas y devuelve el resultado indicado. */
+function fakeSendCta(
+  result: Awaited<ReturnType<SendMenuCta>> = { ok: true, wamid: 'wamid.CTA' },
+) {
+  const calls: SendMenuCtaInput[] = [];
+  const fn: SendMenuCta = async (input) => {
+    calls.push(input);
+    return result;
+  };
+  return { fn, calls };
+}
+
+/** Llamada con la palabra clave; el body incluye phone_number_id del evento. */
+function callTrigger(
+  store: WebhookEventStore,
+  sender: { fn: SendMenuCta },
+  body = MENU_TRIGGER_TEXT,
+  options: { idempotencyKey?: string; phoneNumberId?: string } = {},
+) {
+  const raw = messageBody(textMessage(body), '59170000000', options.phoneNumberId ?? 'pnid-evento');
+  const hdrs = headers(
+    raw,
+    options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {},
+  );
+  return call(store, NOOP_CONFIRM, raw, hdrs, NOOP_ENSURE, NOOP_ATTACH, sender.fn);
+}
+
+describe('handleKapsoWebhook — CTA "Ver menú" (Fase 5.2A)', () => {
+  it('el texto exacto envía el CTA y responde 200', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+
+    const res = await callTrigger(store, sender);
+
+    expect(res.status).toBe(200);
+    expect(res.outcome).toBe('processed');
+    expect(res.body).toEqual({ ok: true, handled: 'menu_cta', result: 'sent' });
+    expect(sender.calls).toHaveLength(1);
+  });
+
+  it('acepta espacios externos y distintas mayúsculas', async () => {
+    for (const variant of ['  TESTMENU9842  ', 'testmenu9842', 'TestMenu9842']) {
+      const store = new FakeStore();
+      const sender = fakeSendCta();
+      const res = await callTrigger(store, sender, variant);
+      expect(res.body, variant).toMatchObject({ handled: 'menu_cta', result: 'sent' });
+      expect(sender.calls, variant).toHaveLength(1);
+    }
+  });
+
+  it('usa el teléfono del remitente como destinatario', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    await callTrigger(store, sender);
+    expect(sender.calls[0].toDigits).toBe(CUSTOMER_PHONE);
+  });
+
+  it('usa el phone_number_id del evento entrante', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    await callTrigger(store, sender, MENU_TRIGGER_TEXT, { phoneNumberId: 'pnid-del-evento' });
+    expect(sender.calls[0].phoneNumberId).toBe('pnid-del-evento');
+  });
+
+  it('sin phone_number_id en el payload deja que decida el cliente (null)', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    const raw = messageBody(textMessage(MENU_TRIGGER_TEXT));
+    await call(store, NOOP_CONFIRM, raw, headers(raw), NOOP_ENSURE, NOOP_ATTACH, sender.fn);
+    expect(sender.calls[0].phoneNumberId).toBeNull();
+  });
+
+  it('un texto distinto NO envía el CTA', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    const res = await callTrigger(store, sender, 'hola');
+    expect(sender.calls).toHaveLength(0);
+    expect(res.body).toEqual({ ok: true, handled: 'ignored', result: 'ignored' });
+    expect(res.outcome).toBe('processed');
+  });
+
+  it('la palabra junto a otro texto NO envía el CTA', async () => {
+    for (const variant of ['hola TESTMENU9842', 'TESTMENU9842 hola']) {
+      const store = new FakeStore();
+      const sender = fakeSendCta();
+      const res = await callTrigger(store, sender, variant);
+      expect(sender.calls, variant).toHaveLength(0);
+      expect(res.body, variant).toEqual({ ok: true, handled: 'ignored', result: 'ignored' });
+    }
+  });
+
+  it('un evento duplicado no envía el CTA dos veces', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+
+    const first = await callTrigger(store, sender);
+    const second = await callTrigger(store, sender);
+
+    expect(first.body).toMatchObject({ result: 'sent' });
+    expect(second.body).toEqual({ ok: true, duplicate: true });
+    expect(sender.calls).toHaveLength(1);
+  });
+
+  it('un evento nuevo (otra idempotency key) sí vuelve a enviarlo', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    await callTrigger(store, sender, MENU_TRIGGER_TEXT, { idempotencyKey: 'idem-A' });
+    await callTrigger(store, sender, MENU_TRIGGER_TEXT, { idempotencyKey: 'idem-B' });
+    expect(sender.calls).toHaveLength(2);
+  });
+
+  it('si Kapso falla: evento failed, 500 y reintentable', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta({ ok: false, error: 'http_error', status: 503 });
+
+    const res = await callTrigger(store, sender);
+
+    expect(res.status).toBe(500);
+    expect(res.outcome).toBe('failed');
+    const row = [...store.rows.values()][0];
+    expect(row.status).toBe('failed');
+    // El motivo no filtra teléfono, API key ni URL.
+    expect(row.error).toBe('menu_cta_send_failed:http_error');
+    expect(row.error).not.toContain(CUSTOMER_PHONE);
+
+    // Reintento con la misma key: el claim atómico permite reprocesar y enviar.
+    const retrySender = fakeSendCta();
+    const retry = await callTrigger(store, retrySender);
+    expect(retry.status).toBe(200);
+    expect(retrySender.calls).toHaveLength(1);
+  });
+
+  it('sin teléfono del remitente es rechazo determinista (200, sin reintento)', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    const raw = messageBody(
+      { id: 'wamid.NOPHONE', type: 'text', text: { body: MENU_TRIGGER_TEXT } },
+      '',
+      'pnid-evento',
+    );
+    const res = await call(
+      store,
+      NOOP_CONFIRM,
+      raw,
+      headers(raw),
+      NOOP_ENSURE,
+      NOOP_ATTACH,
+      sender.fn,
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.outcome).toBe('processed');
+    expect(res.body).toMatchObject({ handled: 'menu_cta', result: 'invalid' });
+    expect(sender.calls).toHaveLength(0);
+  });
+
+  it('no crea pedidos, no confirma ni pide ubicación', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    const confirmer = fakeConfirmer(CONFIRMED_PICKUP);
+    const ensure = fakeEnsure({ result: 'requested' });
+
+    const raw = messageBody(textMessage(MENU_TRIGGER_TEXT), '59170000000', 'pnid-evento');
+    await call(store, confirmer.fn, raw, headers(raw), ensure.fn, NOOP_ATTACH, sender.fn);
+
+    expect(confirmer.lastInput).toBeUndefined();
+    expect(ensure.calls).toHaveLength(0);
+  });
+
+  it('otros tipos de mensaje con la palabra no disparan el CTA', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    const raw = messageBody(
+      {
+        id: 'wamid.IMG',
+        type: 'image',
+        from: CUSTOMER_PHONE,
+        image: { caption: MENU_TRIGGER_TEXT },
+      },
+      '59170000000',
+      'pnid-evento',
+    );
+    const res = await call(
+      store,
+      NOOP_CONFIRM,
+      raw,
+      headers(raw),
+      NOOP_ENSURE,
+      NOOP_ATTACH,
+      sender.fn,
+    );
+    expect(sender.calls).toHaveLength(0);
+    expect(res.body).toEqual({ ok: true, handled: 'ignored', result: 'ignored' });
+  });
+
+  it('un nfm_reply sigue confirmando el pedido (no lo intercepta el CTA)', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    const confirmer = fakeConfirmer(CONFIRMED_PICKUP);
+    const raw = messageBody(nfmKapsoMessage());
+
+    const res = await call(
+      store,
+      confirmer.fn,
+      raw,
+      headers(raw),
+      NOOP_ENSURE,
+      NOOP_ATTACH,
+      sender.fn,
+    );
+
+    expect(sender.calls).toHaveLength(0);
+    expect(res.body).toMatchObject({ handled: 'nfm_reply', result: 'confirmed' });
+    expect(confirmer.lastInput?.orderDraftId).toBe(DRAFT_ID);
+  });
+
+  it('una ubicación entrante sigue asociándose (no la intercepta el CTA)', async () => {
+    const store = new FakeStore();
+    const sender = fakeSendCta();
+    const attach = fakeAttach(ATTACHED_RESULT);
+    const raw = messageBody(locationMessage());
+
+    const res = await call(
+      store,
+      NOOP_CONFIRM,
+      raw,
+      headers(raw),
+      NOOP_ENSURE,
+      attach.fn,
+      sender.fn,
+    );
+
+    expect(sender.calls).toHaveLength(0);
+    expect(res.body).toMatchObject({ handled: 'location', result: 'attached' });
   });
 });

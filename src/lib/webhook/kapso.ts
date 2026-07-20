@@ -2,9 +2,11 @@ import { verifyHmacSha256 } from '@/lib/security/compare';
 import { normalizePhone } from '@/lib/phone';
 import { extractMessageContext, isBatchedPayload, parseNfmReply } from '@/lib/flow/nfm';
 import { parseLocationMessage } from '@/lib/flow/location-message';
+import { isMenuTriggerMessage } from './menu-trigger';
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
 import type { EnsureLocationResult } from '@/lib/orders/location';
 import type { AttachLocationInput, AttachLocationResult } from '@/lib/orders/attach-location';
+import type { KapsoSendResult } from '@/lib/kapso/transport';
 
 /**
  * Webhook de Kapso — seguridad, idempotencia y procesamiento de `nfm_reply`
@@ -53,6 +55,17 @@ export type EnsureLocationRequest = (orderId: string) => Promise<EnsureLocationR
 /** Asociación de ubicación entrante inyectada (la implementación real usa Supabase). */
 export type AttachOrderLocation = (input: AttachLocationInput) => Promise<AttachLocationResult>;
 
+/** Datos mínimos para responder el CTA URL del menú por el mismo número. */
+export interface SendMenuCtaInput {
+  /** Teléfono del remitente, solo dígitos. */
+  toDigits: string;
+  /** phone_number_id del evento entrante; `null` = usar el del entorno. */
+  phoneNumberId: string | null;
+}
+
+/** Envío del CTA "Ver menú" inyectado (la implementación real usa Kapso). */
+export type SendMenuCta = (input: SendMenuCtaInput) => Promise<KapsoSendResult>;
+
 /**
  * Fallo real al enviar la solicitud de ubicación: el caller marca el evento
  * `failed` (reintentable) y responde 500. El mensaje solo lleva el código de
@@ -80,6 +93,19 @@ export class LocationAttachRetryError extends Error {
   }
 }
 
+/**
+ * Fallo real al enviar el CTA "Ver menú": mismo criterio que
+ * `LocationRequestError` — el evento queda `failed` (reintentable) y se
+ * responde 500, para que Kapso reintente y el botón llegue. El mensaje solo
+ * lleva el código de error tipado (nunca teléfono, API key ni body).
+ */
+export class MenuCtaSendError extends Error {
+  constructor(code: string) {
+    super(`menu_cta_send_failed:${code}`);
+    this.name = 'MenuCtaSendError';
+  }
+}
+
 export interface WebhookResult {
   status: number;
   body: Record<string, unknown>;
@@ -103,6 +129,7 @@ export interface HandleKapsoWebhookParams {
   confirmOrder: ConfirmOrder;
   ensureLocationRequest: EnsureLocationRequest;
   attachOrderLocation: AttachOrderLocation;
+  sendMenuCta: SendMenuCta;
 }
 
 const DUPLICATE: WebhookResult = {
@@ -195,13 +222,42 @@ function locationBody(
  * ubicación) → el caller marca el evento `failed` (reintentable).
  */
 async function processMessage(
-  message: Record<string, unknown> | undefined,
-  conversationPhone: string | null,
-  from: string | null,
-  confirmOrder: ConfirmOrder,
-  ensureLocationRequest: EnsureLocationRequest,
-  attachOrderLocation: AttachOrderLocation,
+  ctx: {
+    message: Record<string, unknown> | undefined;
+    conversationPhone: string | null;
+    from: string | null;
+    phoneNumberId: string | null;
+  },
+  deps: {
+    confirmOrder: ConfirmOrder;
+    ensureLocationRequest: EnsureLocationRequest;
+    attachOrderLocation: AttachOrderLocation;
+    sendMenuCta: SendMenuCta;
+  },
 ): Promise<Record<string, unknown>> {
+  const { message, conversationPhone, from } = ctx;
+  const { confirmOrder, ensureLocationRequest, attachOrderLocation } = deps;
+
+  // Palabra clave del menú (Fase 5.2A): caso especial que se consume aquí y no
+  // continúa hacia nfm_reply, ubicación ni creación de pedidos.
+  if (isMenuTriggerMessage(message)) {
+    // Destinatario = remitente del mensaje (`message.from`); el teléfono de la
+    // conversación queda como respaldo si el mensaje no lo trae.
+    const toDigits = normalizePhone(from ?? conversationPhone ?? '');
+    if (!toDigits) {
+      // Sin destinatario no hay nada que reintentar: rechazo determinista.
+      return { ok: false, handled: 'menu_cta', result: 'invalid', reason: 'missing_phone' };
+    }
+
+    const sent = await deps.sendMenuCta({ toDigits, phoneNumberId: ctx.phoneNumberId });
+    if (!sent.ok) {
+      // Fallo de envío: evento failed + 500 para permitir reintento de Kapso.
+      throw new MenuCtaSendError(sent.error);
+    }
+
+    return { ok: true, handled: 'menu_cta', result: 'sent' };
+  }
+
   // Ubicación entrante (Fase 3.3B): se comprueba antes que nfm_reply porque
   // `location` no es un mensaje `interactive`.
   if (message?.type === 'location') {
@@ -291,8 +347,16 @@ async function processMessage(
 export async function handleKapsoWebhook(
   params: HandleKapsoWebhookParams,
 ): Promise<WebhookResult> {
-  const { rawBody, headers, secret, store, confirmOrder, ensureLocationRequest, attachOrderLocation } =
-    params;
+  const {
+    rawBody,
+    headers,
+    secret,
+    store,
+    confirmOrder,
+    ensureLocationRequest,
+    attachOrderLocation,
+    sendMenuCta,
+  } = params;
 
   // 1. Firma HMAC SHA-256 sobre el body crudo (comparación en tiempo constante).
   if (!secret || !verifyHmacSha256(rawBody, headers.signature ?? '', secret)) {
@@ -364,14 +428,12 @@ export async function handleKapsoWebhook(
 
   // 7. Procesamiento -> processed | failed.
   try {
-    const body = await processMessage(
-      ctx.message,
-      ctx.conversationPhone,
-      ctx.from,
+    const body = await processMessage(ctx, {
       confirmOrder,
       ensureLocationRequest,
       attachOrderLocation,
-    );
+      sendMenuCta,
+    });
     await store.markProcessed(rowId);
     return { status: 200, body, outcome: 'processed' };
   } catch (error) {
