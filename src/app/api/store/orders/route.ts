@@ -1,0 +1,52 @@
+import { getSupabaseAdmin } from '@/lib/supabase/server';
+import { createMenuSessionRepository } from '@/lib/menu/session-repository';
+import {
+  handleCreateWebOrder,
+  type CreateOrderWebOutcome,
+  type CreateOrderWebParams,
+  type CreateOrderWebRow,
+  type WebCheckoutDeps,
+} from '@/lib/orders/web-checkout';
+
+// Requiere APIs de Node (crypto, service_role) — no Edge. Siempre dinámico.
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/**
+ * POST /api/store/orders
+ *
+ * Checkout web: convierte el carrito del navegador en un pedido real.
+ *
+ * La ruta solo cablea dependencias. La lógica vive en
+ * `@/lib/orders/web-checkout` (testeable sin base de datos) y la escritura
+ * completa ocurre dentro de la RPC `public.create_order_web`, que corre en una
+ * sola transacción. Aquí no hay ningún INSERT ni UPDATE directo.
+ */
+function buildDeps(): WebCheckoutDeps {
+  const supabase = getSupabaseAdmin();
+
+  return {
+    /**
+     * `findValidIdByHash` filtra por `expires_at > now()` y proyecta solo `id`:
+     * el teléfono, el `phone_number_id` y el `token_hash` no llegan a esta capa
+     * ni siquiera en memoria. La RPC lee el teléfono desde `menu_sessions`.
+     */
+    async findSessionIdByTokenHash(tokenHash: string): Promise<string | null> {
+      return createMenuSessionRepository(supabase).findValidIdByHash(tokenHash);
+    },
+
+    async callCreateOrderWeb(params: CreateOrderWebParams): Promise<CreateOrderWebOutcome> {
+      const { data, error } = await supabase.rpc('create_order_web', params);
+
+      // `error.code` es el SQLSTATE que lanzó la RPC (P1001/P1002/P1003/22023).
+      if (error) return { data: null, errorCode: error.code ?? null };
+      if (!data) return { data: null, errorCode: null };
+
+      return { data: data as CreateOrderWebRow, errorCode: null };
+    },
+  };
+}
+
+export async function POST(request: Request): Promise<Response> {
+  return handleCreateWebOrder(request, buildDeps());
+}

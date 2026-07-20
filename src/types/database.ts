@@ -63,6 +63,10 @@ export interface Order {
   delivery_longitude: number | null;
   delivery_address: string | null;
   delivery_location_name: string | null;
+  /** Sesión de menú que originó el pedido (checkout web). `null` en pedidos de WhatsApp Flow. */
+  menu_session_id: string | null;
+  /** Huella SHA-256 del carrito; distingue reintento de reutilización del enlace. */
+  checkout_fingerprint: string | null;
   created_at: string;
   updated_at: string;
   confirmed_at: string | null;

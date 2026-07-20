@@ -128,6 +128,29 @@ export function createMenuSessionRepository(supabase: SupabaseClient) {
     },
 
     /**
+     * Devuelve solo el id de una sesión vigente, o `null`.
+     *
+     * Variante mínima de `findByHash` para el checkout web: proyecta únicamente
+     * `id`, de modo que `customer_phone`, `phone_number_id` y `token_hash` nunca
+     * salen de la base hacia la capa HTTP. El teléfono lo lee directamente la
+     * RPC `create_order_web` desde `menu_sessions`.
+     *
+     * El error es genérico a propósito: no debe filtrar el hash consultado ni
+     * ningún dato de la sesión.
+     */
+    async findValidIdByHash(tokenHash: string): Promise<string | null> {
+      const { data, error } = await supabase
+        .from('menu_sessions')
+        .select('id')
+        .eq('token_hash', tokenHash)
+        .gt('expires_at', new Date().toISOString())
+        .maybeSingle();
+
+      if (error) throw new Error('session.findValidIdByHash: lookup failed');
+      return (data as { id: string } | null)?.id ?? null;
+    },
+
+    /**
      * Busca una sesión por source_message_id (independientemente de expiración).
      *
      * Útil para validar que el token existe y para renovar si está vencida.
