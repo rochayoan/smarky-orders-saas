@@ -91,3 +91,13 @@ export interface WebhookEvent {
   processed_at: string | null;
   created_at: string;
 }
+
+export interface MenuSession {
+  id: string;
+  source_message_id: string;
+  token_hash: string;
+  customer_phone: string;
+  phone_number_id: string;
+  created_at: string;
+  expires_at: string;
+}

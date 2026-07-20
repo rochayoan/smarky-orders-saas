@@ -1,0 +1,148 @@
+import 'server-only';
+import type { SupabaseClient, PostgrestError } from '@supabase/supabase-js';
+import type { MenuSession } from '@/types';
+
+/**
+ * Repositorio de sesiones de menú sobre Supabase (server-only).
+ *
+ * Persiste y recupera las sesiones temporales que se envían al cliente en la
+ * URL del CTA.
+ *
+ * Idempotencia + Integridad:
+ * - getOrCreate() intenta INSERT. Si conflicto UNIQUE por source_message_id,
+ *   recupera la sesión existente y valida que los datos sean idénticos.
+ * - No modifica silenciosamente una sesión existente (sesiones inmutables).
+ * - Renueva expires_at si la sesión actual está vencida (reintento tardío).
+ */
+
+export class MenuSessionIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MenuSessionIntegrityError';
+  }
+}
+
+export function createMenuSessionRepository(supabase: SupabaseClient) {
+  return {
+    /**
+     * Crea una nueva sesión o retorna la existente (idempotente, con validación).
+     *
+     * Algoritmo:
+     * 1. Intenta INSERT con source_message_id.
+     * 2. Si conflicto UNIQUE (código 23505), recupera la fila existente.
+     * 3. Valida que token_hash, customer_phone, phone_number_id coincidan.
+     * 4. Si no coinciden: error de integridad (datos inconsistentes).
+     * 5. Si vencida: renueva expires_at, mantiene token_hash.
+     * 6. Devuelve la sesión (nueva o recuperada + renovada).
+     */
+    async getOrCreate(input: {
+      source_message_id: string;
+      token_hash: string;
+      customer_phone: string;
+      phone_number_id: string;
+    }): Promise<MenuSession> {
+      // 1. Intentar INSERT
+      const { data: insertData, error: insertError } = await supabase
+        .from('menu_sessions')
+        .insert({
+          source_message_id: input.source_message_id,
+          token_hash: input.token_hash,
+          customer_phone: input.customer_phone,
+          phone_number_id: input.phone_number_id,
+        })
+        .select()
+        .single();
+
+      // Sin error: sesión nueva creada
+      if (!insertError) {
+        if (!insertData) throw new Error('session.getOrCreate: no data after insert');
+        return insertData as MenuSession;
+      }
+
+      // 2. Verificar si es conflicto UNIQUE por source_message_id
+      const isUniqueConflict = (insertError as PostgrestError & { code?: string }).code === '23505';
+      if (!isUniqueConflict) {
+        throw new Error(`session.getOrCreate (insert): ${insertError.message}`);
+      }
+
+      // 3. Recuperar la sesión existente
+      const { data: existing, error: selectError } = await supabase
+        .from('menu_sessions')
+        .select()
+        .eq('source_message_id', input.source_message_id)
+        .maybeSingle();
+
+      if (selectError) throw new Error(`session.getOrCreate (select existing): ${selectError.message}`);
+      if (!existing) throw new Error('session.getOrCreate: conflicto detectado pero fila no encontrada');
+
+      const existingSession = existing as MenuSession;
+
+      // 4. Validar que los datos sean idénticos (sesiones inmutables)
+      if (
+        existingSession.token_hash !== input.token_hash ||
+        existingSession.customer_phone !== input.customer_phone ||
+        existingSession.phone_number_id !== input.phone_number_id
+      ) {
+        throw new MenuSessionIntegrityError(
+          `session integrity violation: source_message_id=${input.source_message_id} ` +
+            `has conflicting data (token_hash, customer_phone, or phone_number_id differ)`,
+        );
+      }
+
+      // 5. Si vencida: renovar expires_at, mantener token_hash intacto
+      const now = new Date();
+      const expiresAt = new Date(existingSession.expires_at);
+      if (expiresAt <= now) {
+        const newExpiresAt = new Date(now.getTime() + 2 * 60 * 60 * 1000); // now + 2 horas
+        const { data: renewed, error: renewError } = await supabase
+          .from('menu_sessions')
+          .update({ expires_at: newExpiresAt.toISOString() })
+          .eq('id', existingSession.id)
+          .select()
+          .single();
+
+        if (renewError) throw new Error(`session.getOrCreate (renew): ${renewError.message}`);
+        if (!renewed) throw new Error('session.getOrCreate: no data after renew');
+        return renewed as MenuSession;
+      }
+
+      // 6. Sesión válida y con datos consistentes: devolverla
+      return existingSession;
+    },
+
+    /**
+     * Busca una sesión válida (no vencida) por su hash.
+     *
+     * Devuelve `null` si no existe, si está vencida, o si ocurre un error DB.
+     */
+    async findByHash(tokenHash: string): Promise<MenuSession | null> {
+      const { data, error } = await supabase
+        .from('menu_sessions')
+        .select()
+        .eq('token_hash', tokenHash)
+        .gt('expires_at', new Date().toISOString())
+        .maybeSingle();
+
+      if (error) throw new Error(`session.findByHash: ${error.message}`);
+      return (data as MenuSession) ?? null;
+    },
+
+    /**
+     * Busca una sesión por source_message_id (independientemente de expiración).
+     *
+     * Útil para validar que el token existe y para renovar si está vencida.
+     */
+    async findBySourceMessageId(sourceMessageId: string): Promise<MenuSession | null> {
+      const { data, error } = await supabase
+        .from('menu_sessions')
+        .select()
+        .eq('source_message_id', sourceMessageId)
+        .maybeSingle();
+
+      if (error) throw new Error(`session.findBySourceMessageId: ${error.message}`);
+      return (data as MenuSession) ?? null;
+    },
+  };
+}
+
+export type MenuSessionRepository = ReturnType<typeof createMenuSessionRepository>;

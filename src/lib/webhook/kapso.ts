@@ -61,6 +61,8 @@ export interface SendMenuCtaInput {
   toDigits: string;
   /** phone_number_id del evento entrante; `null` = usar el del entorno. */
   phoneNumberId: string | null;
+  /** wamid del mensaje entrante (source_message_id), para idempotencia. */
+  sourceMessageId: string;
 }
 
 /** Envío del CTA "Ver menú" inyectado (la implementación real usa Kapso). */
@@ -96,8 +98,12 @@ export class LocationAttachRetryError extends Error {
 /**
  * Fallo real al enviar el CTA "Ver menú": mismo criterio que
  * `LocationRequestError` — el evento queda `failed` (reintentable) y se
- * responde 500, para que Kapso reintente y el botón llegue. El mensaje solo
- * lleva el código de error tipado (nunca teléfono, API key ni body).
+ * responde 500, para que Kapso reintente. El mensaje solo lleva el código
+ * de error tipado (nunca teléfono, API key ni body).
+ *
+ * Garantía: "at least once" — la sesión se creó y se persistió. Si el envío
+ * a Kapso falla, el reintento reutilizará la misma sesión y URL (idempotente).
+ * No hay garantía de "exactly once" a nivel de entrega HTTP a Kapso.
  */
 export class MenuCtaSendError extends Error {
   constructor(code: string) {
@@ -249,7 +255,19 @@ async function processMessage(
       return { ok: false, handled: 'menu_cta', result: 'invalid', reason: 'missing_phone' };
     }
 
-    const sent = await deps.sendMenuCta({ toDigits, phoneNumberId: ctx.phoneNumberId });
+    // source_message_id = wamid del mensaje entrante (message.id).
+    // Requerido para idempotencia: reintento = mismo message.id → mismo token → misma sesión.
+    const sourceMessageId = typeof message?.id === 'string' ? message.id : null;
+    if (!sourceMessageId) {
+      // Sin message_id, no hay forma de garantizar idempotencia: rechazo determinista.
+      return { ok: false, handled: 'menu_cta', result: 'invalid', reason: 'missing_message_id' };
+    }
+
+    const sent = await deps.sendMenuCta({
+      toDigits,
+      phoneNumberId: ctx.phoneNumberId,
+      sourceMessageId,
+    });
     if (!sent.ok) {
       // Fallo de envío: evento failed + 500 para permitir reintento de Kapso.
       throw new MenuCtaSendError(sent.error);

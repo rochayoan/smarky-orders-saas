@@ -35,6 +35,8 @@ const serverEnvSchema = z.object({
   /** Override opcional de la URL base de la API de Kapso (ver client.ts). */
   KAPSO_API_BASE_URL: optionalUrl,
   APP_BASE_URL: optionalUrl,
+  /** Secreto para generar tokens de sesión de menú (HMAC-SHA256). Fase 5.2B. */
+  MENU_SESSION_SECRET: optionalString,
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;

@@ -49,8 +49,10 @@ export const MENU_URL = 'https://la-fija-orders.vercel.app/menu';
 /**
  * Payload del mensaje interactivo CTA URL, equivalente al que enviaba el nodo
  * *Send Interactive* del Workflow temporal `TEST_MENU_LA_FIJA`.
+ *
+ * Fase 5.2B: `url` puede ser dinámico (con sesión) o el valor constante.
  */
-export function buildMenuCtaPayload(toDigits: string) {
+export function buildMenuCtaPayload(toDigits: string, url: string = MENU_URL) {
   return {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
@@ -65,7 +67,7 @@ export function buildMenuCtaPayload(toDigits: string) {
         name: 'cta_url',
         parameters: {
           display_text: MENU_CTA_BUTTON_TEXT,
-          url: MENU_URL,
+          url,
         },
       },
     },

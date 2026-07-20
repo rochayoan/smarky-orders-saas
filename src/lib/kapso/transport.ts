@@ -107,16 +107,19 @@ export function createKapsoTransport(cfg: KapsoTransportConfig) {
     },
 
     /**
-     * Envía el mensaje interactivo CTA URL con el botón "Ver menú" (Fase 5.2A).
+     * Envía el mensaje interactivo CTA URL con el botón "Ver menú" (Fase 5.2A/B).
      * `options.phoneNumberId` permite responder por el número del evento.
+     * `options.menuUrl` (Fase 5.2B) permite enviar una URL con sesión.
      */
     async sendMenuCtaUrl(
       customerPhone: string,
-      options?: SendOptions,
+      options?: SendOptions & { menuUrl?: string },
     ): Promise<KapsoSendResult> {
       const to = normalizePhone(customerPhone);
       if (!to) return { ok: false, error: 'invalid_phone' };
-      return postMessage(buildMenuCtaPayload(to), options);
+      return postMessage(buildMenuCtaPayload(to, options?.menuUrl), {
+        phoneNumberId: options?.phoneNumberId,
+      });
     },
   };
 }
