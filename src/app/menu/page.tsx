@@ -87,7 +87,10 @@ export default async function MenuPage(props: {
           body="Por ahora no tenemos nada cargado en el menú. Escríbenos por WhatsApp y te contamos."
         />
       ) : (
-        <MenuStore items={items} />
+        // El token solo se propaga si la sesión ya quedó validada arriba. Sin
+        // sesión va `null`: el menú sigue siendo público, pero no se puede
+        // confirmar un pedido. No se registra ni se persiste en ningún sitio.
+        <MenuStore items={items} sessionToken={sessionToken} />
       )}
     </main>
   );

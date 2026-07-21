@@ -1,38 +1,174 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useReducer, useRef, useState } from 'react';
 import type { MenuItem } from '@/types';
 import { useCart } from '@/lib/cart/use-cart';
 import { filterMenuItems, groupByCategory, type CategoryFilter } from '@/lib/menu/catalog';
+import { submitOrder } from '@/lib/checkout/client';
+import { validateCheckoutForm, type CheckoutFormFields } from '@/lib/checkout/form';
+import {
+  INITIAL_CHECKOUT_STATE,
+  canRetry as canRetryState,
+  canSubmit as canSubmitState,
+  checkoutReducer,
+  isFrozen,
+  isSessionBlocked,
+} from '@/lib/checkout/state';
 import { CartButton } from './CartButton';
 import { CartPanel } from './CartPanel';
 import { CategoryTabs } from './CategoryTabs';
+import { CheckoutPanel } from './CheckoutPanel';
+import { OrderSuccess } from './OrderSuccess';
 import { ProductCard } from './ProductCard';
 import { SearchBar } from './SearchBar';
 
-const CHECKOUT_NOTICE = 'Checkout disponible en la siguiente fase';
+const NO_SESSION_NOTICE = 'Abre el menú desde WhatsApp para confirmar tu pedido.';
+/** El enlace ya tiene un pedido: 201, 200 idempotente o 409. */
+const SESSION_USED_NOTICE =
+  'Este enlace ya fue utilizado. Vuelve a WhatsApp para solicitar un nuevo enlace y realizar otro pedido.';
+/** El enlace no es válido o venció: 401. */
+const SESSION_INVALID_NOTICE =
+  'Este enlace ya no es válido. Vuelve a WhatsApp y solicita nuevamente el menú.';
 
 /**
- * Tienda: catálogo + carrito local.
+ * Tienda: catálogo, carrito y checkout.
  *
- * Recibe los productos ya leídos de Supabase por el Server Component. No hace
- * ningún fetch propio ni envía todavía nada al backend.
+ * Los productos llegan ya leídos de Supabase por el Server Component. El
+ * carrito vive en `localStorage`; el checkout, en un reducer puro
+ * (`@/lib/checkout/state`) que concentra las guardas contra el doble envío y el
+ * reintento tras un resultado ambiguo.
+ *
+ * `sessionToken` llega como prop y NO se guarda en el estado ni en
+ * `localStorage`: solo se pasa a `submitOrder` en el momento del envío.
  */
-export function MenuStore({ items }: { items: MenuItem[] }) {
+export function MenuStore({
+  items,
+  sessionToken,
+}: {
+  items: MenuItem[];
+  sessionToken: string | null;
+}) {
   const [category, setCategory] = useState<CategoryFilter>('all');
   const [query, setQuery] = useState('');
   const [cartOpen, setCartOpen] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const cart = useCart(items);
+  const [checkout, dispatch] = useReducer(checkoutReducer, INITIAL_CHECKOUT_STATE);
+
+  /**
+   * Segunda barrera contra el doble envío, además del reducer: cubre el caso de
+   * dos toques en el mismo tick, antes de que React aplique el nuevo estado.
+   */
+  const inFlight = useRef(false);
 
   const groups = useMemo(
     () => groupByCategory(filterMenuItems(items, category, query)),
     [items, category, query],
   );
 
+  const hasSession = sessionToken !== null;
+  // El checkout solo está disponible con un enlace que aún no se haya bloqueado.
+  const canCheckout = hasSession && !isSessionBlocked(checkout);
+  const frozen = isFrozen(checkout);
+  const submitting = checkout.step === 'submitting';
+
+  const cartNotice =
+    checkout.sessionBlockReason === 'used'
+      ? SESSION_USED_NOTICE
+      : checkout.sessionBlockReason === 'invalid'
+        ? SESSION_INVALID_NOTICE
+        : hasSession
+          ? null
+          : NO_SESSION_NOTICE;
+
+  /** Líneas del carrito en el formato que espera el checkout. */
+  const cartItems = useMemo(
+    () =>
+      cart.summary.lines.map((line) => ({
+        code: line.product_code,
+        quantity: line.quantity,
+      })),
+    [cart.summary.lines],
+  );
+
+  /** Envía el pedido y traduce el resultado a acciones del reducer. */
+  const send = useCallback(
+    async (token: string, snapshot: Parameters<typeof submitOrder>[1]) => {
+      inFlight.current = true;
+      try {
+        const result = await submitOrder(token, snapshot);
+
+        if (result.ok) {
+          dispatch({ type: 'SUCCESS', order: result.order, created: result.created });
+          // Único punto de vaciado: solo tras 201 o 200 confirmados.
+          cart.clear();
+          setCartOpen(false);
+          return;
+        }
+
+        dispatch({ type: 'FAILURE', failure: result.failure });
+      } finally {
+        inFlight.current = false;
+      }
+    },
+    [cart],
+  );
+
+  const handleSubmit = useCallback(() => {
+    if (inFlight.current || submitting) return;
+    if (!sessionToken) return;
+    // Guarda explícita: el envío normal solo procede desde el formulario. No se
+    // delega en que el reducer ignore SUBMIT, porque entonces `send` correría
+    // igual y dispararía una petición sin transición de estado.
+    if (!canSubmitState(checkout)) return;
+
+    const validation = validateCheckoutForm(checkout.fields, cartItems);
+    if (!validation.ok) {
+      dispatch({ type: 'VALIDATION_FAILED', errors: validation.errors });
+      return;
+    }
+
+    dispatch({ type: 'SUBMIT', snapshot: validation.value });
+    void send(sessionToken, validation.value);
+  }, [cartItems, checkout, sessionToken, submitting, send]);
+
+  const handleRetry = useCallback(() => {
+    if (inFlight.current || submitting) return;
+    if (!sessionToken || !checkout.snapshot) return;
+    if (!canRetryState(checkout)) return;
+
+    // Se reenvía la fotografía guardada, nunca el carrito actual: si el pedido
+    // ya se creó, el fingerprint coincide y el backend responde 200.
+    dispatch({ type: 'RETRY' });
+    void send(sessionToken, checkout.snapshot);
+  }, [checkout, sessionToken, submitting, send]);
+
+  const handleFieldChange = useCallback((field: keyof CheckoutFormFields, value: string) => {
+    dispatch({ type: 'SET_FIELD', field, value });
+  }, []);
+
+  const handleOpenCheckout = useCallback(() => {
+    if (!canCheckout) return;
+    dispatch({ type: 'OPEN_FORM' });
+  }, [canCheckout]);
+
+  const handleBackToCart = useCallback(() => {
+    dispatch({ type: 'CLOSE' });
+    setCartOpen(true);
+  }, []);
+
+  const handleCloseCheckout = useCallback(() => {
+    dispatch({ type: 'CLOSE' });
+  }, []);
+
+  const handleBackToMenu = useCallback(() => {
+    dispatch({ type: 'CLOSE' });
+    setCartOpen(false);
+  }, []);
+
   const hasResults = groups.length > 0;
-  const showCartButton = cart.hydrated && cart.units > 0 && !cartOpen;
+  const checkoutOpen = checkout.step === 'form' || checkout.step === 'submitting' || checkout.step === 'failed';
+  const showCartButton = cart.hydrated && cart.units > 0 && !cartOpen && !checkoutOpen && checkout.step !== 'success';
 
   return (
     <>
@@ -73,23 +209,42 @@ export function MenuStore({ items }: { items: MenuItem[] }) {
         <CartButton
           units={cart.units}
           total={cart.summary.total}
-          onOpen={() => {
-            setNotice(null);
-            setCartOpen(true);
-          }}
+          onOpen={() => setCartOpen(true)}
         />
       ) : null}
 
       <CartPanel
-        open={cartOpen && cart.units > 0}
+        open={cartOpen && cart.units > 0 && !checkoutOpen && checkout.step !== 'success'}
         summary={cart.summary}
         items={items}
         onClose={() => setCartOpen(false)}
         onAdd={cart.add}
         onRemove={cart.remove}
-        onContinue={() => setNotice(CHECKOUT_NOTICE)}
-        checkoutNotice={notice}
+        onContinue={handleOpenCheckout}
+        canCheckout={canCheckout}
+        checkoutNotice={cartNotice}
       />
+
+      <CheckoutPanel
+        open={checkoutOpen}
+        fields={checkout.fields}
+        errors={checkout.errors}
+        summary={cart.summary}
+        submitting={submitting}
+        frozen={frozen}
+        failure={checkout.failure}
+        canRetry={canRetryState(checkout)}
+        canSubmit={canSubmitState(checkout)}
+        onChange={handleFieldChange}
+        onSubmit={handleSubmit}
+        onRetry={handleRetry}
+        onBackToCart={handleBackToCart}
+        onClose={handleCloseCheckout}
+      />
+
+      {checkout.step === 'success' && checkout.order ? (
+        <OrderSuccess order={checkout.order} onBackToMenu={handleBackToMenu} />
+      ) : null}
     </>
   );
 }

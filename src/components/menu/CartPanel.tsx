@@ -20,6 +20,7 @@ export function CartPanel({
   onAdd,
   onRemove,
   onContinue,
+  canCheckout,
   checkoutNotice,
 }: {
   open: boolean;
@@ -29,6 +30,8 @@ export function CartPanel({
   onAdd: (code: string) => void;
   onRemove: (code: string) => void;
   onContinue: () => void;
+  /** `false` sin sesión válida o con la sesión ya consumida. */
+  canCheckout: boolean;
   checkoutNotice: string | null;
 }) {
   const itemsByCode = useMemo(
@@ -129,15 +132,18 @@ export function CartPanel({
           <button
             type="button"
             onClick={onContinue}
-            className="mt-4 w-full rounded-full bg-[#0b3d2e] px-5 py-4 text-base font-semibold text-white transition-colors hover:bg-[#0e5040] active:bg-[#082a20]"
+            disabled={!canCheckout}
+            aria-describedby={checkoutNotice ? 'cart-checkout-notice' : undefined}
+            className="mt-4 w-full rounded-full bg-[#0b3d2e] px-5 py-4 text-base font-semibold text-white transition-colors hover:bg-[#0e5040] active:bg-[#082a20] disabled:pointer-events-none disabled:opacity-40"
           >
             Continuar pedido
           </button>
 
           {checkoutNotice ? (
             <p
+              id="cart-checkout-notice"
               role="status"
-              className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-center text-sm text-amber-800"
+              className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-center text-sm leading-relaxed text-amber-800"
             >
               {checkoutNotice}
             </p>

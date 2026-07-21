@@ -1,5 +1,12 @@
 import { z } from 'zod';
 import { DELIVERY_TYPES } from '@/types';
+import {
+  MAX_CART_LINES,
+  MAX_CUSTOMER_NAME_LENGTH,
+  MAX_ITEM_QUANTITY,
+  MAX_NOTES_LENGTH,
+  MIN_ITEM_QUANTITY,
+} from '@/lib/checkout/limits';
 
 /**
  * Contrato de entrada de `POST /api/store/orders` (checkout web, Fase 5.2C).
@@ -18,12 +25,15 @@ import { DELIVERY_TYPES } from '@/types';
  * y corta temprano; la base de datos es la autoridad final.
  */
 
-/** Límites del carrito; deben coincidir con los de la RPC. */
-export const MAX_CART_LINES = 20;
-export const MIN_ITEM_QUANTITY = 1;
-export const MAX_ITEM_QUANTITY = 10;
-export const MAX_CUSTOMER_NAME_LENGTH = 100;
-export const MAX_NOTES_LENGTH = 500;
+// Los límites viven en `@/lib/checkout/limits` (fuente única, sin Zod, para que
+// el frontend pueda importarlos). Se reexportan por compatibilidad.
+export {
+  MAX_CART_LINES,
+  MIN_ITEM_QUANTITY,
+  MAX_ITEM_QUANTITY,
+  MAX_CUSTOMER_NAME_LENGTH,
+  MAX_NOTES_LENGTH,
+};
 
 const cartLineSchema = z.strictObject({
   code: z
