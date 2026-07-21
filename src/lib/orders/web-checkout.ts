@@ -1,5 +1,6 @@
 import { hashMenuSessionToken } from '@/lib/menu/session-token';
 import { log } from '@/lib/log';
+import type { DispatchResult } from '@/lib/orders/notifications/web-notify';
 import { calculateCheckoutFingerprint } from './fingerprint';
 import { createWebOrderSchema } from './web-schema';
 import type { DeliveryType, OrderStatus } from '@/types';
@@ -52,6 +53,25 @@ export type CreateOrderWebOutcome =
   | { data: CreateOrderWebRow; errorCode: null }
   | { data: null; errorCode: string | null };
 
+/**
+ * Modo de despacho de notificaciones, derivado ÚNICAMENTE de `row.created`.
+ *
+ * - `initialize_and_dispatch`: pedido recién creado (201). Crea las filas de
+ *   `order_notifications` y las procesa.
+ * - `dispatch_existing`: reintento idempotente (200). Procesa solo filas ya
+ *   existentes y NUNCA inicializa: así un pedido anterior a esta función jamás
+ *   recibe mensajes tardíos por un reintento.
+ */
+export type NotificationDispatchMode = 'initialize_and_dispatch' | 'dispatch_existing';
+
+export interface ScheduleNotificationDispatchInput {
+  orderId: string;
+  mode: NotificationDispatchMode;
+}
+
+/** Registra trabajo para después de la respuesta (implementado con `after()`). */
+export type ScheduleNotificationDispatch = (input: ScheduleNotificationDispatchInput) => void;
+
 export interface WebCheckoutDeps {
   /**
    * Devuelve el id de una sesión vigente a partir del hash del token, o `null`
@@ -64,6 +84,13 @@ export interface WebCheckoutDeps {
   findSessionIdByTokenHash(tokenHash: string): Promise<string | null>;
   /** Invoca `public.create_order_web` con el cliente `service_role`. */
   callCreateOrderWeb(params: CreateOrderWebParams): Promise<CreateOrderWebOutcome>;
+
+  /**
+   * Programa el envío por WhatsApp para DESPUÉS de responder. Es opcional: sin
+   * ella el checkout funciona igual (útil en pruebas). Solo recibe `orderId` y
+   * `mode`; nunca el token de sesión, el teléfono ni el carrito.
+   */
+  scheduleNotificationDispatch?: ScheduleNotificationDispatch;
 }
 
 /** Acción que el frontend debe tomar tras crear el pedido. */
@@ -237,6 +264,72 @@ export async function handleCreateWebOrder(
     total_amount: Number(row.total_amount),
   });
 
+  // 6. Notificación por WhatsApp: se PROGRAMA (no se espera). El navegador
+  // recibe su respuesta sin depender de Kapso. Solo ocurre en respuestas
+  // exitosas y exactamente una vez.
+  const mode: NotificationDispatchMode = row.created
+    ? 'initialize_and_dispatch'
+    : 'dispatch_existing';
+
+  try {
+    deps.scheduleNotificationDispatch?.({ orderId: row.order_id, mode });
+  } catch {
+    // El pedido ya está creado: un fallo al REGISTRAR el trabajo no puede
+    // convertir una respuesta exitosa en error. Se registra sin detalle técnico.
+    log.warn('store.orders.notification_schedule_failed', { order_id: row.order_id, mode });
+  }
+
   // 201 solo cuando la RPC creó el pedido; 200 en un reintento con el mismo carrito.
   return jsonResponse(row.created ? 201 : 200, buildSuccessBody(row));
+}
+
+// ── Adaptador de scheduling ────────────────────────────────────────────────
+
+/** Firma mínima de `after()` de `next/server`; se inyecta para poder probarla. */
+export type AfterLike = (callback: () => void | Promise<void>) => void;
+
+/** Ejecutores reales del despacho (implementados por la capa server-only). */
+export interface NotificationDispatchRunners {
+  initializeAndDispatch(orderId: string): Promise<DispatchResult>;
+  dispatchExisting(orderId: string): Promise<DispatchResult>;
+}
+
+/**
+ * Construye la dependencia `scheduleNotificationDispatch` sobre `after()`.
+ *
+ * Vive aquí (y no en la ruta) para poder probarse sin `next/server`: la ruta
+ * real solo inyecta el `after` verdadero y los ejecutores server-only.
+ *
+ * El callback se entrega SIN ejecutar: `after` decide cuándo correrlo, ya
+ * enviada la respuesta. Todo el cuerpo va en un try/catch total para que nunca
+ * exista una promesa rechazada sin manejar, y solo se registran campos
+ * sanitizados (order_id, mode, ok y estados del dispatch).
+ */
+export function createNotificationScheduler(
+  after: AfterLike,
+  runners: NotificationDispatchRunners,
+): ScheduleNotificationDispatch {
+  return ({ orderId, mode }) => {
+    after(async () => {
+      try {
+        const result =
+          mode === 'initialize_and_dispatch'
+            ? await runners.initializeAndDispatch(orderId)
+            : await runners.dispatchExisting(orderId);
+
+        log.info('store.orders.notification_dispatched', {
+          order_id: orderId,
+          mode,
+          ok: result.ok,
+          confirmation: result.confirmation,
+          location_request: result.locationRequest,
+          reason: result.reason ?? null,
+        });
+      } catch {
+        // Sin mensaje técnico: el dispatch ya devuelve resultados seguros, esto
+        // es la última red para que nada escape del callback.
+        log.error('store.orders.notification_dispatch_failed', { order_id: orderId, mode });
+      }
+    });
+  };
 }

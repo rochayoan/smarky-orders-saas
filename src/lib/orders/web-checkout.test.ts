@@ -2,12 +2,15 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  createNotificationScheduler,
   handleCreateWebOrder,
   type CreateOrderWebOutcome,
   type CreateOrderWebParams,
   type CreateOrderWebRow,
+  type ScheduleNotificationDispatchInput,
   type WebCheckoutDeps,
 } from './web-checkout';
+import type { DispatchResult } from '@/lib/orders/notifications/web-notify';
 import { calculateCheckoutFingerprint } from './fingerprint';
 import { hashMenuSessionToken } from '@/lib/menu/session-token';
 
@@ -42,6 +45,10 @@ class FakeDeps implements WebCheckoutDeps {
   lookupCalls: string[] = [];
   rpcCalls: CreateOrderWebParams[] = [];
 
+  /** Programaciones recibidas; debe haber exactamente una por respuesta exitosa. */
+  scheduleCalls: ScheduleNotificationDispatchInput[] = [];
+  scheduleThrows: Error | null = null;
+
   async findSessionIdByTokenHash(tokenHash: string): Promise<string | null> {
     this.lookupCalls.push(tokenHash);
     if (this.sessionLookupError) throw this.sessionLookupError;
@@ -53,6 +60,11 @@ class FakeDeps implements WebCheckoutDeps {
     if (this.rpcThrows) throw this.rpcThrows;
     return this.outcome;
   }
+
+  scheduleNotificationDispatch = (input: ScheduleNotificationDispatchInput): void => {
+    this.scheduleCalls.push(input);
+    if (this.scheduleThrows) throw this.scheduleThrows;
+  };
 }
 
 function request(body: unknown, opts: { rawBody?: string } = {}): Request {
@@ -466,5 +478,269 @@ describe('handleCreateWebOrder', () => {
       expect(source).not.toMatch(/from\(['"]order_items['"]\)/);
       expect(source).not.toMatch(/\.insert\s*\(/);
     });
+
+    it('no importa next/server ni after directamente', () => {
+      const modulePath = fileURLToPath(new URL('./web-checkout.ts', import.meta.url));
+      const source = readFileSync(modulePath, 'utf8');
+
+      expect(source).not.toMatch(/from\s+['"]next\/server['"]/);
+      expect(source).not.toMatch(/\bimport\s*\{[^}]*\bafter\b[^}]*\}/);
+    });
+  });
+
+  describe('programación de la notificación (Fase 5.2D.3)', () => {
+    it('created:true programa exactamente una vez en modo initialize_and_dispatch', async () => {
+      const deps = new FakeDeps();
+      deps.outcome = { data: row({ created: true }), errorCode: null };
+
+      const res = await handleCreateWebOrder(request(validBody()), deps);
+
+      expect(res.status).toBe(201);
+      expect(deps.scheduleCalls).toEqual([
+        { orderId: ORDER_ID, mode: 'initialize_and_dispatch' },
+      ]);
+    });
+
+    it('created:false programa exactamente una vez en modo dispatch_existing', async () => {
+      const deps = new FakeDeps();
+      deps.outcome = { data: row({ created: false }), errorCode: null };
+
+      const res = await handleCreateWebOrder(request(validBody()), deps);
+
+      expect(res.status).toBe(200);
+      expect(deps.scheduleCalls).toEqual([{ orderId: ORDER_ID, mode: 'dispatch_existing' }]);
+    });
+
+    it('PROTECCIÓN de pedidos antiguos: created:false nunca inicializa', async () => {
+      const deps = new FakeDeps();
+      deps.outcome = { data: row({ created: false }), errorCode: null };
+
+      await handleCreateWebOrder(request(validBody()), deps);
+
+      expect(deps.scheduleCalls).toHaveLength(1);
+      expect(deps.scheduleCalls[0].mode).toBe('dispatch_existing');
+      expect(deps.scheduleCalls.some((c) => c.mode === 'initialize_and_dispatch')).toBe(false);
+    });
+
+    it('la respuesta 201 no cambia por programar', async () => {
+      const withScheduler = new FakeDeps();
+      withScheduler.outcome = { data: row({ created: true }), errorCode: null };
+      const scheduled = await handleCreateWebOrder(request(validBody()), withScheduler);
+
+      const plain = new FakeDeps();
+      plain.outcome = { data: row({ created: true }), errorCode: null };
+      plain.scheduleNotificationDispatch = undefined as never;
+      const unscheduled = await handleCreateWebOrder(request(validBody()), plain);
+
+      expect(scheduled.status).toBe(201);
+      expect(unscheduled.status).toBe(201);
+      await expect(scheduled.json()).resolves.toEqual(await unscheduled.json());
+    });
+
+    it('la respuesta 200 no cambia por programar', async () => {
+      const deps = new FakeDeps();
+      deps.outcome = { data: row({ created: false }), errorCode: null };
+
+      const res = await handleCreateWebOrder(request(validBody()), deps);
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({
+        created: false,
+        order: { id: ORDER_ID, order_number: 'ORD-000123' },
+      });
+    });
+
+    it('un scheduler que lanza no altera la respuesta exitosa', async () => {
+      const deps = new FakeDeps();
+      deps.outcome = { data: row({ created: true }), errorCode: null };
+      deps.scheduleThrows = new Error('after() fuera de contexto de request');
+
+      const res = await handleCreateWebOrder(request(validBody()), deps);
+
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      expect(body).toMatchObject({ created: true, order: { id: ORDER_ID } });
+      // El mensaje técnico no llega al navegador.
+      expect(JSON.stringify(body)).not.toContain('after()');
+      expect(JSON.stringify(body)).not.toContain('fuera de contexto');
+    });
+
+    it('solo recibe orderId y mode: ni token, ni teléfono, ni carrito', async () => {
+      const deps = new FakeDeps();
+      deps.outcome = { data: row({ created: true }), errorCode: null };
+
+      await handleCreateWebOrder(request(validBody()), deps);
+
+      const input = deps.scheduleCalls[0];
+      expect(Object.keys(input).sort()).toEqual(['mode', 'orderId']);
+      const serialized = JSON.stringify(input);
+      for (const secret of [SESSION_TOKEN, PHONE, 'la_fija', 'gaseosa_2l', 'Juan', 'Sin cebolla']) {
+        expect(serialized).not.toContain(secret);
+      }
+    });
+
+    describe('no programa en respuestas de error', () => {
+      it('400 (JSON inválido)', async () => {
+        const deps = new FakeDeps();
+        const res = await handleCreateWebOrder(request(null, { rawBody: 'no-es-json' }), deps);
+        expect(res.status).toBe(400);
+        expect(deps.scheduleCalls).toEqual([]);
+      });
+
+      it('401 (sesión inválida o vencida)', async () => {
+        const deps = new FakeDeps();
+        deps.sessionId = null;
+        const res = await handleCreateWebOrder(request(validBody()), deps);
+        expect(res.status).toBe(401);
+        expect(deps.scheduleCalls).toEqual([]);
+      });
+
+      it('409 (sesión usada con otro carrito)', async () => {
+        const deps = new FakeDeps();
+        deps.outcome = { data: null, errorCode: 'P1003' };
+        const res = await handleCreateWebOrder(request(validBody()), deps);
+        expect(res.status).toBe(409);
+        expect(deps.scheduleCalls).toEqual([]);
+      });
+
+      it('422 (producto inactivo y validación)', async () => {
+        const unavailable = new FakeDeps();
+        unavailable.outcome = { data: null, errorCode: 'P1002' };
+        expect((await handleCreateWebOrder(request(validBody()), unavailable)).status).toBe(422);
+        expect(unavailable.scheduleCalls).toEqual([]);
+
+        const invalid = new FakeDeps();
+        const res = await handleCreateWebOrder(
+          request(validBody({ customer_name: '' })),
+          invalid,
+        );
+        expect(res.status).toBe(422);
+        expect(invalid.scheduleCalls).toEqual([]);
+      });
+
+      it('500 (error inesperado de la RPC)', async () => {
+        const unknown = new FakeDeps();
+        unknown.outcome = { data: null, errorCode: 'XX000' };
+        expect((await handleCreateWebOrder(request(validBody()), unknown)).status).toBe(500);
+        expect(unknown.scheduleCalls).toEqual([]);
+
+        const threw = new FakeDeps();
+        threw.rpcThrows = new Error('conexión perdida');
+        expect((await handleCreateWebOrder(request(validBody()), threw)).status).toBe(500);
+        expect(threw.scheduleCalls).toEqual([]);
+      });
+    });
+  });
+});
+
+describe('createNotificationScheduler', () => {
+  const ORDER = ORDER_ID;
+
+  function dispatchResult(overrides: Partial<DispatchResult> = {}): DispatchResult {
+    return {
+      ok: true,
+      orderId: ORDER,
+      confirmation: 'sent',
+      locationRequest: 'sent',
+      ...overrides,
+    };
+  }
+
+  /** `after` falso: guarda el callback SIN ejecutarlo. */
+  function fakeAfter() {
+    const callbacks: Array<() => void | Promise<void>> = [];
+    const after = (cb: () => void | Promise<void>) => {
+      callbacks.push(cb);
+    };
+    return { after, callbacks, run: async () => Promise.all(callbacks.map((cb) => cb())) };
+  }
+
+  function runners(options: { throws?: boolean } = {}) {
+    const initializeCalls: string[] = [];
+    const existingCalls: string[] = [];
+    return {
+      initializeCalls,
+      existingCalls,
+      impl: {
+        async initializeAndDispatch(orderId: string) {
+          initializeCalls.push(orderId);
+          if (options.throws) throw new Error('fallo interno con x-api-key=SECRETO');
+          return dispatchResult();
+        },
+        async dispatchExisting(orderId: string) {
+          existingCalls.push(orderId);
+          if (options.throws) throw new Error('fallo interno con x-api-key=SECRETO');
+          return dispatchResult({ confirmation: 'already_sent' });
+        },
+      },
+    };
+  }
+
+  it('entrega a after() un callback, no una promesa ya ejecutada', () => {
+    const a = fakeAfter();
+    const r = runners();
+
+    createNotificationScheduler(a.after, r.impl)({
+      orderId: ORDER,
+      mode: 'initialize_and_dispatch',
+    });
+
+    expect(a.callbacks).toHaveLength(1);
+    expect(typeof a.callbacks[0]).toBe('function');
+    // Nada se ejecutó todavía: el trabajo ocurre después de responder.
+    expect(r.initializeCalls).toEqual([]);
+    expect(r.existingCalls).toEqual([]);
+  });
+
+  it('initialize_and_dispatch invoca initializeAndDispatch con el orderId', async () => {
+    const a = fakeAfter();
+    const r = runners();
+
+    createNotificationScheduler(a.after, r.impl)({
+      orderId: ORDER,
+      mode: 'initialize_and_dispatch',
+    });
+    await a.run();
+
+    expect(r.initializeCalls).toEqual([ORDER]);
+    expect(r.existingCalls).toEqual([]);
+  });
+
+  it('dispatch_existing invoca dispatchExisting y NUNCA initializeAndDispatch', async () => {
+    const a = fakeAfter();
+    const r = runners();
+
+    createNotificationScheduler(a.after, r.impl)({ orderId: ORDER, mode: 'dispatch_existing' });
+    await a.run();
+
+    expect(r.existingCalls).toEqual([ORDER]);
+    expect(r.initializeCalls).toEqual([]);
+  });
+
+  it('un throw del dispatch queda capturado dentro del callback', async () => {
+    const a = fakeAfter();
+    const r = runners({ throws: true });
+
+    createNotificationScheduler(a.after, r.impl)({
+      orderId: ORDER,
+      mode: 'initialize_and_dispatch',
+    });
+
+    // No se propaga ni deja una promesa rechazada sin manejar.
+    await expect(a.run()).resolves.toBeDefined();
+    expect(r.initializeCalls).toEqual([ORDER]);
+  });
+
+  it('registrar el trabajo no ejecuta Supabase ni Kapso', () => {
+    const a = fakeAfter();
+    const r = runners();
+    const schedule = createNotificationScheduler(a.after, r.impl);
+
+    schedule({ orderId: ORDER, mode: 'initialize_and_dispatch' });
+    schedule({ orderId: ORDER, mode: 'dispatch_existing' });
+
+    expect(a.callbacks).toHaveLength(2);
+    expect(r.initializeCalls).toEqual([]);
+    expect(r.existingCalls).toEqual([]);
   });
 });

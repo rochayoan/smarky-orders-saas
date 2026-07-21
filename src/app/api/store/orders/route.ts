@@ -1,16 +1,25 @@
+import { after } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { createMenuSessionRepository } from '@/lib/menu/session-repository';
 import {
+  createNotificationScheduler,
   handleCreateWebOrder,
   type CreateOrderWebOutcome,
   type CreateOrderWebParams,
   type CreateOrderWebRow,
   type WebCheckoutDeps,
 } from '@/lib/orders/web-checkout';
+import {
+  dispatchExistingWebOrderWhatsApp,
+  initializeAndDispatchWebOrderWhatsApp,
+} from '@/lib/orders/notifications/service';
 
 // Requiere APIs de Node (crypto, service_role) — no Edge. Siempre dinámico.
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+// El envío por WhatsApp corre en `after()`, ya enviada la respuesta: se da
+// margen para que la función siga viva mientras termina.
+export const maxDuration = 60;
 
 /**
  * POST /api/store/orders
@@ -44,6 +53,18 @@ function buildDeps(): WebCheckoutDeps {
 
       return { data: data as CreateOrderWebRow, errorCode: null };
     },
+
+    /**
+     * Notificación por WhatsApp DESPUÉS de la respuesta, vía `after()`.
+     *
+     * `created:true` inicializa y despacha; `created:false` solo despacha lo ya
+     * existente, de modo que un reintento nunca crea notificaciones para pedidos
+     * previos a esta función.
+     */
+    scheduleNotificationDispatch: createNotificationScheduler(after, {
+      initializeAndDispatch: initializeAndDispatchWebOrderWhatsApp,
+      dispatchExisting: dispatchExistingWebOrderWhatsApp,
+    }),
   };
 }
 
