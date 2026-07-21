@@ -12,10 +12,16 @@ export const LOCATION_REQUEST_BODY_TEXT =
 
 /**
  * Cuerpo del location_request_message para el checkout WEB (Fase 5.2D).
- * Es una constante separada: el copy por defecto del WhatsApp Flow NO cambia.
+ *
+ * Incluye el `order_number` para que el mensaje sea identificable al reconciliar
+ * envíos ambiguos contra `GET /messages` (Fase 5.2D.5A): el número de pedido es
+ * el único token que permite emparejar un saliente con su notificación.
+ *
+ * Es una función separada: el copy por defecto del WhatsApp Flow NO cambia.
  */
-export const WEB_LOCATION_REQUEST_BODY_TEXT =
-  '📍 Envíame tu ubicación GPS, por favor, para calcular el costo del envío 😊';
+export function buildWebLocationRequestBodyText(orderNumber: string): string {
+  return `📍 Pedido ${orderNumber}: envíame tu ubicación GPS, por favor, para calcular el costo del envío 😊`;
+}
 
 /**
  * Payload exacto del location_request_message (formato Kapso/WhatsApp Cloud).

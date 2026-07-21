@@ -2,9 +2,11 @@ import { describe, it, expect } from 'vitest';
 import {
   buildLocationRequestPayload,
   buildTextPayload,
+  buildWebLocationRequestBodyText,
   LOCATION_REQUEST_BODY_TEXT,
-  WEB_LOCATION_REQUEST_BODY_TEXT,
 } from './messages';
+
+const WEB_LOCATION_REQUEST_BODY_TEXT = buildWebLocationRequestBodyText('ORD-000042');
 
 describe('buildTextPayload', () => {
   it('construye un payload de texto válido para WhatsApp Cloud', () => {
@@ -59,12 +61,9 @@ describe('buildLocationRequestPayload', () => {
     );
   });
 
-  it('con WEB_LOCATION_REQUEST_BODY_TEXT cambia solo el texto del cuerpo', () => {
+  it('con el copy web cambia solo el texto del cuerpo', () => {
     const payload = buildLocationRequestPayload('59170000001', WEB_LOCATION_REQUEST_BODY_TEXT);
     expect(payload.interactive.body.text).toBe(WEB_LOCATION_REQUEST_BODY_TEXT);
-    expect(WEB_LOCATION_REQUEST_BODY_TEXT).toBe(
-      '📍 Envíame tu ubicación GPS, por favor, para calcular el costo del envío 😊',
-    );
   });
 
   it('interactive.type y action.name permanecen intactos con y sin bodyText', () => {
@@ -80,5 +79,38 @@ describe('buildLocationRequestPayload', () => {
   it('rechaza bodyText explícito vacío o de solo espacios', () => {
     expect(() => buildLocationRequestPayload('59170000001', '')).toThrow();
     expect(() => buildLocationRequestPayload('59170000001', '   \n\t ')).toThrow();
+  });
+});
+
+describe('buildWebLocationRequestBodyText', () => {
+  it('produce el copy exacto con el número de pedido', () => {
+    expect(buildWebLocationRequestBodyText('ORD-000006')).toBe(
+      '📍 Pedido ORD-000006: envíame tu ubicación GPS, por favor, para calcular el costo del envío 😊',
+    );
+  });
+
+  it('incluye exactamente el order_number recibido, sin fijarlo', () => {
+    expect(buildWebLocationRequestBodyText('ORD-000123')).toContain('ORD-000123');
+    expect(buildWebLocationRequestBodyText('ORD-000123')).not.toContain('ORD-000006');
+  });
+
+  it('no incluye order_id, teléfono ni otros datos', () => {
+    const text = buildWebLocationRequestBodyText('ORD-000042');
+    for (const forbidden of [
+      '22222222-2222-4222-8222-222222222222',
+      '59170000000',
+      'pnid',
+      'token',
+    ]) {
+      expect(text).not.toContain(forbidden);
+    }
+  });
+
+  it('no altera el copy del WhatsApp Flow', () => {
+    // El flujo del Flow no pasa bodyText: conserva su texto original.
+    const flow = buildLocationRequestPayload('59170000001');
+    expect(flow.interactive.body.text).toBe(LOCATION_REQUEST_BODY_TEXT);
+    expect(flow.interactive.body.text).not.toContain('Pedido');
+    expect(flow.interactive.body.text).not.toContain('ORD-');
   });
 });

@@ -1,12 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { createKapsoTransport } from './transport';
 import {
+  buildWebLocationRequestBodyText,
   LOCATION_REQUEST_BODY_TEXT,
   MENU_CTA_BODY_TEXT,
   MENU_CTA_BUTTON_TEXT,
   MENU_URL,
-  WEB_LOCATION_REQUEST_BODY_TEXT,
 } from './messages';
+
+const WEB_LOCATION_REQUEST_BODY_TEXT = buildWebLocationRequestBodyText('ORD-000042');
 
 // URL base oficial confirmada por la documentación de Kapso (client.ts la usa
 // como default; aquí se inyecta explícitamente para no depender del env).
@@ -402,6 +404,117 @@ describe('createKapsoTransport.sendLocationRequest — opciones (Fase 5.2D)', ()
   });
 
   it('bodyText vacío o de solo espacios -> invalid_body_text sin llamar a fetch', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
+    });
+
+    expect(await client.sendLocationRequest('59170000001', { bodyText: '' })).toEqual({
+      ok: false,
+      error: 'invalid_body_text',
+    });
+    expect(await client.sendLocationRequest('59170000001', { bodyText: '   \n\t ' })).toEqual({
+      ok: false,
+      error: 'invalid_body_text',
+    });
+    expect(captured).toHaveLength(0);
+  });
+});
+
+/**
+ * Presupuesto de tiempo por envío (Fase 5.2D.5A).
+ *
+ * Se usan temporizadores falsos para medir el instante EXACTO de aborto sin
+ * esperar segundos reales.
+ */
+describe('createKapsoTransport — timeout por envío', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** fetch que nunca resuelve y rechaza al abortarse. */
+  const hangingFetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      });
+    })) as typeof fetch;
+
+  /** Comprueba que NO aborta antes de `ms` y que SÍ aborta justo en `ms`. */
+  async function expectTimeoutAt(ms: number, call: () => Promise<unknown>) {
+    vi.useFakeTimers();
+    const pending = call();
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toEqual({ ok: false, error: 'timeout' });
+  }
+
+  it('el default del cliente sigue siendo 10 s', async () => {
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: hangingFetch });
+    await expectTimeoutAt(10_000, () => client.sendText('59170000001', 'hola'));
+  });
+
+  it('el CTA del menú conserva 10 s', async () => {
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: hangingFetch });
+    await expectTimeoutAt(10_000, () => client.sendMenuCtaUrl('59170000001'));
+  });
+
+  it('la solicitud de ubicación del WhatsApp Flow conserva 10 s', async () => {
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: hangingFetch });
+    await expectTimeoutAt(10_000, () => client.sendLocationRequest('59170000001'));
+  });
+
+  it('sendText acepta 20 s por envío', async () => {
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: hangingFetch });
+    await expectTimeoutAt(20_000, () =>
+      client.sendText('59170000001', 'hola', { timeoutMs: 20_000 }),
+    );
+  });
+
+  it('sendLocationRequest acepta 20 s por envío', async () => {
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: hangingFetch });
+    await expectTimeoutAt(20_000, () =>
+      client.sendLocationRequest('59170000001', {
+        timeoutMs: 20_000,
+        bodyText: WEB_LOCATION_REQUEST_BODY_TEXT,
+      }),
+    );
+  });
+
+  it('el timeout por envío no altera al siguiente envío del mismo cliente', async () => {
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: hangingFetch });
+    await expectTimeoutAt(20_000, () =>
+      client.sendText('59170000001', 'hola', { timeoutMs: 20_000 }),
+    );
+    // El mismo cliente vuelve a 10 s cuando no se indica nada.
+    await expectTimeoutAt(10_000, () => client.sendText('59170000001', 'hola'));
+  });
+
+  it('un timeout no filtra URL, teléfono ni API key en el resultado', async () => {
+    vi.useFakeTimers();
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: hangingFetch });
+    const pending = client.sendText('59170000001', 'hola', { timeoutMs: 20_000 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const res = await pending;
+
+    const serialized = JSON.stringify(res);
+    expect(serialized).not.toContain('59170000001');
+    expect(serialized).not.toContain('test-api-key');
+    expect(serialized).not.toContain('api.kapso.ai');
+    expect(res).toEqual({ ok: false, error: 'timeout' });
+  });
+});
+
+describe('createKapsoTransport.sendLocationRequest — validación de bodyText', () => {
+  it('bodyText vacío sigue devolviendo invalid_body_text', async () => {
     const captured: Captured[] = [];
     const client = createKapsoTransport({
       ...CONFIG,

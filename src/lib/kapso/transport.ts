@@ -50,11 +50,17 @@ export interface SendOptions {
    * por el que llegó el evento entrante. Si se omite, se usa el del env.
    */
   phoneNumberId?: string | null;
+  /**
+   * Presupuesto de tiempo SOLO para este envío. Permite que las notificaciones
+   * del checkout usen una ventana mayor sin alterar el resto de flujos (webhook,
+   * CTA del menú), que conservan el default de 10 s.
+   */
+  timeoutMs?: number;
 }
 
 export function createKapsoTransport(cfg: KapsoTransportConfig) {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const timeoutMs = cfg.timeoutMs ?? 10_000;
+  const defaultTimeoutMs = cfg.timeoutMs ?? 10_000;
 
   /**
    * POST único hacia `{baseUrl}/{phone_number_id}/messages`.
@@ -65,6 +71,8 @@ export function createKapsoTransport(cfg: KapsoTransportConfig) {
     options?: SendOptions,
   ): Promise<KapsoSendResult> {
     const phoneNumberId = options?.phoneNumberId || cfg.phoneNumberId;
+    // Presupuesto por envío; si no se indica, el default del cliente (10 s).
+    const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -127,7 +135,10 @@ export function createKapsoTransport(cfg: KapsoTransportConfig) {
       } catch {
         return { ok: false, error: 'invalid_body_text' };
       }
-      return postMessage(payload, { phoneNumberId: options?.phoneNumberId });
+      return postMessage(payload, {
+        phoneNumberId: options?.phoneNumberId,
+        timeoutMs: options?.timeoutMs,
+      });
     },
 
     /**
@@ -151,7 +162,10 @@ export function createKapsoTransport(cfg: KapsoTransportConfig) {
       } catch {
         return { ok: false, error: 'invalid_text' };
       }
-      return postMessage(payload, { phoneNumberId: options?.phoneNumberId });
+      return postMessage(payload, {
+        phoneNumberId: options?.phoneNumberId,
+        timeoutMs: options?.timeoutMs,
+      });
     },
 
     /**

@@ -6,7 +6,8 @@ import {
   NotificationPersistenceError,
   ORDER_SELECT,
 } from './service';
-import { WEB_LOCATION_REQUEST_BODY_TEXT } from '@/lib/kapso/messages';
+import { buildWebLocationRequestBodyText } from '@/lib/kapso/messages';
+import { NOTIFICATION_SEND_TIMEOUT_MS } from './retry-policy';
 import type { KapsoClient, KapsoSendResult } from '@/lib/kapso/transport';
 
 const ORDER_ID = '22222222-2222-4222-8222-222222222222';
@@ -311,11 +312,11 @@ describe('createKapsoNotificationSender', () => {
   interface SendTextCall {
     phone: string;
     text: string;
-    options?: { phoneNumberId?: string | null };
+    options?: { phoneNumberId?: string | null; timeoutMs?: number };
   }
   interface SendLocationCall {
     phone: string;
-    options?: { phoneNumberId?: string | null; bodyText?: string };
+    options?: { phoneNumberId?: string | null; bodyText?: string; timeoutMs?: number };
   }
 
   function fakeKapso(result: KapsoSendResult) {
@@ -337,22 +338,41 @@ describe('createKapsoNotificationSender', () => {
     return { client: client as unknown as KapsoClient, textCalls, locationCalls };
   }
 
-  it('sendText pasa el phone_number_id de la sesión y devuelve el wamid', async () => {
+  it('sendText pasa el phone_number_id de la sesión, 20 s y devuelve el wamid', async () => {
     const k = fakeKapso({ ok: true, wamid: 'wamid.CONF' });
     const res = await createKapsoNotificationSender(k.client).sendText(PHONE, 'Hola', PNID);
 
     expect(res).toEqual({ ok: true, wamid: 'wamid.CONF' });
-    expect(k.textCalls).toEqual([{ phone: PHONE, text: 'Hola', options: { phoneNumberId: PNID } }]);
+    expect(k.textCalls).toEqual([
+      {
+        phone: PHONE,
+        text: 'Hola',
+        options: { phoneNumberId: PNID, timeoutMs: NOTIFICATION_SEND_TIMEOUT_MS },
+      },
+    ]);
+    expect(NOTIFICATION_SEND_TIMEOUT_MS).toBe(20_000);
   });
 
-  it('sendLocationRequest usa WEB_LOCATION_REQUEST_BODY_TEXT y el phone_number_id', async () => {
+  it('sendLocationRequest usa el copy con order_number, el phone_number_id y 20 s', async () => {
     const k = fakeKapso({ ok: true, wamid: 'wamid.LOC' });
-    const res = await createKapsoNotificationSender(k.client).sendLocationRequest(PHONE, PNID);
+    const res = await createKapsoNotificationSender(k.client).sendLocationRequest(
+      PHONE,
+      PNID,
+      'ORD-000006',
+    );
 
     expect(res).toEqual({ ok: true, wamid: 'wamid.LOC' });
     expect(k.locationCalls).toEqual([
-      { phone: PHONE, options: { phoneNumberId: PNID, bodyText: WEB_LOCATION_REQUEST_BODY_TEXT } },
+      {
+        phone: PHONE,
+        options: {
+          phoneNumberId: PNID,
+          bodyText: buildWebLocationRequestBodyText('ORD-000006'),
+          timeoutMs: NOTIFICATION_SEND_TIMEOUT_MS,
+        },
+      },
     ]);
+    expect(k.locationCalls[0].options?.bodyText).toContain('ORD-000006');
   });
 
   it('propaga el código de error de Kapso sin detalles adicionales', async () => {
@@ -360,7 +380,10 @@ describe('createKapsoNotificationSender', () => {
     const sender = createKapsoNotificationSender(k.client);
 
     expect(await sender.sendText(PHONE, 'Hola', PNID)).toEqual({ ok: false, error: 'timeout' });
-    expect(await sender.sendLocationRequest(PHONE, PNID)).toEqual({ ok: false, error: 'timeout' });
+    expect(await sender.sendLocationRequest(PHONE, PNID, 'ORD-000006')).toEqual({
+      ok: false,
+      error: 'timeout',
+    });
   });
 
   it('el error http no arrastra el status ni cuerpos', async () => {

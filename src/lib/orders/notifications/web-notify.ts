@@ -54,10 +54,20 @@ export interface NotificationStore {
   markFailed(notificationId: string, claimToken: string, errorCode: string): Promise<boolean>;
 }
 
-/** Envío por Kapso. La implementación real fija el copy web de la ubicación. */
+/**
+ * Envío por Kapso. La implementación real fija el copy web de la ubicación.
+ *
+ * `orderNumber` viaja hasta el sender porque el copy de la solicitud de
+ * ubicación lo incluye: es el token que permite reconciliar el saliente con su
+ * notificación cuando un envío queda ambiguo.
+ */
 export interface NotificationSender {
   sendText(phone: string, text: string, phoneNumberId: string): Promise<SendResult>;
-  sendLocationRequest(phone: string, phoneNumberId: string): Promise<SendResult>;
+  sendLocationRequest(
+    phone: string,
+    phoneNumberId: string,
+    orderNumber: string,
+  ): Promise<SendResult>;
 }
 
 export type ConfirmationOutcome =
@@ -187,7 +197,7 @@ async function processLocationRequest(
   if (!claim.claimed) return locationFromDeniedClaim(claim);
 
   const sent = await safeSend(() =>
-    sender.sendLocationRequest(order.customer_phone, order.phone_number_id),
+    sender.sendLocationRequest(order.customer_phone, order.phone_number_id, order.order_number),
   );
   if (!sent.ok) {
     await safeMarkFailed(store, claim.notificationId, claim.claimToken, sent.error);
@@ -213,7 +223,13 @@ async function dispatch(
     if (!order) return makeResult(orderId, 'not_initialized', 'not_applicable', 'invalid_order');
 
     // Teléfono y phone_number_id SOLO desde la base; no pueden estar vacíos.
-    if (order.customer_phone.trim() === '' || order.phone_number_id.trim() === '') {
+    // `order_number` también es obligatorio: va dentro del copy de la solicitud
+    // de ubicación y es la clave para reconciliar envíos ambiguos.
+    if (
+      order.customer_phone.trim() === '' ||
+      order.phone_number_id.trim() === '' ||
+      order.order_number.trim() === ''
+    ) {
       return makeResult(orderId, 'not_initialized', 'not_applicable', 'invalid_order');
     }
 

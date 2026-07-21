@@ -3,8 +3,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DeliveryType, OrderStatus } from '@/types';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { getKapsoClient } from '@/lib/kapso/client';
-import { WEB_LOCATION_REQUEST_BODY_TEXT } from '@/lib/kapso/messages';
+import { buildWebLocationRequestBodyText } from '@/lib/kapso/messages';
 import type { KapsoClient } from '@/lib/kapso/transport';
+import { NOTIFICATION_SEND_TIMEOUT_MS } from './retry-policy';
 import {
   dispatchExisting,
   initializeAndDispatch,
@@ -197,14 +198,23 @@ export function createSupabaseNotificationStore(supabase: SupabaseClient): Notif
 export function createKapsoNotificationSender(kapso: KapsoClient): NotificationSender {
   return {
     async sendText(phone: string, text: string, phoneNumberId: string): Promise<SendResult> {
-      const res = await kapso.sendText(phone, text, { phoneNumberId });
+      const res = await kapso.sendText(phone, text, {
+        phoneNumberId,
+        timeoutMs: NOTIFICATION_SEND_TIMEOUT_MS,
+      });
       return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, error: res.error };
     },
 
-    async sendLocationRequest(phone: string, phoneNumberId: string): Promise<SendResult> {
+    async sendLocationRequest(
+      phone: string,
+      phoneNumberId: string,
+      orderNumber: string,
+    ): Promise<SendResult> {
       const res = await kapso.sendLocationRequest(phone, {
         phoneNumberId,
-        bodyText: WEB_LOCATION_REQUEST_BODY_TEXT,
+        // El copy incluye el número de pedido: es el token de reconciliación.
+        bodyText: buildWebLocationRequestBodyText(orderNumber),
+        timeoutMs: NOTIFICATION_SEND_TIMEOUT_MS,
       });
       return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, error: res.error };
     },

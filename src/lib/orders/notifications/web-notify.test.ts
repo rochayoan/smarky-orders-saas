@@ -67,6 +67,7 @@ function harness(options: {
   const log: string[] = [];
   const claimed: NotificationType[] = [];
   const sentTexts: string[] = [];
+  const locationOrderNumbers: string[] = [];
   const markConfirmationCalls: MarkCall[] = [];
   const markLocationCalls: MarkCall[] = [];
   const markFailedCalls: MarkCall[] = [];
@@ -114,8 +115,9 @@ function harness(options: {
       if (options.sendTextThrows) throw new Error(SECRET_MESSAGE);
       return options.sendText ?? { ok: true, wamid: 'wamid.CONF' };
     },
-    async sendLocationRequest() {
+    async sendLocationRequest(_phone, _phoneNumberId, orderNumber) {
       log.push('sendLocationRequest');
+      locationOrderNumbers.push(orderNumber);
       if (options.sendLocationThrows) throw new Error(SECRET_MESSAGE);
       return options.sendLocation ?? { ok: true, wamid: 'wamid.LOC' };
     },
@@ -127,6 +129,7 @@ function harness(options: {
     log,
     claimed,
     sentTexts,
+    locationOrderNumbers,
     markConfirmationCalls,
     markLocationCalls,
     markFailedCalls,
@@ -173,6 +176,22 @@ describe('dispatch — delivery', () => {
       'sendLocationRequest',
       'markLocationSent',
     ]);
+  });
+
+  it('pasa el order_number al sender de ubicación (token de reconciliación)', async () => {
+    const h = harness({});
+    await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(h.locationOrderNumbers).toEqual(['ORD-000042']);
+  });
+
+  it('order_number vacío -> invalid_order sin enviar nada', async () => {
+    const h = harness({ loaded: order({ order_number: '   ' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.reason).toBe('invalid_order');
+    expect(h.claimed).toEqual([]);
+    expect(h.log).not.toContain('sendText');
   });
 
   it('marca cada envío con su claim_token correspondiente', async () => {
