@@ -1,0 +1,502 @@
+import { describe, it, expect } from 'vitest';
+import {
+  dispatchExisting,
+  initializeAndDispatch,
+  type ClaimResult,
+  type LoadedOrder,
+  type NotificationSender,
+  type NotificationStore,
+  type NotificationType,
+  type SendResult,
+} from './web-notify';
+
+const ORDER_ID = '22222222-2222-4222-8222-222222222222';
+const PHONE = '59170000000';
+const PNID = 'pnid-sesion';
+const CONFIRM_NOTIF = 'aaaaaaaa-0000-4000-8000-000000000001';
+const LOCATION_NOTIF = 'aaaaaaaa-0000-4000-8000-000000000002';
+const CONFIRM_TOKEN = 'bbbbbbbb-0000-4000-8000-000000000001';
+const LOCATION_TOKEN = 'bbbbbbbb-0000-4000-8000-000000000002';
+/** Mensaje "técnico" que jamás debe aparecer en el resultado. */
+const SECRET_MESSAGE = 'ECONNRESET api.kapso.ai x-api-key=SECRETO';
+
+function order(overrides: Partial<LoadedOrder> = {}): LoadedOrder {
+  return {
+    id: ORDER_ID,
+    order_number: 'ORD-000042',
+    customer_phone: PHONE,
+    customer_name: 'Juan García',
+    delivery_type: 'delivery',
+    status: 'awaiting_location',
+    subtotal_amount: 90,
+    delivery_amount: 0,
+    total_amount: 90,
+    phone_number_id: PNID,
+    location_request_message_id: null,
+    items: [{ product_name_snapshot: 'La Fija', quantity: 2, subtotal: 80 }],
+    ...overrides,
+  };
+}
+
+const CLAIM_OK: Record<NotificationType, ClaimResult> = {
+  confirmation: { claimed: true, notificationId: CONFIRM_NOTIF, claimToken: CONFIRM_TOKEN },
+  location_request: { claimed: true, notificationId: LOCATION_NOTIF, claimToken: LOCATION_TOKEN },
+};
+
+interface MarkCall {
+  notificationId: string;
+  claimToken: string;
+  value: string;
+}
+
+/** Store + sender falsos con bitácora ordenada de acciones. */
+function harness(options: {
+  loaded?: LoadedOrder | null;
+  claims?: Partial<Record<NotificationType, ClaimResult>>;
+  sendText?: SendResult;
+  sendLocation?: SendResult;
+  markConfirmationSent?: boolean;
+  markLocationSent?: boolean;
+  loadThrows?: boolean;
+  initializeThrows?: boolean;
+  claimThrows?: boolean;
+  sendTextThrows?: boolean;
+  sendLocationThrows?: boolean;
+  markFailedThrows?: boolean;
+}) {
+  const log: string[] = [];
+  const claimed: NotificationType[] = [];
+  const sentTexts: string[] = [];
+  const markConfirmationCalls: MarkCall[] = [];
+  const markLocationCalls: MarkCall[] = [];
+  const markFailedCalls: MarkCall[] = [];
+  let initializeCalls = 0;
+
+  const store: NotificationStore = {
+    async initialize() {
+      initializeCalls += 1;
+      log.push('initialize');
+      if (options.initializeThrows) throw new Error('boom');
+    },
+    async loadOrder() {
+      log.push('loadOrder');
+      if (options.loadThrows) throw new Error('boom');
+      return options.loaded === undefined ? order() : options.loaded;
+    },
+    async claim(_orderId, type) {
+      log.push(`claim:${type}`);
+      claimed.push(type);
+      if (options.claimThrows) throw new Error('boom');
+      return options.claims?.[type] ?? CLAIM_OK[type];
+    },
+    async markConfirmationSent(notificationId, claimToken, wamid) {
+      log.push('markConfirmationSent');
+      markConfirmationCalls.push({ notificationId, claimToken, value: wamid });
+      return options.markConfirmationSent ?? true;
+    },
+    async markLocationSent(notificationId, claimToken, wamid) {
+      log.push('markLocationSent');
+      markLocationCalls.push({ notificationId, claimToken, value: wamid });
+      return options.markLocationSent ?? true;
+    },
+    async markFailed(notificationId, claimToken, errorCode) {
+      log.push('markFailed');
+      markFailedCalls.push({ notificationId, claimToken, value: errorCode });
+      if (options.markFailedThrows) throw new Error('boom-markFailed');
+      return true;
+    },
+  };
+
+  const sender: NotificationSender = {
+    async sendText(_phone, text) {
+      log.push('sendText');
+      sentTexts.push(text);
+      if (options.sendTextThrows) throw new Error(SECRET_MESSAGE);
+      return options.sendText ?? { ok: true, wamid: 'wamid.CONF' };
+    },
+    async sendLocationRequest() {
+      log.push('sendLocationRequest');
+      if (options.sendLocationThrows) throw new Error(SECRET_MESSAGE);
+      return options.sendLocation ?? { ok: true, wamid: 'wamid.LOC' };
+    },
+  };
+
+  return {
+    store,
+    sender,
+    log,
+    claimed,
+    sentTexts,
+    markConfirmationCalls,
+    markLocationCalls,
+    markFailedCalls,
+    get initializeCalls() {
+      return initializeCalls;
+    },
+  };
+}
+
+describe('dispatch — pickup', () => {
+  it('envía solo la confirmación y nunca reclama location_request', async () => {
+    const h = harness({ loaded: order({ delivery_type: 'pickup', status: 'confirmed' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: true,
+      orderId: ORDER_ID,
+      confirmation: 'sent',
+      locationRequest: 'not_applicable',
+    });
+    expect(h.claimed).toEqual(['confirmation']);
+    expect(h.log).not.toContain('sendLocationRequest');
+    expect(h.log).not.toContain('claim:location_request');
+  });
+});
+
+describe('dispatch — delivery', () => {
+  it('envía confirmación y luego ubicación, en ese orden exacto', async () => {
+    const h = harness({});
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: true,
+      orderId: ORDER_ID,
+      confirmation: 'sent',
+      locationRequest: 'sent',
+    });
+    expect(h.log).toEqual([
+      'loadOrder',
+      'claim:confirmation',
+      'sendText',
+      'markConfirmationSent',
+      'claim:location_request',
+      'sendLocationRequest',
+      'markLocationSent',
+    ]);
+  });
+
+  it('marca cada envío con su claim_token correspondiente', async () => {
+    const h = harness({});
+    await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(h.markConfirmationCalls).toEqual([
+      { notificationId: CONFIRM_NOTIF, claimToken: CONFIRM_TOKEN, value: 'wamid.CONF' },
+    ]);
+    expect(h.markLocationCalls).toEqual([
+      { notificationId: LOCATION_NOTIF, claimToken: LOCATION_TOKEN, value: 'wamid.LOC' },
+    ]);
+  });
+
+  it('confirmación already_sent permite continuar a la ubicación', async () => {
+    const h = harness({ claims: { confirmation: { claimed: false, status: 'sent' } } });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('already_sent');
+    expect(res.locationRequest).toBe('sent');
+    expect(res.ok).toBe(true);
+    expect(h.log).not.toContain('sendText');
+    expect(h.log).toContain('sendLocationRequest');
+  });
+
+  it('confirmación in_progress bloquea la ubicación', async () => {
+    const h = harness({ claims: { confirmation: { claimed: false, status: 'sending' } } });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('in_progress');
+    expect(res.locationRequest).toBe('blocked');
+    expect(res.ok).toBe(false);
+    expect(h.claimed).toEqual(['confirmation']);
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+
+  it('fallo de la confirmación bloquea la ubicación y queda reintentable', async () => {
+    const h = harness({ sendText: { ok: false, error: 'timeout' } });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('failed');
+    expect(res.locationRequest).toBe('blocked');
+    expect(h.markFailedCalls).toEqual([
+      { notificationId: CONFIRM_NOTIF, claimToken: CONFIRM_TOKEN, value: 'timeout' },
+    ]);
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+
+  it('fallo de la ubicación se marca failed (reintentable) sin tocar el pedido', async () => {
+    const h = harness({ sendLocation: { ok: false, error: 'network_error' } });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('sent');
+    expect(res.locationRequest).toBe('failed');
+    expect(res.ok).toBe(false);
+    expect(h.markFailedCalls).toEqual([
+      { notificationId: LOCATION_NOTIF, claimToken: LOCATION_TOKEN, value: 'network_error' },
+    ]);
+  });
+
+  it('claim no otorgado no envía nada', async () => {
+    const h = harness({
+      claims: {
+        confirmation: { claimed: false, status: 'sending' },
+        location_request: { claimed: false, status: 'sending' },
+      },
+    });
+    await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(h.log).not.toContain('sendText');
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+
+  it('reejecución con todo sent produce cero envíos', async () => {
+    const h = harness({
+      claims: {
+        confirmation: { claimed: false, status: 'sent' },
+        location_request: { claimed: false, status: 'sent' },
+      },
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: true,
+      orderId: ORDER_ID,
+      confirmation: 'already_sent',
+      locationRequest: 'already_sent',
+    });
+    expect(h.sentTexts).toEqual([]);
+    expect(h.log).not.toContain('sendText');
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+
+  it('cierre que no aplica (token perdido) no afirma sent', async () => {
+    const h = harness({ markConfirmationSent: false });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('in_progress');
+    expect(res.locationRequest).toBe('blocked');
+  });
+
+  it('notificación no inicializada se reporta sin enviar', async () => {
+    const h = harness({
+      claims: { confirmation: { claimed: false, reason: 'not_initialized' } },
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('not_initialized');
+    expect(res.locationRequest).toBe('blocked');
+    expect(h.log).not.toContain('sendText');
+  });
+
+  it('delivery confirmado CON solicitud previa: no reclama ni reenvía ubicación', async () => {
+    const h = harness({
+      loaded: order({ status: 'confirmed', location_request_message_id: 'wamid.PREVIO' }),
+      claims: { confirmation: { claimed: false, status: 'sent' } },
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: true,
+      orderId: ORDER_ID,
+      confirmation: 'already_sent',
+      locationRequest: 'already_sent',
+    });
+    // Estado terminal: ni siquiera se reclama la notificación de ubicación.
+    expect(h.claimed).toEqual(['confirmation']);
+    expect(h.log).not.toContain('claim:location_request');
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+
+  it('delivery confirmado SIN solicitud previa: estado inconsistente, no envía nada', async () => {
+    for (const wamid of [null, '   ']) {
+      const h = harness({
+        loaded: order({ status: 'confirmed', location_request_message_id: wamid }),
+      });
+      const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+      expect(res).toEqual({
+        ok: false,
+        orderId: ORDER_ID,
+        confirmation: 'not_initialized',
+        locationRequest: 'not_applicable',
+        reason: 'invalid_order',
+      });
+      expect(h.claimed).toEqual([]);
+      expect(h.log).not.toContain('sendText');
+      expect(h.log).not.toContain('sendLocationRequest');
+    }
+  });
+
+  it('confirmación con claim ya sent no reenvía el texto', async () => {
+    const h = harness({ claims: { confirmation: { claimed: false, status: 'sent' } } });
+    await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(h.sentTexts).toEqual([]);
+    expect(h.log).not.toContain('sendText');
+  });
+});
+
+describe('dispatch — validación de carga', () => {
+  it('pedido inexistente -> invalid_order sin reclamar', async () => {
+    const h = harness({ loaded: null });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: false,
+      orderId: ORDER_ID,
+      confirmation: 'not_initialized',
+      locationRequest: 'not_applicable',
+      reason: 'invalid_order',
+    });
+    expect(h.claimed).toEqual([]);
+  });
+
+  it('teléfono o phone_number_id vacío -> invalid_order', async () => {
+    const noPhone = harness({ loaded: order({ customer_phone: '  ' }) });
+    expect((await dispatchExisting(noPhone.store, noPhone.sender, ORDER_ID)).reason).toBe(
+      'invalid_order',
+    );
+
+    const noPnid = harness({ loaded: order({ phone_number_id: '' }) });
+    expect((await dispatchExisting(noPnid.store, noPnid.sender, ORDER_ID)).reason).toBe(
+      'invalid_order',
+    );
+  });
+
+  it('estado no permitido -> invalid_order sin enviar', async () => {
+    const pickupPending = harness({
+      loaded: order({ delivery_type: 'pickup', status: 'awaiting_location' }),
+    });
+    const res = await dispatchExisting(pickupPending.store, pickupPending.sender, ORDER_ID);
+    expect(res.reason).toBe('invalid_order');
+    expect(pickupPending.log).not.toContain('sendText');
+
+    const draft = harness({ loaded: order({ status: 'draft' }) });
+    expect((await dispatchExisting(draft.store, draft.sender, ORDER_ID)).reason).toBe(
+      'invalid_order',
+    );
+  });
+
+  it('pedido sin ítems -> missing_items sin enviar', async () => {
+    const h = harness({ loaded: order({ items: [] }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.reason).toBe('missing_items');
+    expect(res.ok).toBe(false);
+    expect(h.claimed).toEqual([]);
+  });
+});
+
+describe('dispatch — errores no se propagan', () => {
+  it('error del store al cargar no lanza', async () => {
+    const h = harness({ loadThrows: true });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: false,
+      orderId: ORDER_ID,
+      confirmation: 'failed',
+      locationRequest: 'not_applicable',
+      reason: 'persistence_error',
+    });
+  });
+
+  it('error del store al reclamar no lanza', async () => {
+    const h = harness({ claimThrows: true });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+    expect(res.reason).toBe('persistence_error');
+    expect(res.ok).toBe(false);
+  });
+
+  it('sendText que lanza -> markFailed(network_error) y ubicación bloqueada', async () => {
+    const h = harness({ sendTextThrows: true });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: false,
+      orderId: ORDER_ID,
+      confirmation: 'failed',
+      locationRequest: 'blocked',
+    });
+    // Excepción del sender: network_error, NO persistence_error.
+    expect(res.reason).toBeUndefined();
+    expect(h.markFailedCalls).toEqual([
+      { notificationId: CONFIRM_NOTIF, claimToken: CONFIRM_TOKEN, value: 'network_error' },
+    ]);
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+
+  it('sendLocationRequest que lanza -> markFailed(network_error)', async () => {
+    const h = harness({ sendLocationThrows: true });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('sent');
+    expect(res.locationRequest).toBe('failed');
+    expect(res.reason).toBeUndefined();
+    expect(h.markFailedCalls).toEqual([
+      { notificationId: LOCATION_NOTIF, claimToken: LOCATION_TOKEN, value: 'network_error' },
+    ]);
+  });
+
+  it('markFailed que también falla devuelve resultado seguro sin lanzar', async () => {
+    const h = harness({ sendTextThrows: true, markFailedThrows: true });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('failed');
+    expect(res.locationRequest).toBe('blocked');
+    expect(res.ok).toBe(false);
+  });
+
+  it('no filtra el mensaje original de ninguna excepción', async () => {
+    const senderHarness = harness({ sendTextThrows: true });
+    const fromSender = await dispatchExisting(senderHarness.store, senderHarness.sender, ORDER_ID);
+
+    const storeHarness = harness({ claimThrows: true });
+    const fromStore = await dispatchExisting(storeHarness.store, storeHarness.sender, ORDER_ID);
+
+    for (const res of [fromSender, fromStore]) {
+      const serialized = JSON.stringify(res);
+      expect(serialized).not.toContain(SECRET_MESSAGE);
+      expect(serialized).not.toContain('ECONNRESET');
+      expect(serialized).not.toContain('SECRETO');
+      expect(serialized).not.toContain('boom');
+    }
+  });
+});
+
+describe('modos explícitos de inicialización', () => {
+  it('initializeAndDispatch llama initialize antes de cargar', async () => {
+    const h = harness({});
+    await initializeAndDispatch(h.store, h.sender, ORDER_ID);
+
+    expect(h.initializeCalls).toBe(1);
+    expect(h.log[0]).toBe('initialize');
+    expect(h.log[1]).toBe('loadOrder');
+  });
+
+  it('dispatchExisting NO llama initialize', async () => {
+    const h = harness({});
+    await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(h.initializeCalls).toBe(0);
+    expect(h.log).not.toContain('initialize');
+  });
+
+  it('fallo de initialize no lanza y detiene el dispatch', async () => {
+    const h = harness({ initializeThrows: true });
+    const res = await initializeAndDispatch(h.store, h.sender, ORDER_ID);
+
+    expect(res.reason).toBe('persistence_error');
+    expect(h.log).toEqual(['initialize']);
+  });
+});
+
+describe('resultado seguro', () => {
+  it('nunca expone teléfono, phone_number_id, claim_token, wamid ni texto', async () => {
+    const h = harness({});
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+    const serialized = JSON.stringify(res);
+
+    for (const secret of [PHONE, PNID, CONFIRM_TOKEN, LOCATION_TOKEN, 'wamid.', 'Recibí']) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(Object.keys(res).sort()).toEqual(['confirmation', 'locationRequest', 'ok', 'orderId']);
+  });
+});
