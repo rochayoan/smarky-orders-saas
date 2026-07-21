@@ -10,8 +10,30 @@ import { z } from 'zod';
 export const LOCATION_REQUEST_BODY_TEXT =
   'Por favor comparte tu ubicación actual para coordinar el delivery.';
 
-/** Payload exacto del location_request_message (formato Kapso/WhatsApp Cloud). */
-export function buildLocationRequestPayload(toDigits: string) {
+/**
+ * Cuerpo del location_request_message para el checkout WEB (Fase 5.2D).
+ * Es una constante separada: el copy por defecto del WhatsApp Flow NO cambia.
+ */
+export const WEB_LOCATION_REQUEST_BODY_TEXT =
+  '📍 Envíame tu ubicación GPS, por favor, para calcular el costo del envío 😊';
+
+/**
+ * Payload exacto del location_request_message (formato Kapso/WhatsApp Cloud).
+ *
+ * `bodyText` es opcional y solo cambia `interactive.body.text`; cuando se omite
+ * (undefined) se conserva EXACTAMENTE el texto del WhatsApp Flow. Si se pasa
+ * explícitamente, no puede estar vacío ni ser solo espacios. La forma del
+ * payload (`interactive.type = 'location_request_message'`,
+ * `action.name = 'send_location'`) no varía. `toDigits` se espera ya normalizado
+ * (lo hace el transporte).
+ */
+export function buildLocationRequestPayload(
+  toDigits: string,
+  bodyText: string = LOCATION_REQUEST_BODY_TEXT,
+) {
+  if (bodyText.trim() === '') {
+    throw new Error('buildLocationRequestPayload: bodyText must not be empty');
+  }
   return {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
@@ -20,11 +42,36 @@ export function buildLocationRequestPayload(toDigits: string) {
     interactive: {
       type: 'location_request_message',
       body: {
-        text: LOCATION_REQUEST_BODY_TEXT,
+        text: bodyText,
       },
       action: {
         name: 'send_location',
       },
+    },
+  } as const;
+}
+
+/**
+ * Payload de un mensaje de texto simple (formato Kapso/WhatsApp Cloud).
+ *
+ * No incluye `preview_url`: el formato actual de Kapso no lo exige y su omisión
+ * deja el comportamiento por defecto de WhatsApp (sin previsualización de enlaces).
+ *
+ * `toDigits` se espera ya normalizado (lo hace el transporte). `text` se envía
+ * verbatim —incluidos saltos de línea— y no puede estar vacío ni ser solo
+ * espacios (invariante del emisor, no una condición de runtime).
+ */
+export function buildTextPayload(toDigits: string, text: string) {
+  if (text.trim() === '') {
+    throw new Error('buildTextPayload: text must not be empty');
+  }
+  return {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: toDigits,
+    type: 'text',
+    text: {
+      body: text,
     },
   } as const;
 }

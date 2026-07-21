@@ -2,6 +2,7 @@ import { normalizePhone } from '@/lib/phone';
 import {
   buildLocationRequestPayload,
   buildMenuCtaPayload,
+  buildTextPayload,
   kapsoSendResponseSchema,
 } from './messages';
 
@@ -17,7 +18,14 @@ export type KapsoSendResult =
   | { ok: true; wamid: string }
   | {
       ok: false;
-      error: 'invalid_phone' | 'http_error' | 'invalid_response' | 'timeout' | 'network_error';
+      error:
+        | 'invalid_phone'
+        | 'invalid_text'
+        | 'invalid_body_text'
+        | 'http_error'
+        | 'invalid_response'
+        | 'timeout'
+        | 'network_error';
       status?: number;
     };
 
@@ -99,11 +107,51 @@ export function createKapsoTransport(cfg: KapsoTransportConfig) {
     /**
      * Envía un `location_request_message` y devuelve el wamid de
      * `response.messages[0].id`. No lanza: devuelve errores tipados.
+     *
+     * `options` es opcional y retrocompatible: sin él conserva el comportamiento
+     * previo (phone_number_id del entorno, copy por defecto del WhatsApp Flow).
+     * `options.phoneNumberId` responde por otro número; `options.bodyText`
+     * cambia solo el texto del cuerpo (p. ej. el copy del checkout web).
      */
-    async sendLocationRequest(customerPhone: string): Promise<KapsoSendResult> {
+    async sendLocationRequest(
+      customerPhone: string,
+      options?: SendOptions & { bodyText?: string },
+    ): Promise<KapsoSendResult> {
       const to = normalizePhone(customerPhone);
       if (!to) return { ok: false, error: 'invalid_phone' };
-      return postMessage(buildLocationRequestPayload(to));
+      // El builder lanza si se pasa un bodyText vacío/solo espacios; aquí se
+      // traduce a un error tipado y NO se llama a fetch.
+      let payload: ReturnType<typeof buildLocationRequestPayload>;
+      try {
+        payload = buildLocationRequestPayload(to, options?.bodyText);
+      } catch {
+        return { ok: false, error: 'invalid_body_text' };
+      }
+      return postMessage(payload, { phoneNumberId: options?.phoneNumberId });
+    },
+
+    /**
+     * Envía un mensaje de texto simple y devuelve el wamid. No lanza: devuelve
+     * los mismos errores tipados que el resto de envíos (invalid_phone,
+     * http_error, invalid_response, timeout, network_error).
+     * `options.phoneNumberId` permite responder por el número indicado.
+     */
+    async sendText(
+      customerPhone: string,
+      text: string,
+      options?: SendOptions,
+    ): Promise<KapsoSendResult> {
+      const to = normalizePhone(customerPhone);
+      if (!to) return { ok: false, error: 'invalid_phone' };
+      // El builder lanza si el texto está vacío/solo espacios; aquí se traduce a
+      // un error tipado y NO se llama a fetch.
+      let payload: ReturnType<typeof buildTextPayload>;
+      try {
+        payload = buildTextPayload(to, text);
+      } catch {
+        return { ok: false, error: 'invalid_text' };
+      }
+      return postMessage(payload, { phoneNumberId: options?.phoneNumberId });
     },
 
     /**

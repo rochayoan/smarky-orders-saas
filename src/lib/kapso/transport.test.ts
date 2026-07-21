@@ -5,6 +5,7 @@ import {
   MENU_CTA_BODY_TEXT,
   MENU_CTA_BUTTON_TEXT,
   MENU_URL,
+  WEB_LOCATION_REQUEST_BODY_TEXT,
 } from './messages';
 
 // URL base oficial confirmada por la documentación de Kapso (client.ts la usa
@@ -238,5 +239,183 @@ describe('createKapsoTransport.sendMenuCtaUrl (Fase 5.2A)', () => {
       ok: false,
       error: 'invalid_response',
     });
+  });
+});
+
+describe('createKapsoTransport.sendText (Fase 5.2D)', () => {
+  it('envía el payload de texto correcto y devuelve el wamid', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.TXT_1' }] }, captured),
+    });
+
+    const res = await client.sendText('59170000001', 'Hola 👋');
+    expect(res).toEqual({ ok: true, wamid: 'wamid.TXT_1' });
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0].method).toBe('POST');
+    expect(captured[0].headers['x-api-key']).toBe('test-api-key');
+    expect(captured[0].body).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '59170000001',
+      type: 'text',
+      text: { body: 'Hola 👋' },
+    });
+  });
+
+  it('usa el phone_number_id recibido en la ruta (no el del entorno)', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.TXT_2' }] }, captured),
+    });
+
+    await client.sendText('59170000001', 'Con pnid del evento', { phoneNumberId: 'pnid-evento' });
+    expect(captured[0].url).toBe(
+      'https://api.kapso.ai/meta/whatsapp/v24.0/pnid-evento/messages',
+    );
+  });
+
+  it('sin phone_number_id explícito usa el del entorno', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.TXT_3' }] }, captured),
+    });
+
+    await client.sendText('59170000001', 'Sin pnid');
+    expect(captured[0].url).toBe('https://api.kapso.ai/meta/whatsapp/v24.0/pnid-1/messages');
+  });
+
+  it('normaliza el teléfono y rechaza el vacío sin llamar a fetch', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.TXT_4' }] }, captured),
+    });
+
+    await client.sendText('+591 7000-0001', 'Normaliza');
+    expect((captured[0].body as { to: string }).to).toBe('59170000001');
+
+    expect(await client.sendText('', 'x')).toEqual({ ok: false, error: 'invalid_phone' });
+    expect(captured).toHaveLength(1); // el segundo no llamó a fetch
+  });
+
+  it('texto vacío o de solo espacios -> invalid_text sin llamar a fetch', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
+    });
+
+    expect(await client.sendText('59170000001', '')).toEqual({ ok: false, error: 'invalid_text' });
+    expect(await client.sendText('59170000001', '   \n\t ')).toEqual({
+      ok: false,
+      error: 'invalid_text',
+    });
+    expect(captured).toHaveLength(0);
+  });
+
+  it('propaga los errores tipados: http_error, invalid_response, timeout', async () => {
+    const httpError = createKapsoTransport({ ...CONFIG, fetchImpl: fakeFetch(500, {}) });
+    expect(await httpError.sendText('59170000001', 'x')).toEqual({
+      ok: false,
+      error: 'http_error',
+      status: 500,
+    });
+
+    const badShape = createKapsoTransport({ ...CONFIG, fetchImpl: fakeFetch(200, { messages: [] }) });
+    expect(await badShape.sendText('59170000001', 'x')).toEqual({
+      ok: false,
+      error: 'invalid_response',
+    });
+
+    const hangingFetch = ((url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        });
+      })) as typeof fetch;
+    const timeoutClient = createKapsoTransport({ ...CONFIG, timeoutMs: 10, fetchImpl: hangingFetch });
+    expect(await timeoutClient.sendText('59170000001', 'x')).toEqual({ ok: false, error: 'timeout' });
+  });
+});
+
+describe('createKapsoTransport.sendLocationRequest — opciones (Fase 5.2D)', () => {
+  it('sin opciones conserva el flujo anterior: copy por defecto y pnid del entorno', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.LOC_D1' }] }, captured),
+    });
+
+    const res = await client.sendLocationRequest('59170000001');
+    expect(res).toEqual({ ok: true, wamid: 'wamid.LOC_D1' });
+    expect(captured[0].url).toBe('https://api.kapso.ai/meta/whatsapp/v24.0/pnid-1/messages');
+    expect(captured[0].body).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '59170000001',
+      type: 'interactive',
+      interactive: {
+        type: 'location_request_message',
+        body: { text: LOCATION_REQUEST_BODY_TEXT },
+        action: { name: 'send_location' },
+      },
+    });
+  });
+
+  it('propaga phoneNumberId a la ruta', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.LOC_D2' }] }, captured),
+    });
+
+    await client.sendLocationRequest('59170000001', { phoneNumberId: 'pnid-evento' });
+    expect(captured[0].url).toBe(
+      'https://api.kapso.ai/meta/whatsapp/v24.0/pnid-evento/messages',
+    );
+  });
+
+  it('propaga bodyText personalizado sin alterar type ni action.name', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.LOC_D3' }] }, captured),
+    });
+
+    await client.sendLocationRequest('59170000001', { bodyText: WEB_LOCATION_REQUEST_BODY_TEXT });
+    expect(captured[0].body).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '59170000001',
+      type: 'interactive',
+      interactive: {
+        type: 'location_request_message',
+        body: { text: WEB_LOCATION_REQUEST_BODY_TEXT },
+        action: { name: 'send_location' },
+      },
+    });
+  });
+
+  it('bodyText vacío o de solo espacios -> invalid_body_text sin llamar a fetch', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
+    });
+
+    expect(await client.sendLocationRequest('59170000001', { bodyText: '' })).toEqual({
+      ok: false,
+      error: 'invalid_body_text',
+    });
+    expect(await client.sendLocationRequest('59170000001', { bodyText: '   \n\t ' })).toEqual({
+      ok: false,
+      error: 'invalid_body_text',
+    });
+    expect(captured).toHaveLength(0);
   });
 });
