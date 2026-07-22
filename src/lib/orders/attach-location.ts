@@ -27,15 +27,19 @@ export interface LocationOrderRow {
   location_request_message_id: string | null;
   delivery_latitude: number | null;
   delivery_longitude: number | null;
+  confirmed_at: string | null;
 }
 
 export interface AttachLocationStore {
   findByLocationRequestMessageId(contextId: string): Promise<LocationOrderRow | null>;
   /**
-   * Atómico: UPDATE … WHERE id=? AND location_request_message_id=? AND
-   * status='awaiting_location' AND delivery_latitude IS NULL AND
-   * delivery_longitude IS NULL. Devuelve la fila actualizada o `null` si la
-   * condición ya no se cumplía (perdió la carrera).
+   * Atómico: UPDATE … SET …, status='confirmed', confirmed_at=? WHERE id=? AND
+   * location_request_message_id=? AND status='awaiting_location' AND
+   * delivery_latitude IS NULL AND delivery_longitude IS NULL. Devuelve la fila
+   * actualizada o `null` si la condición ya no se cumplía (perdió la carrera).
+   *
+   * `confirmedAt` viene ya resuelto por el llamador con semántica coalesce
+   * (conserva el `confirmed_at` previo si existía; usa "ahora" solo si era NULL).
    */
   attachIfPending(input: {
     orderId: string;
@@ -44,6 +48,7 @@ export interface AttachLocationStore {
     longitude: number;
     address: string | null;
     name: string | null;
+    confirmedAt: string;
   }): Promise<LocationOrderRow | null>;
 }
 
@@ -110,6 +115,11 @@ export async function attachLocation(
     return { result: 'invalid_status' };
   }
 
+  // Coalesce: si el pedido ya tenía `confirmed_at` (p. ej. lo fijó la confirmación
+  // del Flow al pasar a awaiting_location), se conserva; si era NULL (camino web),
+  // se sella con el instante de esta confirmación por ubicación. Nunca se sobrescribe.
+  const confirmedAt = order.confirmed_at ?? new Date().toISOString();
+
   const updated = await store.attachIfPending({
     orderId: order.id,
     contextId: input.contextId,
@@ -117,6 +127,7 @@ export async function attachLocation(
     longitude: input.longitude,
     address: input.address ?? null,
     name: input.name ?? null,
+    confirmedAt,
   });
 
   if (updated) return { result: 'attached', order: toView(updated) };

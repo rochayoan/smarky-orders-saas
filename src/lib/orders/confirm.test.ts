@@ -38,6 +38,9 @@ class FakeConfirmStore implements OrderConfirmationStore {
     this.row = row;
   }
 
+  /** Último confirmedAt solicitado al store (para verificar el sellado). */
+  lastConfirmedAt: string | undefined;
+
   async findById(id: string): Promise<DraftOrderRow | null> {
     if (this.confirmCalls > 0 && this.reReadRow !== undefined) return this.reReadRow;
     return this.row && this.row.id === id ? { ...this.row } : null;
@@ -54,6 +57,7 @@ class FakeConfirmStore implements OrderConfirmationStore {
     confirmedAt: string;
   }): Promise<ConfirmIfDraftResult> {
     this.confirmCalls += 1;
+    this.lastConfirmedAt = input.confirmedAt;
     if (this.forceConfirm === 'unique') return { uniqueViolation: true };
     if (this.forceConfirm === 'null') return null;
     if (this.row && this.row.status === 'draft' && this.row.source_message_id === null) {
@@ -88,6 +92,19 @@ describe('confirmOrderDraft', () => {
       expect(res.order.order_number).toBe('ORD-000001');
     }
     expect(store.row?.source_message_id).toBe(MSG_ID);
+  });
+
+  it('pickup sigue sellando confirmed_at al confirmar (sin cambios en 5.2D.5A.1)', async () => {
+    const store = new FakeConfirmStore(draft({ delivery_type: 'pickup' }));
+    const before = Date.now();
+    const res = await confirmOrderDraft(store, input());
+    const after = Date.now();
+
+    expect(res.result).toBe('confirmed');
+    expect(store.lastConfirmedAt).toBeDefined();
+    const stamped = Date.parse(store.lastConfirmedAt!);
+    expect(stamped).toBeGreaterThanOrEqual(before);
+    expect(stamped).toBeLessThanOrEqual(after);
   });
 
   it('deja un delivery en awaiting_location', async () => {

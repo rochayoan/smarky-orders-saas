@@ -171,7 +171,7 @@ export function ensureLocationRequestForOrder(orderId: string): Promise<EnsureLo
 // ── Asociación de ubicación entrante (Fase 3.3B) ─────────────────────────
 
 const LOCATION_ATTACH_COLUMNS =
-  'id, order_number, status, customer_phone, location_request_message_id, delivery_latitude, delivery_longitude';
+  'id, order_number, status, customer_phone, location_request_message_id, delivery_latitude, delivery_longitude, confirmed_at';
 
 function toLocationAttachRow(row: Record<string, unknown>): LocationAttachRow {
   return {
@@ -183,6 +183,7 @@ function toLocationAttachRow(row: Record<string, unknown>): LocationAttachRow {
       (row.location_request_message_id as string | null) ?? null,
     delivery_latitude: (row.delivery_latitude as number | null) ?? null,
     delivery_longitude: (row.delivery_longitude as number | null) ?? null,
+    confirmed_at: (row.confirmed_at as string | null) ?? null,
   };
 }
 
@@ -203,6 +204,8 @@ export function createSupabaseLocationAttachStore(
 
     async attachIfPending(input): Promise<LocationAttachRow | null> {
       // Atómico: solo escribe si sigue awaiting_location y sin ubicación previa.
+      // `confirmed_at` llega ya resuelto (coalesce en la capa pura): conserva el
+      // valor previo si existía o sella el instante de esta confirmación.
       const { data, error } = await supabase
         .from('orders')
         .update({
@@ -211,6 +214,7 @@ export function createSupabaseLocationAttachStore(
           delivery_address: input.address,
           delivery_location_name: input.name,
           status: 'confirmed',
+          confirmed_at: input.confirmedAt,
         })
         .eq('id', input.orderId)
         .eq('location_request_message_id', input.contextId)

@@ -18,6 +18,7 @@ function row(overrides: Partial<LocationOrderRow> = {}): LocationOrderRow {
     location_request_message_id: CONTEXT_ID,
     delivery_latitude: null,
     delivery_longitude: null,
+    confirmed_at: null,
     ...overrides,
   };
 }
@@ -53,6 +54,9 @@ class FakeAttachStore implements AttachLocationStore {
     return this.row ? { ...this.row } : null;
   }
 
+  /** Último confirmedAt que la capa pura pidió persistir (coalesce ya aplicado). */
+  lastConfirmedAt: string | undefined;
+
   async attachIfPending(input: {
     orderId: string;
     contextId: string;
@@ -60,8 +64,10 @@ class FakeAttachStore implements AttachLocationStore {
     longitude: number;
     address: string | null;
     name: string | null;
+    confirmedAt: string;
   }): Promise<LocationOrderRow | null> {
     this.attachCalls += 1;
+    this.lastConfirmedAt = input.confirmedAt;
     if (this.loseRace) return null;
     if (
       this.row &&
@@ -74,6 +80,8 @@ class FakeAttachStore implements AttachLocationStore {
         delivery_latitude: input.latitude,
         delivery_longitude: input.longitude,
         status: 'confirmed',
+        // Espeja el UPDATE atómico real: SET …, confirmed_at = input.confirmedAt.
+        confirmed_at: input.confirmedAt,
       };
       return { ...this.row };
     }
@@ -174,5 +182,83 @@ describe('attachLocation', () => {
     );
     const res = await attachLocation(store, input());
     expect(res.result).toBe('already_attached');
+  });
+});
+
+describe('attachLocation — consistencia de confirmed_at (Fase 5.2D.5A.1)', () => {
+  const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+  it('delivery awaiting_location + ubicación válida: confirmed + confirmed_at sellado + coords', async () => {
+    const store = new FakeAttachStore(row()); // confirmed_at: null
+    const before = Date.now();
+    const res = await attachLocation(store, input());
+    const after = Date.now();
+
+    expect(res.result).toBe('attached');
+    expect(store.row?.status).toBe('confirmed');
+    expect(store.row?.delivery_latitude).toBe(-17.7833);
+    expect(store.row?.delivery_longitude).toBe(-63.1821);
+
+    // confirmed_at pasó de NULL a un timestamp real (no nulo, ISO, ~ahora).
+    expect(store.row?.confirmed_at).not.toBeNull();
+    expect(store.row?.confirmed_at).toMatch(ISO_RE);
+    const stamped = Date.parse(store.row!.confirmed_at!);
+    expect(stamped).toBeGreaterThanOrEqual(before);
+    expect(stamped).toBeLessThanOrEqual(after);
+  });
+
+  it('pedido con confirmed_at previo (camino Flow) + ubicación: CONSERVA el timestamp original', async () => {
+    const original = '2026-07-21T14:00:00.000Z';
+    const store = new FakeAttachStore(row({ confirmed_at: original }));
+
+    const res = await attachLocation(store, input());
+
+    expect(res.result).toBe('attached');
+    // Coalesce: nunca se sobrescribe un confirmed_at existente.
+    expect(store.lastConfirmedAt).toBe(original);
+    expect(store.row?.confirmed_at).toBe(original);
+    // Y aun así las coordenadas quedan guardadas.
+    expect(store.row?.delivery_latitude).toBe(-17.7833);
+  });
+
+  it('webhook duplicado (ubicación ya adjunta): confirmed_at intacto, sin reescritura', async () => {
+    const original = '2026-07-21T14:00:00.000Z';
+    const store = new FakeAttachStore(
+      row({
+        status: 'confirmed',
+        delivery_latitude: -17.7833,
+        delivery_longitude: -63.1821,
+        confirmed_at: original,
+      }),
+    );
+
+    const res = await attachLocation(store, input()); // mismas coords
+    expect(res.result).toBe('already_attached');
+    expect(store.attachCalls).toBe(0); // no toca la fila
+    expect(store.row?.confirmed_at).toBe(original); // sin cambios
+  });
+
+  it('context.id incorrecto (no matchea ningún pedido): no confirma, no sella confirmed_at', async () => {
+    const store = new FakeAttachStore(null); // findByLocationRequestMessageId -> null
+    const res = await attachLocation(store, input());
+    expect(res).toEqual({ result: 'not_found' });
+    expect(store.attachCalls).toBe(0);
+    expect(store.lastConfirmedAt).toBeUndefined();
+  });
+
+  it('teléfono incorrecto: no confirma, confirmed_at permanece null', async () => {
+    const store = new FakeAttachStore(row({ customer_phone: '59179999999' }));
+    const res = await attachLocation(store, input());
+    expect(res).toEqual({ result: 'phone_mismatch' });
+    expect(store.attachCalls).toBe(0);
+    expect(store.row?.confirmed_at).toBeNull();
+  });
+
+  it('status inválido (no awaiting_location): no confirma, confirmed_at permanece null', async () => {
+    const store = new FakeAttachStore(row({ status: 'draft' }));
+    const res = await attachLocation(store, input());
+    expect(res).toEqual({ result: 'invalid_status' });
+    expect(store.attachCalls).toBe(0);
+    expect(store.row?.confirmed_at).toBeNull();
   });
 });
