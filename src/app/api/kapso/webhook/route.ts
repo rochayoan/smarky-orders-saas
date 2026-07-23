@@ -9,6 +9,7 @@ import {
   ensureLocationRequestForOrder,
 } from '@/lib/orders/service';
 import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
+import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
 import {
   handleKapsoWebhook,
   type InsertProcessingInput,
@@ -108,15 +109,18 @@ export async function POST(request: Request): Promise<Response> {
   };
 
   try {
+    const supabase = getSupabaseAdmin();
     const result = await handleKapsoWebhook({
       rawBody,
       headers,
       secret: env.KAPSO_WEBHOOK_SECRET ?? '',
-      store: createSupabaseWebhookStore(getSupabaseAdmin()),
+      store: createSupabaseWebhookStore(supabase),
       confirmOrder: confirmDraftOrder,
       ensureLocationRequest: ensureLocationRequestForOrder,
       attachOrderLocation: attachLocationForOrder,
       sendMenuCta: sendMenuCtaMessage,
+      // Fase 5.2D.5C: reconciliación de eventos salientes de Kapso.
+      outbound: createSupabaseOutboundStore(supabase),
     });
 
     // Logs estructurados sin secretos (nunca firma, secreto ni payload completo).

@@ -3,6 +3,11 @@ import { normalizePhone } from '@/lib/phone';
 import { extractMessageContext, isBatchedPayload, parseNfmReply } from '@/lib/flow/nfm';
 import { parseLocationMessage } from '@/lib/flow/location-message';
 import { isMenuTriggerMessage } from './menu-trigger';
+import { isOutboundEventName, parseOutboundEvent } from '@/lib/orders/notifications/outbound-event';
+import {
+  processOutboundEvent,
+  type OutboundReconciliationStore,
+} from '@/lib/orders/notifications/outbound-webhook';
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
 import type { EnsureLocationResult } from '@/lib/orders/location';
 import type { AttachLocationInput, AttachLocationResult } from '@/lib/orders/attach-location';
@@ -136,6 +141,12 @@ export interface HandleKapsoWebhookParams {
   ensureLocationRequest: EnsureLocationRequest;
   attachOrderLocation: AttachOrderLocation;
   sendMenuCta: SendMenuCta;
+  /**
+   * Store de reconciliación outbound (Fase 5.2D.5C). Opcional: si no se inyecta,
+   * los eventos salientes de Kapso se ignoran con 200 (comportamiento previo),
+   * de modo que el resto del webhook sigue funcionando sin cambios.
+   */
+  outbound?: OutboundReconciliationStore;
 }
 
 const DUPLICATE: WebhookResult = {
@@ -402,10 +413,16 @@ export async function handleKapsoWebhook(
     };
   }
 
-  // 4. Solo procesamos whatsapp.message.received; el resto se ignora con 200.
-  if (headers.event !== KAPSO_SUPPORTED_EVENT) {
+  // 4. Eventos que procesamos: whatsapp.message.received (entrante) y, si hay
+  // store de reconciliación inyectado, los cuatro salientes (Fase 5.2D.5C). El
+  // resto se ignora con 200. Sin `outbound`, los salientes también se ignoran.
+  const isReceived = headers.event === KAPSO_SUPPORTED_EVENT;
+  const isOutbound = params.outbound != null && isOutboundEventName(headers.event);
+  if (!isReceived && !isOutbound) {
     return { status: 200, body: { ok: true, ignored: true }, outcome: 'ignored' };
   }
+  // Tras el guard, el evento es uno de los soportados: no puede ser null.
+  const eventName = headers.event as string;
 
   // 5. Idempotency key obligatorio.
   const key = headers.idempotencyKey ?? '';
@@ -417,8 +434,15 @@ export async function handleKapsoWebhook(
     };
   }
 
-  // Contexto del mensaje (payload V2 canónico en la raíz).
-  const ctx = extractMessageContext(payload);
+  // Contexto según el tipo de evento. El `message_id` idempotente es el wamid
+  // entrante (received) o el saliente (outbound).
+  const ctx = isReceived ? extractMessageContext(payload) : null;
+  const outboundParsed = isReceived ? null : parseOutboundEvent(headers.event, payload);
+  const messageId = isReceived
+    ? ctx!.messageId
+    : outboundParsed!.ok
+      ? outboundParsed!.event.externalMessageId
+      : null;
 
   // 6. Idempotencia por estado.
   const existing = await store.findByKey(key);
@@ -436,8 +460,8 @@ export async function handleKapsoWebhook(
   } else {
     const inserted = await store.insertProcessing({
       event_id: key,
-      event_name: headers.event,
-      message_id: ctx.messageId,
+      event_name: eventName,
+      message_id: messageId,
       payload,
     });
     if ('duplicate' in inserted) return IN_PROGRESS;
@@ -446,12 +470,18 @@ export async function handleKapsoWebhook(
 
   // 7. Procesamiento -> processed | failed.
   try {
-    const body = await processMessage(ctx, {
-      confirmOrder,
-      ensureLocationRequest,
-      attachOrderLocation,
-      sendMenuCta,
-    });
+    let body: Record<string, unknown>;
+    if (isReceived) {
+      body = await processMessage(ctx!, {
+        confirmOrder,
+        ensureLocationRequest,
+        attachOrderLocation,
+        sendMenuCta,
+      });
+    } else {
+      const outboundResult = await processOutboundEvent(outboundParsed!, params.outbound!);
+      body = outboundResult as unknown as Record<string, unknown>;
+    }
     await store.markProcessed(rowId);
     return { status: 200, body, outcome: 'processed' };
   } catch (error) {

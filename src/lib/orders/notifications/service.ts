@@ -2,12 +2,28 @@ import 'server-only';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DeliveryType, OrderStatus } from '@/types';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
+import { getServerEnv } from '@/lib/env/env';
 import { getKapsoClient } from '@/lib/kapso/client';
 import { buildWebLocationRequestBodyText } from '@/lib/kapso/messages';
+import { createKapsoMessageHistory } from '@/lib/kapso/message-history';
+import { normalizePhone } from '@/lib/phone';
 import type { KapsoClient } from '@/lib/kapso/transport';
 import { NOTIFICATION_SEND_TIMEOUT_MS } from './retry-policy';
 import { RECOVERY_STATUSES, type RecoveryStatus } from './recovery-state';
 import type { NotificationStateRow, NotificationStatesResult } from './retry-plan';
+import type {
+  OutboundReconciliationStore,
+  ResolvedOrder,
+  WebhookSentResult,
+} from './outbound-webhook';
+import type {
+  ClaimReconResult,
+  ReconcileContext,
+  ReconcileDeps,
+  ReconcileRow,
+  RescheduleResult,
+  ScheduleResult,
+} from './reconcile-runner';
 import {
   dispatchExisting,
   initializeAndDispatch,
@@ -348,4 +364,317 @@ export function scheduleWebOrderNotificationSend(
   notificationType: NotificationType,
 ): Promise<boolean> {
   return scheduleNotificationSend(getSupabaseAdmin(), orderId, notificationType);
+}
+
+// ============================================================================
+// Reconciliación outbound (Fase 5.2D.5C) — wrappers de las RPC de 0005.
+//
+// Todos devuelven resultados tipados y saneados. Un resultado desconocido NUNCA
+// autoriza un envío: se degrada a un valor seguro (unknown / no reclamado / no
+// programado). Nunca devuelven teléfono, wamid completo, claim_token ni SQL.
+// ============================================================================
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** Resultados válidos de `mark_notification_sent_by_webhook`. */
+const WEBHOOK_SENT_RESULTS: readonly WebhookSentResult[] = [
+  'sent',
+  'already_sent',
+  'conflict',
+  'not_found',
+  'terminal',
+  'manual_review_required',
+  'duplicate_message_id',
+  'invalid_state',
+] as const;
+
+/** `mark_notification_sent_by_webhook` (sin claim). */
+export async function markNotificationSentByWebhook(
+  supabase: SupabaseClient,
+  orderId: string,
+  notificationType: NotificationType,
+  externalMessageId: string,
+): Promise<WebhookSentResult> {
+  const { data, error } = await supabase.rpc('mark_notification_sent_by_webhook', {
+    p_order_id: orderId,
+    p_notification_type: notificationType,
+    p_external_message_id: externalMessageId,
+  });
+  if (error) throw new NotificationPersistenceError();
+  const result = asRecord(data)?.result;
+  return typeof result === 'string' &&
+    (WEBHOOK_SENT_RESULTS as readonly string[]).includes(result)
+    ? (result as WebhookSentResult)
+    : 'unknown';
+}
+
+/** `claim_notification_reconciliation`. */
+export async function claimNotificationReconciliation(
+  supabase: SupabaseClient,
+  orderId: string,
+  notificationType: NotificationType,
+): Promise<ClaimReconResult> {
+  const { data, error } = await supabase.rpc('claim_notification_reconciliation', {
+    p_order_id: orderId,
+    p_notification_type: notificationType,
+  });
+  if (error) throw new NotificationPersistenceError();
+  const d = asRecord(data);
+  if (d === null) throw new NotificationPersistenceError();
+
+  if (d.claimed === true) {
+    if (typeof d.notification_id !== 'string' || typeof d.claim_token !== 'string') {
+      throw new NotificationPersistenceError();
+    }
+    return { claimed: true, notificationId: d.notification_id, claimToken: d.claim_token };
+  }
+  return {
+    claimed: false,
+    reason: typeof d.reason === 'string' ? d.reason : undefined,
+    status: typeof d.status === 'string' ? d.status : undefined,
+  };
+}
+
+/** `mark_reconciliation_sent` con source `history`. */
+export async function markReconciliationSent(
+  supabase: SupabaseClient,
+  notificationId: string,
+  claimToken: string,
+  externalMessageId: string,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc('mark_reconciliation_sent', {
+    p_notification_id: notificationId,
+    p_claim_token: claimToken,
+    p_external_message_id: externalMessageId,
+    p_source: 'history',
+  });
+  if (error) throw new NotificationPersistenceError();
+  return data === true;
+}
+
+/**
+ * `schedule_notification_retry`. Fija `p_reconciliation_outcome = 'not_found'`:
+ * es el ÚNICO resultado que 0005 acepta como evidencia para reprogramar desde
+ * `reconciling`. El endpoint nunca puede programar un reenvío por otra vía.
+ */
+export async function scheduleNotificationRetryFromReconcile(
+  supabase: SupabaseClient,
+  notificationId: string,
+  claimToken: string,
+  errorCode: string,
+): Promise<ScheduleResult> {
+  const { data, error } = await supabase.rpc('schedule_notification_retry', {
+    p_notification_id: notificationId,
+    p_claim_token: claimToken,
+    p_error_code: errorCode,
+    p_reconciliation_outcome: 'not_found',
+  });
+  if (error) throw new NotificationPersistenceError();
+  const d = asRecord(data);
+  return {
+    scheduled: d?.scheduled === true,
+    reason: typeof d?.reason === 'string' ? d.reason : undefined,
+  };
+}
+
+/** `reschedule_notification_reconciliation`. */
+export async function rescheduleNotificationReconciliation(
+  supabase: SupabaseClient,
+  notificationId: string,
+  claimToken: string,
+): Promise<RescheduleResult> {
+  const { data, error } = await supabase.rpc('reschedule_notification_reconciliation', {
+    p_notification_id: notificationId,
+    p_claim_token: claimToken,
+  });
+  if (error) throw new NotificationPersistenceError();
+  const d = asRecord(data);
+  return {
+    rescheduled: d?.rescheduled === true,
+    reason: typeof d?.reason === 'string' ? d.reason : undefined,
+  };
+}
+
+/**
+ * `mark_notification_terminal`. `claimToken` puede ser `null` para cerrar una
+ * fila NO reclamada (camino del webhook); si la fila está reclamada, la RPC
+ * exige el token y devuelve `false` si no coincide.
+ */
+export async function markNotificationTerminal(
+  supabase: SupabaseClient,
+  notificationId: string,
+  claimToken: string | null,
+  errorCode: string,
+  manualReview: boolean,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc('mark_notification_terminal', {
+    p_notification_id: notificationId,
+    p_claim_token: claimToken,
+    p_error_code: errorCode,
+    p_manual_review: manualReview,
+  });
+  if (error) throw new NotificationPersistenceError();
+  return data === true;
+}
+
+/** Resuelve el id de una notificación por (order_id, tipo). `null` si no existe. */
+async function resolveNotificationId(
+  supabase: SupabaseClient,
+  orderId: string,
+  notificationType: NotificationType,
+): Promise<string | null> {
+  const { data, error } = await supabase
+    .from('order_notifications')
+    .select('id')
+    .eq('order_id', orderId)
+    .eq('notification_type', notificationType)
+    .maybeSingle();
+  if (error) throw new NotificationPersistenceError();
+  const id = asRecord(data)?.id;
+  return typeof id === 'string' ? id : null;
+}
+
+/**
+ * Store de reconciliación outbound (para el webhook). Localiza el pedido por su
+ * número, cierra como enviada vía webhook, lee estados y cierra como terminal
+ * una fila no reclamada.
+ */
+export function createSupabaseOutboundStore(
+  supabase: SupabaseClient,
+): OutboundReconciliationStore {
+  return {
+    async resolveOrder(orderNumber: string): Promise<ResolvedOrder | null> {
+      const { data, error } = await supabase
+        .from('orders')
+        .select('id, customer_phone')
+        .eq('order_number', orderNumber)
+        .maybeSingle();
+      if (error) throw new NotificationPersistenceError();
+      const row = asRecord(data);
+      if (row === null || typeof row.id !== 'string') return null;
+      return {
+        id: row.id,
+        customerPhoneDigits: normalizePhone(String(row.customer_phone ?? '')),
+      };
+    },
+
+    markSentByWebhook(orderId, notificationType, externalMessageId) {
+      return markNotificationSentByWebhook(
+        supabase,
+        orderId,
+        notificationType,
+        externalMessageId,
+      );
+    },
+
+    loadStates(orderId) {
+      return loadNotificationStates(supabase, orderId);
+    },
+
+    async markTerminalByType(orderId, notificationType, errorCode, httpStatus, manualReview) {
+      void httpStatus; // el webhook no persiste http status; se conserva la firma
+      const id = await resolveNotificationId(supabase, orderId, notificationType);
+      if (id === null) return false;
+      return markNotificationTerminal(supabase, id, null, errorCode, manualReview);
+    },
+  };
+}
+
+/** Store outbound respaldado por el cliente admin (server-only). */
+export function createWebOutboundStore(): OutboundReconciliationStore {
+  return createSupabaseOutboundStore(getSupabaseAdmin());
+}
+
+/**
+ * Carga el contexto de reconciliación de un pedido: número, destinatario
+ * normalizado, phone_number_id del negocio y el estado de sus notificaciones.
+ */
+export async function loadReconcileContext(
+  supabase: SupabaseClient,
+  orderId: string,
+): Promise<ReconcileContext | null> {
+  const { data: orderData, error: orderError } = await supabase
+    .from('orders')
+    .select(
+      'order_number, customer_phone, ' +
+        'menu_session:menu_sessions!orders_menu_session_id_fk ( phone_number_id )',
+    )
+    .eq('id', orderId)
+    .maybeSingle();
+  if (orderError) throw new NotificationPersistenceError();
+  const order = asRecord(orderData);
+  if (order === null) return null;
+
+  const session = unwrapToOne(order.menu_session);
+  const phoneNumberId =
+    typeof session?.phone_number_id === 'string' ? session.phone_number_id : '';
+
+  const { data: notifData, error: notifError } = await supabase
+    .from('order_notifications')
+    .select('notification_type, status, last_attempt_at')
+    .eq('order_id', orderId);
+  if (notifError) throw new NotificationPersistenceError();
+
+  const rows = (notifData ?? []) as unknown as Record<string, unknown>[];
+  const toRow = (type: NotificationType): ReconcileRow | null => {
+    const raw = rows.find((r) => r.notification_type === type);
+    if (!raw) return null;
+    const status = raw.status;
+    if (typeof status !== 'string' || !(RECOVERY_STATUSES as readonly string[]).includes(status)) {
+      return null;
+    }
+    return {
+      notificationType: type,
+      status: status as RecoveryStatus,
+      lastAttemptAt: (raw.last_attempt_at as string | null) ?? null,
+    };
+  };
+
+  return {
+    orderNumber: String(order.order_number ?? ''),
+    normalizedRecipient: normalizePhone(String(order.customer_phone ?? '')),
+    phoneNumberId,
+    confirmation: toRow('confirmation'),
+    locationRequest: toRow('location_request'),
+  };
+}
+
+/** URL oficial de la API de Kapso (misma base que el envío). */
+const DEFAULT_KAPSO_BASE_URL = 'https://api.kapso.ai/meta/whatsapp/v24.0';
+
+/** Cliente de historial de Kapso construido desde el entorno (server-only). */
+export function getKapsoMessageHistory(): ReturnType<typeof createKapsoMessageHistory> {
+  const env = getServerEnv();
+  if (!env.KAPSO_API_KEY || !env.KAPSO_PHONE_NUMBER_ID) {
+    throw new NotificationPersistenceError();
+  }
+  return createKapsoMessageHistory({
+    apiKey: env.KAPSO_API_KEY,
+    phoneNumberId: env.KAPSO_PHONE_NUMBER_ID,
+    baseUrl: env.KAPSO_API_BASE_URL ?? DEFAULT_KAPSO_BASE_URL,
+  });
+}
+
+/**
+ * Ensambla las dependencias de la reconciliación manual (server-only): Supabase
+ * + `GET /messages` de Kapso. Ninguna envía mensajes.
+ */
+export function buildWebReconcileDeps(): ReconcileDeps {
+  const supabase = getSupabaseAdmin();
+  const history = getKapsoMessageHistory();
+  return {
+    loadContext: (orderId) => loadReconcileContext(supabase, orderId),
+    claim: (orderId, type) => claimNotificationReconciliation(supabase, orderId, type),
+    listOutbound: (query) => history.listOutbound(query),
+    markSent: (id, token, ext) => markReconciliationSent(supabase, id, token, ext),
+    scheduleRetry: (id, token, code) =>
+      scheduleNotificationRetryFromReconcile(supabase, id, token, code),
+    reschedule: (id, token) => rescheduleNotificationReconciliation(supabase, id, token),
+    markTerminal: (id, token, code, manual) =>
+      markNotificationTerminal(supabase, id, token, code, manual),
+  };
 }

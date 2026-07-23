@@ -17,6 +17,7 @@ import { MENU_TRIGGER_TEXT } from './menu-trigger';
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
 import type { EnsureLocationResult } from '@/lib/orders/location';
 import type { AttachLocationInput, AttachLocationResult } from '@/lib/orders/attach-location';
+import type * as OutboundStore from '@/lib/orders/notifications/outbound-webhook';
 
 const SECRET = 'test-webhook-secret';
 const DRAFT_ID = '9f1c8f2e-1a2b-4c3d-8e4f-5a6b7c8d9e0f';
@@ -1028,5 +1029,177 @@ describe('handleKapsoWebhook — CTA "Ver menú" (Fase 5.2A)', () => {
 
     expect(sender.calls).toHaveLength(0);
     expect(res.body).toMatchObject({ handled: 'location', result: 'attached' });
+  });
+});
+
+// ── Eventos salientes (Fase 5.2D.5C) ───────────────────────────────────────
+
+describe('handleKapsoWebhook — reconciliación outbound', () => {
+  const OUT_ORDER = 'ord-out-1';
+  const OUT_RECIPIENT = '59170000000';
+
+  interface OutCalls {
+    resolveOrder: string[];
+    markSent: Array<{ orderId: string; type: string; wamid: string }>;
+    loadStates: string[];
+    markTerminal: number;
+  }
+
+  function fakeOutbound(opts: {
+    order?: OutboundStore.ResolvedOrder | null;
+    sentResult?: OutboundStore.WebhookSentResult;
+  } = {}): { store: OutboundStore.OutboundReconciliationStore; calls: OutCalls } {
+    const calls: OutCalls = { resolveOrder: [], markSent: [], loadStates: [], markTerminal: 0 };
+    const order =
+      opts.order === undefined
+        ? { id: OUT_ORDER, customerPhoneDigits: OUT_RECIPIENT }
+        : opts.order;
+    const store: OutboundStore.OutboundReconciliationStore = {
+      async resolveOrder(orderNumber) {
+        calls.resolveOrder.push(orderNumber);
+        return order;
+      },
+      async markSentByWebhook(orderId, type, wamid) {
+        calls.markSent.push({ orderId, type, wamid });
+        return opts.sentResult ?? 'sent';
+      },
+      async loadStates(orderId) {
+        calls.loadStates.push(orderId);
+        return { rows: [], unknownStateCount: 0 };
+      },
+      async markTerminalByType() {
+        calls.markTerminal += 1;
+        return true;
+      },
+    };
+    return { store, calls };
+  }
+
+  function outboundBody(overrides: Record<string, unknown> = {}) {
+    return JSON.stringify({
+      message: {
+        id: 'wamid.OUT1',
+        type: 'text',
+        to: OUT_RECIPIENT,
+        text: { body: 'Pedido ORD-000009 confirmado' },
+        timestamp: '2026-07-22T18:00:30.000Z',
+        ...overrides,
+      },
+      phone_number_id: 'pnid-1',
+    });
+  }
+
+  function callOutbound(
+    store: WebhookEventStore,
+    outbound: OutboundStore.OutboundReconciliationStore,
+    rawBody: string,
+    hdrs = headers(rawBody, { event: 'whatsapp.message.sent' }),
+  ) {
+    return handleKapsoWebhook({
+      rawBody,
+      headers: hdrs,
+      secret: SECRET,
+      store,
+      confirmOrder: NOOP_CONFIRM,
+      ensureLocationRequest: NOOP_ENSURE,
+      attachOrderLocation: NOOP_ATTACH,
+      sendMenuCta: NEVER_SEND_CTA,
+      outbound,
+    });
+  }
+
+  it('procesa whatsapp.message.sent y marca la notificación enviada', async () => {
+    const raw = outboundBody();
+    const store = new FakeStore();
+    const { store: outbound, calls } = fakeOutbound({ sentResult: 'sent' });
+    const res = await callOutbound(store, outbound, raw);
+
+    expect(res.status).toBe(200);
+    expect(res.outcome).toBe('processed');
+    expect(res.body).toMatchObject({ handled: 'outbound', outcome: 'sent' });
+    expect(calls.markSent).toEqual([
+      { orderId: OUT_ORDER, type: 'confirmation', wamid: 'wamid.OUT1' },
+    ]);
+  });
+
+  it('rechaza firma HMAC inválida sin tocar el store ni la reconciliación', async () => {
+    const raw = outboundBody();
+    const store = new FakeStore();
+    const { store: outbound, calls } = fakeOutbound({});
+    const res = await callOutbound(store, outbound, raw, headers(raw, {
+      event: 'whatsapp.message.sent',
+      signature: 'deadbeef',
+    }));
+    expect(res.status).toBe(401);
+    expect(store.rows.size).toBe(0);
+    expect(calls.markSent).toEqual([]);
+  });
+
+  it('el mismo evento sent dos veces no duplica efectos (idempotencia webhook_events)', async () => {
+    const raw = outboundBody();
+    const store = new FakeStore();
+    const { store: outbound, calls } = fakeOutbound({ sentResult: 'sent' });
+    const hdrs = headers(raw, { event: 'whatsapp.message.sent', idempotencyKey: 'out-1' });
+
+    const first = await callOutbound(store, outbound, raw, hdrs);
+    const second = await callOutbound(store, outbound, raw, hdrs);
+
+    expect(first.outcome).toBe('processed');
+    expect(second.outcome).toBe('duplicate');
+    expect(calls.markSent).toHaveLength(1); // solo una vez
+  });
+
+  it('sent seguido de delivered (mismo wamid, claves distintas) no reenvía', async () => {
+    const raw = outboundBody();
+    const store = new FakeStore();
+    const { store: outbound, calls } = fakeOutbound({ sentResult: 'already_sent' });
+
+    await callOutbound(store, outbound, raw, headers(raw, {
+      event: 'whatsapp.message.sent',
+      idempotencyKey: 'out-sent',
+    }));
+    await callOutbound(store, outbound, raw, headers(raw, {
+      event: 'whatsapp.message.delivered',
+      idempotencyKey: 'out-delivered',
+    }));
+
+    // Dos llamadas a la RPC idempotente; ninguna envía.
+    expect(calls.markSent).toHaveLength(2);
+    for (const c of calls.markSent) expect(c.wamid).toBe('wamid.OUT1');
+  });
+
+  it('un cuerpo malformado (sin id) se procesa e ignora, sin reconciliar', async () => {
+    const raw = JSON.stringify({ message: { type: 'text' }, phone_number_id: 'pnid-1' });
+    const store = new FakeStore();
+    const { store: outbound, calls } = fakeOutbound({});
+    const res = await callOutbound(store, outbound, raw);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ handled: 'outbound', outcome: 'ignored' });
+    expect(calls.markSent).toEqual([]);
+  });
+
+  it('sin store outbound inyectado, los salientes se ignoran (comportamiento previo)', async () => {
+    const raw = outboundBody();
+    const store = new FakeStore();
+    const res = await call(store, NOOP_CONFIRM, raw, headers(raw, { event: 'whatsapp.message.sent' }));
+    expect(res.outcome).toBe('ignored');
+    expect(res.body).toMatchObject({ ignored: true });
+  });
+
+  it('un order_number desconocido no marca nada', async () => {
+    const raw = outboundBody();
+    const store = new FakeStore();
+    const { store: outbound, calls } = fakeOutbound({ order: null });
+    const res = await callOutbound(store, outbound, raw);
+    expect(res.body).toMatchObject({ outcome: 'ignored', reason: 'order_not_found' });
+    expect(calls.markSent).toEqual([]);
+  });
+
+  it('whatsapp.message.failed nunca envía', async () => {
+    const raw = outboundBody();
+    const store = new FakeStore();
+    const { store: outbound, calls } = fakeOutbound({});
+    await callOutbound(store, outbound, raw, headers(raw, { event: 'whatsapp.message.failed' }));
+    expect(calls.markSent).toEqual([]);
   });
 });
