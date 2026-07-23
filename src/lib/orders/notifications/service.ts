@@ -6,6 +6,8 @@ import { getKapsoClient } from '@/lib/kapso/client';
 import { buildWebLocationRequestBodyText } from '@/lib/kapso/messages';
 import type { KapsoClient } from '@/lib/kapso/transport';
 import { NOTIFICATION_SEND_TIMEOUT_MS } from './retry-policy';
+import { RECOVERY_STATUSES, type RecoveryStatus } from './recovery-state';
+import type { NotificationStateRow, NotificationStatesResult } from './retry-plan';
 import {
   dispatchExisting,
   initializeAndDispatch,
@@ -48,6 +50,14 @@ export const ORDER_SELECT =
   'menu_session:menu_sessions!orders_menu_session_id_fk ( phone_number_id ), ' +
   'items:order_items ( product_name_snapshot, quantity, subtotal )';
 
+/**
+ * Columnas de recuperación de 0005 necesarias para planificar un reintento
+ * manual. No incluye claim_token ni datos del destinatario.
+ */
+export const NOTIFICATION_STATE_SELECT =
+  'notification_type, status, attempt_count, max_attempts, next_attempt_at, ' +
+  'terminal_at, manual_review_required, last_error_code, last_http_status';
+
 function unwrapToOne(value: unknown): Record<string, unknown> | null {
   // Supabase puede devolver el embed to-one como objeto o como array de uno.
   const v = Array.isArray(value) ? value[0] : value;
@@ -65,9 +75,15 @@ function parseClaim(data: unknown): ClaimResult {
     return { claimed: true, notificationId: d.notification_id, claimToken: d.claim_token };
   }
   if (d.claimed === false) {
+    // El status solo se acepta si pertenece al dominio de 0005; cualquier otro
+    // valor se descarta en vez de castearse a ciegas, y el `reason` decide.
+    const status =
+      typeof d.status === 'string' && (RECOVERY_STATUSES as readonly string[]).includes(d.status)
+        ? (d.status as NotificationStatus)
+        : undefined;
     return {
       claimed: false,
-      status: typeof d.status === 'string' ? (d.status as NotificationStatus) : undefined,
+      status,
       reason: typeof d.reason === 'string' ? d.reason : undefined,
     };
   }
@@ -191,6 +207,81 @@ export function createSupabaseNotificationStore(supabase: SupabaseClient): Notif
 }
 
 /**
+ * Lee el estado de recuperación de las notificaciones de un pedido (0005).
+ *
+ * Solo lectura y sin datos sensibles: no devuelve claim_token, teléfono ni
+ * wamid. Alimenta el planificador puro del reintento manual.
+ */
+export async function loadNotificationStates(
+  supabase: SupabaseClient,
+  orderId: string,
+): Promise<NotificationStatesResult> {
+  const { data, error } = await supabase
+    .from('order_notifications')
+    .select(NOTIFICATION_STATE_SELECT)
+    .eq('order_id', orderId);
+
+  if (error) throw new NotificationPersistenceError();
+
+  const raws = (data ?? []) as unknown as Record<string, unknown>[];
+  const rows: NotificationStateRow[] = [];
+  let unknownStateCount = 0;
+
+  for (const raw of raws) {
+    const type = raw.notification_type;
+    const status = raw.status;
+
+    // Una fila existente que no sabemos interpretar NO se descarta en silencio:
+    // se cuenta, para que el endpoint no la confunda con "pedido sin filas".
+    const knownType = type === 'confirmation' || type === 'location_request';
+    const knownStatus =
+      typeof status === 'string' && (RECOVERY_STATUSES as readonly string[]).includes(status);
+
+    if (!knownType || !knownStatus) {
+      unknownStateCount += 1;
+      continue;
+    }
+
+    const httpStatus = Number(raw.last_http_status);
+    rows.push({
+      notificationType: type,
+      status: status as RecoveryStatus,
+      attemptCount: Number(raw.attempt_count ?? 0),
+      maxAttempts: Number(raw.max_attempts ?? 5),
+      nextAttemptAt: (raw.next_attempt_at as string | null) ?? null,
+      terminalAt: (raw.terminal_at as string | null) ?? null,
+      manualReviewRequired: raw.manual_review_required === true,
+      lastErrorCode: (raw.last_error_code as string | null) ?? null,
+      lastHttpStatus: Number.isInteger(httpStatus) ? httpStatus : null,
+    });
+  }
+
+  return { rows, unknownStateCount };
+}
+
+/**
+ * Programa un envío para una fila `failed` NO ambigua (`schedule_notification_send`).
+ *
+ * Necesario porque 0005 solo permite reclamar un `failed` con `next_attempt_at`
+ * explícito y vencido. La RPC rechaza por sí misma los ambiguos, terminales, en
+ * revisión manual o con intentos agotados: aquí solo se reporta el resultado.
+ */
+export async function scheduleNotificationSend(
+  supabase: SupabaseClient,
+  orderId: string,
+  notificationType: NotificationType,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc('schedule_notification_send', {
+    p_order_id: orderId,
+    p_notification_type: notificationType,
+    p_delay_seconds: 0,
+  });
+  if (error) throw new NotificationPersistenceError();
+  if (typeof data !== 'object' || data === null) throw new NotificationPersistenceError();
+  return (data as Record<string, unknown>).scheduled === true;
+}
+
+/**
  * Sender respaldado por el cliente real de Kapso (se inyecta). Fija aquí el copy
  * web de la solicitud de ubicación, de modo que el orquestador no conoce textos.
  * Devuelve solo `{ ok, wamid }` o `{ ok:false, error }` con un código corto.
@@ -244,4 +335,17 @@ export function initializeAndDispatchWebOrderWhatsApp(orderId: string): Promise<
 export function dispatchExistingWebOrderWhatsApp(orderId: string): Promise<DispatchResult> {
   const { store, sender } = buildDeps();
   return dispatchExisting(store, sender, orderId);
+}
+
+/** Lee el estado de recuperación de un pedido (server-only). */
+export function loadWebOrderNotificationStates(orderId: string): Promise<NotificationStatesResult> {
+  return loadNotificationStates(getSupabaseAdmin(), orderId);
+}
+
+/** Programa el envío de una notificación concreta (server-only). */
+export function scheduleWebOrderNotificationSend(
+  orderId: string,
+  notificationType: NotificationType,
+): Promise<boolean> {
+  return scheduleNotificationSend(getSupabaseAdmin(), orderId, notificationType);
 }

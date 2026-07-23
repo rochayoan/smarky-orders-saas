@@ -217,39 +217,99 @@ describe('dispatch — delivery', () => {
     expect(h.log).toContain('sendLocationRequest');
   });
 
-  it('confirmación in_progress bloquea la ubicación', async () => {
+  it('confirmación in_flight bloquea la ubicación', async () => {
     const h = harness({ claims: { confirmation: { claimed: false, status: 'sending' } } });
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
-    expect(res.confirmation).toBe('in_progress');
-    expect(res.locationRequest).toBe('blocked');
+    expect(res.confirmation).toBe('in_flight');
+    expect(res.locationRequest).toBe('blocked_by_confirmation');
     expect(res.ok).toBe(false);
     expect(h.claimed).toEqual(['confirmation']);
     expect(h.log).not.toContain('sendLocationRequest');
   });
 
-  it('fallo de la confirmación bloquea la ubicación y queda reintentable', async () => {
+  it('timeout de la confirmación -> pending_reconciliation y bloquea la ubicación', async () => {
     const h = harness({ sendText: { ok: false, error: 'timeout' } });
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
-    expect(res.confirmation).toBe('failed');
-    expect(res.locationRequest).toBe('blocked');
+    expect(res.confirmation).toBe('pending_reconciliation');
+    expect(res.locationRequest).toBe('blocked_by_confirmation');
     expect(h.markFailedCalls).toEqual([
       { notificationId: CONFIRM_NOTIF, claimToken: CONFIRM_TOKEN, value: 'timeout' },
     ]);
     expect(h.log).not.toContain('sendLocationRequest');
   });
 
-  it('fallo de la ubicación se marca failed (reintentable) sin tocar el pedido', async () => {
+  it('timeout de la ubicación -> pending_reconciliation sin tocar el pedido', async () => {
     const h = harness({ sendLocation: { ok: false, error: 'network_error' } });
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
     expect(res.confirmation).toBe('sent');
-    expect(res.locationRequest).toBe('failed');
+    expect(res.locationRequest).toBe('pending_reconciliation');
     expect(res.ok).toBe(false);
     expect(h.markFailedCalls).toEqual([
       { notificationId: LOCATION_NOTIF, claimToken: LOCATION_TOKEN, value: 'network_error' },
     ]);
+  });
+
+  it('NINGÚN motivo de rechazo del claim produce un envío (5.2D.5B.2)', async () => {
+    const denials = [
+      { reason: 'requires_reconciliation', expected: 'requires_reconciliation' },
+      { reason: 'in_flight', expected: 'in_flight' },
+      { reason: 'terminal', expected: 'terminal' },
+      { reason: 'manual_review_required', expected: 'manual_review_required' },
+      { reason: 'max_attempts_reached', expected: 'max_attempts_reached' },
+      { reason: 'not_scheduled', expected: 'not_scheduled' },
+      { reason: 'motivo_que_no_conocemos', expected: 'unknown' },
+    ] as const;
+
+    for (const { reason, expected } of denials) {
+      const h = harness({ claims: { confirmation: { claimed: false, reason } } });
+      const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+      expect(res.confirmation).toBe(expected);
+      expect(res.ok).toBe(false);
+      // Lo decisivo: cero llamadas de red en todos los casos.
+      expect(h.log).not.toContain('sendText');
+      expect(h.log).not.toContain('sendLocationRequest');
+    }
+  });
+
+  it('los estados de reconciliación se distinguen del envío en vuelo', async () => {
+    const pendingRec = harness({
+      claims: { confirmation: { claimed: false, status: 'pending_reconciliation' } },
+    });
+    expect((await dispatchExisting(pendingRec.store, pendingRec.sender, ORDER_ID)).confirmation).toBe(
+      'requires_reconciliation',
+    );
+    expect(pendingRec.log).not.toContain('sendText');
+
+    const reconciling = harness({
+      claims: { confirmation: { claimed: false, status: 'reconciling' } },
+    });
+    expect(
+      (await dispatchExisting(reconciling.store, reconciling.sender, ORDER_ID)).confirmation,
+    ).toBe('reconciliation_in_progress');
+    expect(reconciling.log).not.toContain('sendText');
+  });
+
+  it('location_request bloqueada DB-side no se adelanta a la confirmación', async () => {
+    const h = harness({
+      claims: { location_request: { claimed: false, reason: 'confirmation_not_sent' } },
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.locationRequest).toBe('blocked_by_confirmation');
+    // La confirmación sí salió; la ubicación no.
+    expect(h.log.filter((l) => l === 'sendLocationRequest')).toEqual([]);
+  });
+
+  it('cada intento produce como máximo un envío por tipo', async () => {
+    const h = harness({});
+    await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(h.log.filter((l) => l === 'sendText')).toHaveLength(1);
+    expect(h.log.filter((l) => l === 'sendLocationRequest')).toHaveLength(1);
   });
 
   it('claim no otorgado no envía nada', async () => {
@@ -289,8 +349,8 @@ describe('dispatch — delivery', () => {
     const h = harness({ markConfirmationSent: false });
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
-    expect(res.confirmation).toBe('in_progress');
-    expect(res.locationRequest).toBe('blocked');
+    expect(res.confirmation).toBe('unknown');
+    expect(res.locationRequest).toBe('blocked_by_confirmation');
   });
 
   it('notificación no inicializada se reporta sin enviar', async () => {
@@ -300,7 +360,7 @@ describe('dispatch — delivery', () => {
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
     expect(res.confirmation).toBe('not_initialized');
-    expect(res.locationRequest).toBe('blocked');
+    expect(res.locationRequest).toBe('blocked_by_confirmation');
     expect(h.log).not.toContain('sendText');
   });
 
@@ -431,8 +491,8 @@ describe('dispatch — errores no se propagan', () => {
     expect(res).toEqual({
       ok: false,
       orderId: ORDER_ID,
-      confirmation: 'failed',
-      locationRequest: 'blocked',
+      confirmation: 'pending_reconciliation',
+      locationRequest: 'blocked_by_confirmation',
     });
     // Excepción del sender: network_error, NO persistence_error.
     expect(res.reason).toBeUndefined();
@@ -447,7 +507,7 @@ describe('dispatch — errores no se propagan', () => {
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
     expect(res.confirmation).toBe('sent');
-    expect(res.locationRequest).toBe('failed');
+    expect(res.locationRequest).toBe('pending_reconciliation');
     expect(res.reason).toBeUndefined();
     expect(h.markFailedCalls).toEqual([
       { notificationId: LOCATION_NOTIF, claimToken: LOCATION_TOKEN, value: 'network_error' },
@@ -458,8 +518,8 @@ describe('dispatch — errores no se propagan', () => {
     const h = harness({ sendTextThrows: true, markFailedThrows: true });
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
-    expect(res.confirmation).toBe('failed');
-    expect(res.locationRequest).toBe('blocked');
+    expect(res.confirmation).toBe('pending_reconciliation');
+    expect(res.locationRequest).toBe('blocked_by_confirmation');
     expect(res.ok).toBe(false);
   });
 

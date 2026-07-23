@@ -1,7 +1,11 @@
 import { getServerEnv } from '@/lib/env/env';
 import { log } from '@/lib/log';
 import { handleNotificationRetry } from '@/lib/orders/notifications/retry-handler';
-import { initializeAndDispatchWebOrderWhatsApp } from '@/lib/orders/notifications/service';
+import {
+  dispatchExistingWebOrderWhatsApp,
+  loadWebOrderNotificationStates,
+  scheduleWebOrderNotificationSend,
+} from '@/lib/orders/notifications/service';
 
 // Requiere APIs de Node (crypto, service_role) — no Edge. Siempre dinámico.
 export const runtime = 'nodejs';
@@ -16,9 +20,10 @@ export const maxDuration = 60;
  * Recuperación manual de las notificaciones de un pedido web concreto.
  * Protegido con el Bearer interno (`VERCEL_INTERNAL_TOKEN`).
  *
- * Usa `initializeAndDispatchWebOrderWhatsApp` a propósito: al ser una acción
- * explícita de una persona autorizada, puede crear las filas faltantes de
- * `order_notifications`. La ruta solo cablea dependencias; la lógica vive en
+ * Usa `dispatchExistingWebOrderWhatsApp` (nunca `initializeAndDispatch`): el
+ * reintento manual opera SOLO sobre notificaciones ya existentes, de modo que
+ * un pedido histórico no puede reactivarse ni convertirse en trabajo pendiente.
+ * La ruta solo cablea dependencias; la lógica vive en
  * `@/lib/orders/notifications/retry-handler`.
  */
 export async function POST(request: Request): Promise<Response> {
@@ -33,6 +38,8 @@ export async function POST(request: Request): Promise<Response> {
 
   return handleNotificationRetry(request, {
     internalToken,
-    dispatch: initializeAndDispatchWebOrderWhatsApp,
+    loadStates: loadWebOrderNotificationStates,
+    scheduleSend: scheduleWebOrderNotificationSend,
+    dispatch: dispatchExistingWebOrderWhatsApp,
   });
 }

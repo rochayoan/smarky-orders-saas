@@ -1,5 +1,7 @@
 import type { DeliveryType, OrderStatus } from '@/types';
 import { buildConfirmationText, type NotifyItem } from './notify-text';
+import { classifySendFailure } from './retry-policy';
+import { isAmbiguousError, type RecoveryStatus } from './recovery-state';
 
 /**
  * Orquestador de notificaciones del checkout web (Fase 5.2D.2) — módulo puro.
@@ -14,7 +16,28 @@ import { buildConfirmationText, type NotifyItem } from './notify-text';
  */
 
 export type NotificationType = 'confirmation' | 'location_request';
-export type NotificationStatus = 'pending' | 'sending' | 'sent' | 'failed';
+
+/**
+ * Estados persistidos. Se reexporta el tipo canónico de `recovery-state` para
+ * no mantener dos listas que puedan divergir de 0005.
+ */
+export type NotificationStatus = RecoveryStatus;
+
+/**
+ * Razones de rechazo que devuelve `claim_order_notification` (0005). Se
+ * enumeran para que el orquestador NUNCA las trate como un fallo genérico
+ * reintentable: un claim rechazado jamás autoriza un envío.
+ */
+export type ClaimDenialReason =
+  | 'not_initialized'
+  | 'in_flight'
+  | 'requires_reconciliation'
+  | 'not_scheduled'
+  | 'confirmation_not_sent'
+  | 'max_attempts_reached'
+  | 'terminal'
+  | 'manual_review_required'
+  | (string & {});
 
 /** Vista del pedido necesaria para notificar, ya resuelta desde la base. */
 export interface LoadedOrder {
@@ -35,7 +58,7 @@ export interface LoadedOrder {
 
 export type ClaimResult =
   | { claimed: true; notificationId: string; claimToken: string }
-  | { claimed: false; status?: NotificationStatus; reason?: string };
+  | { claimed: false; status?: NotificationStatus; reason?: ClaimDenialReason };
 
 /** Resultado sanitizado de un envío: solo `ok` + wamid o un código de error corto. */
 export type SendResult = { ok: true; wamid: string } | { ok: false; error: string };
@@ -70,20 +93,48 @@ export interface NotificationSender {
   ): Promise<SendResult>;
 }
 
-export type ConfirmationOutcome =
+/**
+ * Resultados comunes a ambos tipos. Cada valor distingue una situación real de
+ * 0005; en particular `pending_reconciliation` (ambiguo, el mensaje pudo salir)
+ * NO es lo mismo que `failed` (no salió), y ninguno de los estados de bloqueo
+ * debe leerse como "se resolverá solo".
+ */
+type SharedOutcome =
+  /** El envío salió y quedó registrado. */
   | 'sent'
+  /** Ya estaba enviada: no se reenvía. */
   | 'already_sent'
-  | 'in_progress'
+  /** Otro dispatch la tiene reclamada ahora mismo. */
+  | 'in_flight'
+  /** Resultado ambiguo: quedó pendiente de reconciliación. Nunca se reenvía. */
+  | 'pending_reconciliation'
+  /** Requiere reconciliar antes de cualquier envío (claim rechazado). */
+  | 'requires_reconciliation'
+  /** Reconciliación en curso por otro proceso. */
+  | 'reconciliation_in_progress'
+  /** Fallo sin ambigüedad de entrega. */
   | 'failed'
-  | 'not_initialized';
+  /** Cerrada definitivamente: no se reintenta. */
+  | 'terminal'
+  /** Requiere intervención humana. */
+  | 'manual_review_required'
+  /** Agotó los intentos permitidos. */
+  | 'max_attempts_reached'
+  /** Hay trabajo, pero sin programación explícita: nadie lo tomará solo. */
+  | 'not_scheduled'
+  /** Sin fila de notificación. */
+  | 'not_initialized'
+  /** Rechazo que este código no conoce: nunca se envía. */
+  | 'unknown';
+
+export type ConfirmationOutcome = SharedOutcome;
 
 export type LocationOutcome =
-  | 'sent'
-  | 'already_sent'
-  | 'in_progress'
-  | 'failed'
+  | SharedOutcome
+  /** Pickup: la ubicación no aplica. */
   | 'not_applicable'
-  | 'blocked';
+  /** Delivery cuya confirmación aún no está enviada. */
+  | 'blocked_by_confirmation';
 
 export type DispatchReason = 'invalid_order' | 'missing_items' | 'persistence_error';
 
@@ -113,20 +164,83 @@ function makeResult(
     : { ok, orderId, confirmation, locationRequest };
 }
 
-/** Traduce un claim NO otorgado a un outcome de confirmación. */
-function confirmationFromDeniedClaim(claim: Extract<ClaimResult, { claimed: false }>): ConfirmationOutcome {
-  if (claim.status === 'sent') return 'already_sent';
-  if (claim.status === 'sending') return 'in_progress';
-  if (claim.reason === 'not_initialized') return 'not_initialized';
-  return 'in_progress';
+/**
+ * Traduce un claim NO otorgado a un outcome explícito.
+ *
+ * Regla dura: NINGUNA de estas ramas envía nada. Un claim rechazado no es un
+ * error genérico reintentable — cada motivo se reporta tal cual para que el
+ * operador sepa si hay que reconciliar, esperar o intervenir a mano. Un motivo
+ * desconocido cae en `unknown`, que tampoco autoriza envío.
+ */
+function outcomeFromDeniedClaim(claim: Extract<ClaimResult, { claimed: false }>): SharedOutcome {
+  // El estado persistido manda cuando viene informado.
+  switch (claim.status) {
+    case 'sent':
+      return 'already_sent';
+    case 'sending':
+      return 'in_flight';
+    case 'pending_reconciliation':
+      return 'requires_reconciliation';
+    case 'reconciling':
+      return 'reconciliation_in_progress';
+    default:
+      break;
+  }
+
+  switch (claim.reason) {
+    case 'not_initialized':
+      return 'not_initialized';
+    case 'in_flight':
+      return 'in_flight';
+    case 'requires_reconciliation':
+      return 'requires_reconciliation';
+    case 'not_scheduled':
+      return 'not_scheduled';
+    case 'confirmation_not_sent':
+      return 'blocked_by_confirmation' as SharedOutcome;
+    case 'max_attempts_reached':
+      return 'max_attempts_reached';
+    case 'terminal':
+      return 'terminal';
+    case 'manual_review_required':
+      return 'manual_review_required';
+    default:
+      // Nunca se asume que se resolverá solo.
+      return 'unknown';
+  }
 }
 
-/** Traduce un claim NO otorgado a un outcome de ubicación. */
+function confirmationFromDeniedClaim(
+  claim: Extract<ClaimResult, { claimed: false }>,
+): ConfirmationOutcome {
+  const outcome = outcomeFromDeniedClaim(claim);
+  // La confirmación no depende de nadie: ese motivo no le aplica.
+  return outcome === ('blocked_by_confirmation' as SharedOutcome) ? 'unknown' : outcome;
+}
+
 function locationFromDeniedClaim(claim: Extract<ClaimResult, { claimed: false }>): LocationOutcome {
-  if (claim.status === 'sent') return 'already_sent';
-  if (claim.status === 'sending') return 'in_progress';
   if (claim.reason === 'not_initialized') return 'not_applicable';
-  return 'in_progress';
+  return outcomeFromDeniedClaim(claim) as LocationOutcome;
+}
+
+/**
+ * Traduce un fallo de envío al outcome que refleja lo que 0005 acaba de
+ * persistir: `mark_order_notification_failed` deriva los códigos AMBIGUOS a
+ * `pending_reconciliation` y solo los demás quedan en `failed`.
+ *
+ * Se apoya en `classifySendFailure` (retry-policy) para no duplicar la tabla de
+ * clasificación. `manual_review` también implica ambigüedad no resuelta: se
+ * reporta como pendiente de reconciliación porque la fila NO puede reenviarse.
+ */
+function outcomeFromSendFailure(errorCode: string): SharedOutcome {
+  // `isAmbiguousError` espeja EXACTAMENTE `is_ambiguous_notification_error` de
+  // 0005, que es quien decide de verdad el estado persistido. Es la fuente de
+  // verdad: incluye `persistence_error` y todo `http_*`, donde la tabla más
+  // antigua de retry-policy discrepa.
+  if (isAmbiguousError(errorCode)) return 'pending_reconciliation';
+
+  // No ambiguo: retry-policy distingue entre corrección humana y fallo simple.
+  return classifySendFailure(errorCode) === 'manual_review' ? 'manual_review_required' : 'failed';
 }
 
 /** `true` si el pedido ya tiene registrada una solicitud de ubicación. */
@@ -179,13 +293,17 @@ async function processConfirmation(
     sender.sendText(order.customer_phone, text, order.phone_number_id),
   );
   if (!sent.ok) {
+    // La RPC decide el estado real (ambiguo -> pending_reconciliation); el
+    // outcome se deriva de la MISMA clasificación para no mentir al operador.
     await safeMarkFailed(store, claim.notificationId, claim.claimToken, sent.error);
-    return 'failed';
+    return outcomeFromSendFailure(sent.error);
   }
 
   const marked = await store.markConfirmationSent(claim.notificationId, claim.claimToken, sent.wamid);
   // Si el cierre no aplicó (carrera / token perdido), no se afirma 'sent'.
-  return marked ? 'sent' : 'in_progress';
+  // El cierre no aplicó (carrera, token perdido o conflicto de wamid que la RPC
+  // ya marcó para revisión). No se afirma 'sent' ni se reenvía nada.
+  return marked ? 'sent' : 'unknown';
 }
 
 async function processLocationRequest(
@@ -200,12 +318,16 @@ async function processLocationRequest(
     sender.sendLocationRequest(order.customer_phone, order.phone_number_id, order.order_number),
   );
   if (!sent.ok) {
+    // La RPC decide el estado real (ambiguo -> pending_reconciliation); el
+    // outcome se deriva de la MISMA clasificación para no mentir al operador.
     await safeMarkFailed(store, claim.notificationId, claim.claimToken, sent.error);
-    return 'failed';
+    return outcomeFromSendFailure(sent.error);
   }
 
   const marked = await store.markLocationSent(claim.notificationId, claim.claimToken, sent.wamid);
-  return marked ? 'sent' : 'in_progress';
+  // El cierre no aplicó (carrera, token perdido o conflicto de wamid que la RPC
+  // ya marcó para revisión). No se afirma 'sent' ni se reenvía nada.
+  return marked ? 'sent' : 'unknown';
 }
 
 /**
@@ -273,7 +395,7 @@ async function dispatch(
 
     // delivery: la ubicación solo procede si la confirmación quedó enviada.
     if (confirmation !== 'sent' && confirmation !== 'already_sent') {
-      return makeResult(orderId, confirmation, 'blocked');
+      return makeResult(orderId, confirmation, 'blocked_by_confirmation');
     }
 
     // Delivery ya confirmado CON solicitud registrada: la ubicación ya llegó por
