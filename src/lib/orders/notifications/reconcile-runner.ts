@@ -33,7 +33,13 @@ export type ReconcileOutcome =
   | 'ambiguous'
   | 'provider_failed'
   | 'not_applicable'
-  | 'already_sent';
+  | 'already_sent'
+  /**
+   * Un `reconciling` abandonado (claim stale) que ya AGOTÓ sus intentos: no puede
+   * reclamarse de nuevo ni tiene dueño del claim_token, así que se cierra a
+   * revisión manual de forma atómica. Cero GET y cero envío.
+   */
+  | 'exhausted_terminal';
 
 /** Vista mínima de una fila para reconciliar. Sin datos sensibles. */
 export interface ReconcileRow {
@@ -99,6 +105,16 @@ export interface ReconcileDeps {
     claimToken: string,
     errorCode: string,
     manualReview: boolean,
+  ): Promise<boolean>;
+  /**
+   * `terminalize_exhausted_reconciliation` (0006). Cierre atómico y saneado de un
+   * `reconciling` stale que agotó intentos: NO exige claim_token (nadie lo posee),
+   * la RPC re-valida status/staleness/intentos. NUNCA envía. Devuelve `true` si
+   * cerró la fila.
+   */
+  terminalizeExhausted(
+    orderId: string,
+    notificationType: NotificationType,
   ): Promise<boolean>;
   now?(): number;
 }
@@ -238,7 +254,7 @@ export async function reconcileOrder(
     };
   }
 
-  const confirmation = await reconcileConfirmation(orderId, ctx, deps, now);
+  const confirmation = (await runType(orderId, ctx, ctx.confirmation, 'confirmation', deps, now)).outcome;
 
   // La ubicación solo procede si la confirmación quedó enviada o coincidió.
   const confirmationReady =
@@ -249,30 +265,18 @@ export async function reconcileOrder(
   let locationRequest: ReconcileOutcome = 'not_applicable';
   if (ctx.locationRequest !== null) {
     locationRequest = confirmationReady
-      ? await reconcileLocation(orderId, ctx, deps, now)
+      ? (await runType(orderId, ctx, ctx.locationRequest, 'location_request', deps, now)).outcome
       : 'not_applicable';
   }
 
   return { ok: true, confirmation, locationRequest, reason: null };
 }
 
-// Envolturas por tipo que llaman al claim con la firma correcta (orderId, type).
-async function reconcileConfirmation(
-  orderId: string,
-  ctx: ReconcileContext,
-  deps: ReconcileDeps,
-  now: number,
-): Promise<ReconcileOutcome> {
-  return runType(orderId, ctx, ctx.confirmation, 'confirmation', deps, now);
-}
-
-async function reconcileLocation(
-  orderId: string,
-  ctx: ReconcileContext,
-  deps: ReconcileDeps,
-  now: number,
-): Promise<ReconcileOutcome> {
-  return runType(orderId, ctx, ctx.locationRequest, 'location_request', deps, now);
+/** Resultado de reconciliar UNA notificación. `historyRead` = hubo un GET. */
+export interface SingleReconcileResult {
+  outcome: ReconcileOutcome;
+  /** `true` si se consultó `GET /messages` (solo ocurre si el claim fue concedido). */
+  historyRead: boolean;
 }
 
 async function runType(
@@ -282,15 +286,49 @@ async function runType(
   type: NotificationType,
   deps: ReconcileDeps,
   now: number,
-): Promise<ReconcileOutcome> {
-  if (row === null) return 'not_applicable';
-  if (row.status === 'sent') return 'already_sent';
+): Promise<SingleReconcileResult> {
+  if (row === null) return { outcome: 'not_applicable', historyRead: false };
+  if (row.status === 'sent') return { outcome: 'already_sent', historyRead: false };
   if (row.status !== 'pending_reconciliation' && row.status !== 'reconciling') {
-    return nonReconcilableOutcome(row.status);
+    return { outcome: nonReconcilableOutcome(row.status), historyRead: false };
   }
 
   const claim = await deps.claim(orderId, type);
-  if (!claim.claimed) return outcomeFromDeniedClaim(claim);
+  // Un claim rechazado NUNCA consulta el historial: no consume presupuesto.
+  if (!claim.claimed) {
+    // Caso límite: un `reconciling` stale que agotó intentos ya no es reclamable
+    // (la RPC de claim devuelve max_attempts_reached) y conserva un claim_token
+    // sin dueño, de modo que mark_notification_terminal (que exige el token) no
+    // puede cerrarlo. Se cierra con la RPC dedicada, que re-valida atómicamente
+    // status='reconciling' + claim stale + intentos agotados. Cero GET, cero envío.
+    if (claim.reason === 'max_attempts_reached' && row.status === 'reconciling') {
+      const closed = await deps.terminalizeExhausted(orderId, type);
+      if (closed) return { outcome: 'exhausted_terminal', historyRead: false };
+    }
+    return { outcome: outcomeFromDeniedClaim(claim), historyRead: false };
+  }
 
-  return reconcileClaimed(ctx, type, row, claim, deps, now);
+  const outcome = await reconcileClaimed(ctx, type, row, claim, deps, now);
+  return { outcome, historyRead: true };
+}
+
+/**
+ * Reconcilia UNA notificación concreta de un pedido (Fase 5.2D.5D, para el
+ * worker). Carga el contexto, localiza la fila del tipo pedido y la reconcilia
+ * con a lo sumo UN `GET /messages`. Nunca inicializa filas ni envía.
+ *
+ * La dependencia de orden la impone la RPC de claim (rechaza `location_request`
+ * si la confirmación no está enviada), de modo que llamar aquí a `location_request`
+ * antes de tiempo devuelve `not_applicable` sin consultar el historial.
+ */
+export async function reconcileNotification(
+  orderId: string,
+  type: NotificationType,
+  deps: ReconcileDeps,
+): Promise<SingleReconcileResult> {
+  const now = deps.now ? deps.now() : Date.now();
+  const ctx = await deps.loadContext(orderId);
+  if (ctx === null) return { outcome: 'not_applicable', historyRead: false };
+  const row = type === 'confirmation' ? ctx.confirmation : ctx.locationRequest;
+  return runType(orderId, ctx, row, type, deps, now);
 }

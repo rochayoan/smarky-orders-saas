@@ -59,6 +59,7 @@ interface Calls {
   scheduleRetry: number;
   reschedule: number;
   markTerminal: number;
+  terminalizeExhausted: NotificationType[];
 }
 
 function fakeDeps(opts: {
@@ -68,6 +69,7 @@ function fakeDeps(opts: {
   scheduled?: boolean;
   rescheduled?: boolean;
   rescheduleReason?: string;
+  terminalizeExhausted?: (type: NotificationType) => boolean;
 }): { deps: ReconcileDeps; calls: Calls } {
   const calls: Calls = {
     claim: [],
@@ -76,6 +78,7 @@ function fakeDeps(opts: {
     scheduleRetry: 0,
     reschedule: 0,
     markTerminal: 0,
+    terminalizeExhausted: [],
   };
   let claimSeq = 0;
   const deps: ReconcileDeps = {
@@ -113,6 +116,10 @@ function fakeDeps(opts: {
     async markTerminal() {
       calls.markTerminal += 1;
       return true;
+    },
+    async terminalizeExhausted(_orderId, type) {
+      calls.terminalizeExhausted.push(type);
+      return opts.terminalizeExhausted ? opts.terminalizeExhausted(type) : true;
     },
   };
   return { deps, calls };
@@ -265,5 +272,55 @@ describe('reconcileOrder — orden y límites', () => {
     expect('sendText' in deps).toBe(false);
     expect('sendLocationRequest' in deps).toBe(false);
     expect('dispatch' in deps).toBe(false);
+  });
+});
+
+describe('reconcileOrder — reconciling stale con intentos agotados (0006)', () => {
+  it('claim max_attempts_reached sobre reconciling → cierre terminal, cero GET, cero markSent', async () => {
+    const { deps, calls } = fakeDeps({
+      context: ctx({ confirmation: row({ status: 'reconciling' }) }),
+      claim: () => ({ claimed: false, reason: 'max_attempts_reached' }),
+    });
+    const res = await reconcileOrder(ORDER_ID, deps);
+    expect(res.confirmation).toBe('exhausted_terminal');
+    // Se cerró vía la RPC dedicada, sin consultar historial ni marcar enviado.
+    expect(calls.terminalizeExhausted).toEqual(['confirmation']);
+    expect(calls.history).toEqual([]);
+    expect(calls.markSent).toBe(0);
+    expect(calls.markTerminal).toBe(0);
+  });
+
+  it('si la RPC de cierre no aplica (false) → degrada a ambiguous, sin GET ni envío', async () => {
+    const { deps, calls } = fakeDeps({
+      context: ctx({ confirmation: row({ status: 'reconciling' }) }),
+      claim: () => ({ claimed: false, reason: 'max_attempts_reached' }),
+      terminalizeExhausted: () => false,
+    });
+    const res = await reconcileOrder(ORDER_ID, deps);
+    expect(res.confirmation).toBe('ambiguous');
+    expect(calls.terminalizeExhausted).toEqual(['confirmation']);
+    expect(calls.history).toEqual([]);
+    expect(calls.markSent).toBe(0);
+  });
+
+  it('max_attempts_reached sobre pending_reconciliation (no reconciling) NO llama al cierre', async () => {
+    const { deps, calls } = fakeDeps({
+      context: ctx({ confirmation: row({ status: 'pending_reconciliation' }) }),
+      claim: () => ({ claimed: false, reason: 'max_attempts_reached' }),
+    });
+    const res = await reconcileOrder(ORDER_ID, deps);
+    expect(res.confirmation).toBe('ambiguous');
+    expect(calls.terminalizeExhausted).toEqual([]);
+  });
+
+  it('reconciling con intentos disponibles (claim concedido) NO se cierra: se reconcilia', async () => {
+    const { deps, calls } = fakeDeps({
+      context: ctx({ confirmation: row({ status: 'reconciling' }) }),
+      history: () => ({ ok: true, messages: [outboundMsg('confirmation', 'sent')], nextCursor: null }),
+    });
+    const res = await reconcileOrder(ORDER_ID, deps);
+    expect(res.confirmation).toBe('matched');
+    expect(calls.terminalizeExhausted).toEqual([]);
+    expect(calls.markSent).toBe(1);
   });
 });

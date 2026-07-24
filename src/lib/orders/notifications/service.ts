@@ -1,8 +1,10 @@
 import 'server-only';
+import { z } from 'zod';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DeliveryType, OrderStatus } from '@/types';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { getServerEnv } from '@/lib/env/env';
+import { log } from '@/lib/log';
 import { getKapsoClient } from '@/lib/kapso/client';
 import { buildWebLocationRequestBodyText } from '@/lib/kapso/messages';
 import { createKapsoMessageHistory } from '@/lib/kapso/message-history';
@@ -11,6 +13,8 @@ import type { KapsoClient } from '@/lib/kapso/transport';
 import { NOTIFICATION_SEND_TIMEOUT_MS } from './retry-policy';
 import { RECOVERY_STATUSES, type RecoveryStatus } from './recovery-state';
 import type { NotificationStateRow, NotificationStatesResult } from './retry-plan';
+import { reconcileNotification } from './reconcile-runner';
+import { WORKER_ORDER_LIMIT, type WorkerDeps } from './worker';
 import type {
   OutboundReconciliationStore,
   ResolvedOrder,
@@ -26,6 +30,7 @@ import type {
 } from './reconcile-runner';
 import {
   dispatchExisting,
+  dispatchSingleNotification,
   initializeAndDispatch,
   type ClaimResult,
   type DispatchResult,
@@ -521,6 +526,25 @@ export async function markNotificationTerminal(
   return data === true;
 }
 
+/**
+ * `terminalize_exhausted_reconciliation` (0006). Cierra a revisión manual un
+ * `reconciling` stale con intentos agotados. No exige claim_token: la RPC
+ * re-valida status/staleness/intentos de forma atómica. Nunca envía. Devuelve
+ * `true` solo si la RPC cerró la fila.
+ */
+export async function terminalizeExhaustedReconciliation(
+  supabase: SupabaseClient,
+  orderId: string,
+  notificationType: NotificationType,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc('terminalize_exhausted_reconciliation', {
+    p_order_id: orderId,
+    p_notification_type: notificationType,
+  });
+  if (error) throw new NotificationPersistenceError();
+  return asRecord(data)?.terminalized === true;
+}
+
 /** Resuelve el id de una notificación por (order_id, tipo). `null` si no existe. */
 async function resolveNotificationId(
   supabase: SupabaseClient,
@@ -676,5 +700,85 @@ export function buildWebReconcileDeps(): ReconcileDeps {
     reschedule: (id, token) => rescheduleNotificationReconciliation(supabase, id, token),
     markTerminal: (id, token, code, manual) =>
       markNotificationTerminal(supabase, id, token, code, manual),
+    terminalizeExhausted: (orderId, type) =>
+      terminalizeExhaustedReconciliation(supabase, orderId, type),
+  };
+}
+
+// ============================================================================
+// Worker interno de recuperación (Fase 5.2D.5D) — wrappers + ensamblado.
+// ============================================================================
+
+/** Fila devuelta por `select_due_notification_orders`: solo un order_id. */
+const dueOrderSchema = z.object({ order_id: z.uuid() });
+
+/**
+ * `select_due_notification_orders(limit)`. Devuelve SOLO order ids válidos, en
+ * el orden de la RPC. Filas malformadas se ignoran (nunca autorizan trabajo).
+ * El límite se acota al cupo del worker; no inicializa nada.
+ */
+export async function selectDueNotificationOrders(
+  supabase: SupabaseClient,
+  limit: number,
+): Promise<string[]> {
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, WORKER_ORDER_LIMIT) : 1;
+  const { data, error } = await supabase.rpc('select_due_notification_orders', {
+    p_limit: safeLimit,
+  });
+  if (error) throw new NotificationPersistenceError();
+  if (!Array.isArray(data)) return [];
+  const ids: string[] = [];
+  for (const raw of data) {
+    const parsed = dueOrderSchema.safeParse(raw);
+    if (parsed.success) ids.push(parsed.data.order_id);
+  }
+  return ids;
+}
+
+/** `recover_stale_sending_notification`. No envía ni consulta historial. */
+export async function recoverStaleNotification(
+  supabase: SupabaseClient,
+  orderId: string,
+  notificationType: NotificationType,
+): Promise<{ recovered: boolean; reason?: string }> {
+  const { data, error } = await supabase.rpc('recover_stale_sending_notification', {
+    p_order_id: orderId,
+    p_notification_type: notificationType,
+  });
+  if (error) throw new NotificationPersistenceError();
+  const d = asRecord(data);
+  return {
+    recovered: d?.recovered === true,
+    reason: typeof d?.reason === 'string' ? d.reason : undefined,
+  };
+}
+
+/** Reserva de la invocación (60 s de maxDuration) menos margen de cierre. */
+const WORKER_DEADLINE_MS = 55_000;
+
+/**
+ * Ensambla las dependencias del worker (server-only). Reúne selección, estados,
+ * recuperación de stale, reconciliación por-notificación (con `GET /messages`) y
+ * envío por-notificación (a lo sumo un POST). Ninguna inicializa notificaciones.
+ */
+export function buildWorkerDeps(): WorkerDeps {
+  const supabase = getSupabaseAdmin();
+  const reconcileDeps = buildWebReconcileDeps();
+  const store = createSupabaseNotificationStore(supabase);
+  const sender = createKapsoNotificationSender(getKapsoClient());
+  const start = Date.now();
+
+  return {
+    selectDue: (limit) => selectDueNotificationOrders(supabase, limit),
+    loadStates: (orderId) => loadNotificationStates(supabase, orderId),
+    recoverStale: (orderId, type) => recoverStaleNotification(supabase, orderId, type),
+    reconcileNotification: (orderId, type) => reconcileNotification(orderId, type, reconcileDeps),
+    async sendNotification(orderId, type) {
+      const r = await dispatchSingleNotification(store, sender, orderId, type);
+      return { outcome: r.outcome, sendAttempted: r.sendAttempted };
+    },
+    now: () => Date.now(),
+    deadline: start + WORKER_DEADLINE_MS,
+    log: (event, fields) => log.info(`internal.order_notifications.${event}`, fields ?? {}),
   };
 }

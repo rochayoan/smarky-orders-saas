@@ -279,15 +279,44 @@ async function safeMarkFailed(
   }
 }
 
+/**
+ * Cierra como enviada SIN propagar. Un throw AQUÍ ocurre DESPUÉS de un POST
+ * exitoso: la petición ya salió a Kapso. No debe convertirse en un fallo
+ * genérico (que reabriría la puerta a un segundo envío), sino en `false` →
+ * outcome `unknown`, conservando `sendAttempted = true`. La fila se resolverá
+ * por webhook/reconciliación.
+ */
+async function safeMarkSent(mark: () => Promise<boolean>): Promise<boolean> {
+  try {
+    return await mark();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resultado de procesar UNA notificación.
+ *
+ * `sendAttempted` = el sender fue INVOCADO (el POST a Kapso pudo iniciarse),
+ * con independencia de si Kapso confirmó (timeout, network_error,
+ * invalid_response y un fallo de persistencia POSTERIOR al POST también cuentan
+ * como intento). NO significa éxito. El worker consume su cupo de envío por
+ * `sendAttempted`, no por éxito, para no arriesgar un segundo POST en el tick.
+ */
+export interface OneNotificationResult<T> {
+  outcome: T;
+  sendAttempted: boolean;
+}
+
 async function processConfirmation(
   store: NotificationStore,
   sender: NotificationSender,
   order: LoadedOrder,
   text: string,
-): Promise<ConfirmationOutcome> {
+): Promise<OneNotificationResult<ConfirmationOutcome>> {
   const claim = await store.claim(order.id, 'confirmation');
-  // Si el claim ya aparece 'sent', no se reenvía el texto.
-  if (!claim.claimed) return confirmationFromDeniedClaim(claim);
+  // Claim no concedido: el sender NO se invoca → no cuenta como intento.
+  if (!claim.claimed) return { outcome: confirmationFromDeniedClaim(claim), sendAttempted: false };
 
   const sent = await safeSend(() =>
     sender.sendText(order.customer_phone, text, order.phone_number_id),
@@ -295,24 +324,27 @@ async function processConfirmation(
   if (!sent.ok) {
     // La RPC decide el estado real (ambiguo -> pending_reconciliation); el
     // outcome se deriva de la MISMA clasificación para no mentir al operador.
+    // El sender ya se invocó: es un intento (timeout/network/invalid_response).
     await safeMarkFailed(store, claim.notificationId, claim.claimToken, sent.error);
-    return outcomeFromSendFailure(sent.error);
+    return { outcome: outcomeFromSendFailure(sent.error), sendAttempted: true };
   }
 
-  const marked = await store.markConfirmationSent(claim.notificationId, claim.claimToken, sent.wamid);
-  // Si el cierre no aplicó (carrera / token perdido), no se afirma 'sent'.
-  // El cierre no aplicó (carrera, token perdido o conflicto de wamid que la RPC
-  // ya marcó para revisión). No se afirma 'sent' ni se reenvía nada.
-  return marked ? 'sent' : 'unknown';
+  // POST exitoso: el cierre NO puede propagar (ver safeMarkSent). Aunque falle,
+  // el intento cuenta y el outcome es `unknown`, nunca un segundo envío.
+  const marked = await safeMarkSent(() =>
+    store.markConfirmationSent(claim.notificationId, claim.claimToken, sent.wamid),
+  );
+  return { outcome: marked ? 'sent' : 'unknown', sendAttempted: true };
 }
 
 async function processLocationRequest(
   store: NotificationStore,
   sender: NotificationSender,
   order: LoadedOrder,
-): Promise<LocationOutcome> {
+): Promise<OneNotificationResult<LocationOutcome>> {
   const claim = await store.claim(order.id, 'location_request');
-  if (!claim.claimed) return locationFromDeniedClaim(claim);
+  // Claim no concedido: el sender NO se invoca → no cuenta como intento.
+  if (!claim.claimed) return { outcome: locationFromDeniedClaim(claim), sendAttempted: false };
 
   const sent = await safeSend(() =>
     sender.sendLocationRequest(order.customer_phone, order.phone_number_id, order.order_number),
@@ -320,14 +352,17 @@ async function processLocationRequest(
   if (!sent.ok) {
     // La RPC decide el estado real (ambiguo -> pending_reconciliation); el
     // outcome se deriva de la MISMA clasificación para no mentir al operador.
+    // El sender ya se invocó: es un intento (timeout/network/invalid_response).
     await safeMarkFailed(store, claim.notificationId, claim.claimToken, sent.error);
-    return outcomeFromSendFailure(sent.error);
+    return { outcome: outcomeFromSendFailure(sent.error), sendAttempted: true };
   }
 
-  const marked = await store.markLocationSent(claim.notificationId, claim.claimToken, sent.wamid);
-  // El cierre no aplicó (carrera, token perdido o conflicto de wamid que la RPC
-  // ya marcó para revisión). No se afirma 'sent' ni se reenvía nada.
-  return marked ? 'sent' : 'unknown';
+  // POST exitoso: el cierre NO puede propagar (ver safeMarkSent). Aunque falle,
+  // el intento cuenta y el outcome es `unknown`, nunca un segundo envío.
+  const marked = await safeMarkSent(() =>
+    store.markLocationSent(claim.notificationId, claim.claimToken, sent.wamid),
+  );
+  return { outcome: marked ? 'sent' : 'unknown', sendAttempted: true };
 }
 
 /**
@@ -335,45 +370,66 @@ async function processLocationRequest(
  * Envuelto en un único try/catch: cualquier error se reporta como
  * `persistence_error` sin propagarse.
  */
+/** Motivo por el que un pedido no es despachable. */
+type LoadGuardReason = 'invalid_order';
+
+type LoadDispatchable =
+  | { ok: true; order: LoadedOrder }
+  | { ok: false; reason: LoadGuardReason };
+
+/**
+ * Carga y valida un pedido para despacho. Reúne los guards comunes a `dispatch`
+ * y al envío por-notificación del worker, de modo que ninguna vía envíe sobre un
+ * pedido en estado inconsistente. No construye texto (eso es de confirmation).
+ */
+async function loadDispatchableOrder(
+  store: NotificationStore,
+  orderId: string,
+): Promise<LoadDispatchable> {
+  const order = await store.loadOrder(orderId);
+  if (!order) return { ok: false, reason: 'invalid_order' };
+
+  // Teléfono y phone_number_id SOLO desde la base; no pueden estar vacíos.
+  // `order_number` también es obligatorio: va dentro del copy de la solicitud
+  // de ubicación y es la clave para reconciliar envíos ambiguos.
+  if (
+    order.customer_phone.trim() === '' ||
+    order.phone_number_id.trim() === '' ||
+    order.order_number.trim() === ''
+  ) {
+    return { ok: false, reason: 'invalid_order' };
+  }
+
+  // pickup solo confirmado; delivery esperando ubicación o ya confirmado
+  // (la ubicación ya llegó por el webhook).
+  const validStatus =
+    (order.delivery_type === 'pickup' && order.status === 'confirmed') ||
+    (order.delivery_type === 'delivery' &&
+      (order.status === 'awaiting_location' || order.status === 'confirmed'));
+  if (!validStatus) return { ok: false, reason: 'invalid_order' };
+
+  // Delivery ya confirmado SIN solicitud registrada: estado inconsistente (la
+  // ubicación no pudo llegar sin una solicitud previa). No se envía nada.
+  if (
+    order.delivery_type === 'delivery' &&
+    order.status === 'confirmed' &&
+    !hasLocationRequest(order)
+  ) {
+    return { ok: false, reason: 'invalid_order' };
+  }
+
+  return { ok: true, order };
+}
+
 async function dispatch(
   store: NotificationStore,
   sender: NotificationSender,
   orderId: string,
 ): Promise<DispatchResult> {
   try {
-    const order = await store.loadOrder(orderId);
-    if (!order) return makeResult(orderId, 'not_initialized', 'not_applicable', 'invalid_order');
-
-    // Teléfono y phone_number_id SOLO desde la base; no pueden estar vacíos.
-    // `order_number` también es obligatorio: va dentro del copy de la solicitud
-    // de ubicación y es la clave para reconciliar envíos ambiguos.
-    if (
-      order.customer_phone.trim() === '' ||
-      order.phone_number_id.trim() === '' ||
-      order.order_number.trim() === ''
-    ) {
-      return makeResult(orderId, 'not_initialized', 'not_applicable', 'invalid_order');
-    }
-
-    // pickup solo confirmado; delivery esperando ubicación o ya confirmado
-    // (la ubicación ya llegó por el webhook).
-    const validStatus =
-      (order.delivery_type === 'pickup' && order.status === 'confirmed') ||
-      (order.delivery_type === 'delivery' &&
-        (order.status === 'awaiting_location' || order.status === 'confirmed'));
-    if (!validStatus) {
-      return makeResult(orderId, 'not_initialized', 'not_applicable', 'invalid_order');
-    }
-
-    // Delivery ya confirmado SIN solicitud registrada: estado inconsistente (la
-    // ubicación no pudo llegar sin una solicitud previa). No se envía nada.
-    if (
-      order.delivery_type === 'delivery' &&
-      order.status === 'confirmed' &&
-      !hasLocationRequest(order)
-    ) {
-      return makeResult(orderId, 'not_initialized', 'not_applicable', 'invalid_order');
-    }
+    const loaded = await loadDispatchableOrder(store, orderId);
+    if (!loaded.ok) return makeResult(orderId, 'not_initialized', 'not_applicable', loaded.reason);
+    const order = loaded.order;
 
     const built = buildConfirmationText({
       order_number: order.order_number,
@@ -386,7 +442,7 @@ async function dispatch(
       return makeResult(orderId, 'not_initialized', 'not_applicable', 'missing_items');
     }
 
-    const confirmation = await processConfirmation(store, sender, order, built.text);
+    const confirmation = (await processConfirmation(store, sender, order, built.text)).outcome;
 
     // pickup: nunca se reclama ni envía location_request.
     if (order.delivery_type !== 'delivery') {
@@ -404,10 +460,73 @@ async function dispatch(
       return makeResult(orderId, confirmation, 'already_sent');
     }
 
-    const locationRequest = await processLocationRequest(store, sender, order);
+    const locationRequest = (await processLocationRequest(store, sender, order)).outcome;
     return makeResult(orderId, confirmation, locationRequest);
   } catch {
     return makeResult(orderId, 'failed', 'not_applicable', 'persistence_error');
+  }
+}
+
+/** Resultado del envío de UNA notificación (worker). Sin datos sensibles. */
+export interface SingleDispatchResult {
+  notificationType: NotificationType;
+  outcome: ConfirmationOutcome | LocationOutcome;
+  /**
+   * `true` si el sender fue INVOCADO (el POST a Kapso pudo iniciarse), incluso si
+   * terminó en timeout/error o si la persistencia posterior falló. NO es éxito.
+   * El worker consume su cupo de envío por este valor.
+   */
+  sendAttempted: boolean;
+}
+
+/**
+ * Envía EXACTAMENTE UNA notificación de un pedido ya existente (Fase 5.2D.5D).
+ *
+ * Reclama con `claim_order_notification` y envía a lo sumo una vez. NO inicializa
+ * filas, NO intenta la siguiente notificación y NO se salta el orden: la RPC
+ * rechaza `location_request` si la confirmación no está enviada. Es la pieza que
+ * usa el worker para respetar `MAX_NETWORK_SENDS_PER_WORKER_RUN = 1` (un POST),
+ * a diferencia de `dispatch`, que puede enviar dos.
+ */
+export async function dispatchSingleNotification(
+  store: NotificationStore,
+  sender: NotificationSender,
+  orderId: string,
+  notificationType: NotificationType,
+): Promise<SingleDispatchResult> {
+  try {
+    const loaded = await loadDispatchableOrder(store, orderId);
+    if (!loaded.ok) {
+      return { notificationType, outcome: 'not_initialized', sendAttempted: false };
+    }
+    const order = loaded.order;
+
+    if (notificationType === 'confirmation') {
+      const built = buildConfirmationText({
+        order_number: order.order_number,
+        delivery_type: order.delivery_type,
+        subtotal_amount: order.subtotal_amount,
+        total_amount: order.total_amount,
+        items: order.items,
+      });
+      if (!built.ok) {
+        return { notificationType, outcome: 'not_initialized', sendAttempted: false };
+      }
+      const r = await processConfirmation(store, sender, order, built.text);
+      return { notificationType, outcome: r.outcome, sendAttempted: r.sendAttempted };
+    }
+
+    // location_request: solo delivery. La RPC de claim impone que la confirmación
+    // esté enviada (confirmation_not_sent) y que el estado sea el correcto.
+    if (order.delivery_type !== 'delivery') {
+      return { notificationType, outcome: 'not_applicable', sendAttempted: false };
+    }
+    const r = await processLocationRequest(store, sender, order);
+    return { notificationType, outcome: r.outcome, sendAttempted: r.sendAttempted };
+  } catch {
+    // Un throw aquí es ANTES del POST (loadOrder/build/claim): nunca es intento.
+    // Un fallo POSTERIOR al POST lo absorbe safeMarkSent sin propagar.
+    return { notificationType, outcome: 'failed', sendAttempted: false };
   }
 }
 

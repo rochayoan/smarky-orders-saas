@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   dispatchExisting,
+  dispatchSingleNotification,
   initializeAndDispatch,
   type ClaimResult,
   type LoadedOrder,
@@ -63,6 +64,8 @@ function harness(options: {
   sendTextThrows?: boolean;
   sendLocationThrows?: boolean;
   markFailedThrows?: boolean;
+  markConfirmationSentThrows?: boolean;
+  markLocationSentThrows?: boolean;
 }) {
   const log: string[] = [];
   const claimed: NotificationType[] = [];
@@ -93,11 +96,13 @@ function harness(options: {
     async markConfirmationSent(notificationId, claimToken, wamid) {
       log.push('markConfirmationSent');
       markConfirmationCalls.push({ notificationId, claimToken, value: wamid });
+      if (options.markConfirmationSentThrows) throw new Error('boom-markSent');
       return options.markConfirmationSent ?? true;
     },
     async markLocationSent(notificationId, claimToken, wamid) {
       log.push('markLocationSent');
       markLocationCalls.push({ notificationId, claimToken, value: wamid });
+      if (options.markLocationSentThrows) throw new Error('boom-markSent');
       return options.markLocationSent ?? true;
     },
     async markFailed(notificationId, claimToken, errorCode) {
@@ -138,6 +143,74 @@ function harness(options: {
     },
   };
 }
+
+describe('dispatchSingleNotification — un único POST por llamada (worker)', () => {
+  it('15. confirmation NO envía además la ubicación en la misma llamada', async () => {
+    const h = harness({ loaded: order({ delivery_type: 'delivery', status: 'awaiting_location' }) });
+    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation');
+
+    expect(r).toEqual({ notificationType: 'confirmation', outcome: 'sent', sendAttempted: true });
+    // Exactamente un POST: el texto. NUNCA la solicitud de ubicación.
+    expect(h.log.filter((l) => l === 'sendText')).toHaveLength(1);
+    expect(h.log).not.toContain('sendLocationRequest');
+    expect(h.claimed).toEqual(['confirmation']);
+  });
+
+  it('location_request solo envía la ubicación, y un único POST', async () => {
+    const h = harness({ loaded: order({ delivery_type: 'delivery', status: 'awaiting_location' }) });
+    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'location_request');
+
+    expect(r).toEqual({ notificationType: 'location_request', outcome: 'sent', sendAttempted: true });
+    expect(h.log.filter((l) => l === 'sendLocationRequest')).toHaveLength(1);
+    expect(h.log).not.toContain('sendText');
+  });
+
+  it('R1-5. claim rechazado (confirmation_not_sent) → sender NO invocado, sin intento', async () => {
+    const h = harness({
+      loaded: order({ delivery_type: 'delivery', status: 'awaiting_location' }),
+      claims: { location_request: { claimed: false, reason: 'confirmation_not_sent' } },
+    });
+    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'location_request');
+
+    expect(r.sendAttempted).toBe(false);
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+
+  it('R1-6. error local antes del sender (pedido inválido) → sin intento ni init', async () => {
+    const h = harness({ loaded: null });
+    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation');
+
+    expect(r.sendAttempted).toBe(false);
+    expect(h.initializeCalls).toBe(0);
+    expect(h.log).not.toContain('sendText');
+  });
+
+  it('R1-1/2/3. timeout/network_error/invalid_response tras invocar el sender → sendAttempted=true', async () => {
+    for (const error of ['timeout', 'network_error', 'invalid_response'] as const) {
+      const h = harness({
+        loaded: order({ delivery_type: 'pickup', status: 'confirmed' }),
+        sendText: { ok: false, error },
+      });
+      const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation');
+      expect(r.sendAttempted).toBe(true); // el POST se inició
+      expect(h.log).toContain('sendText'); // sender invocado
+    }
+  });
+
+  it('R1-4. POST exitoso pero la persistencia lanza → sendAttempted=true (nunca segundo POST)', async () => {
+    const h = harness({
+      loaded: order({ delivery_type: 'pickup', status: 'confirmed' }),
+      sendText: { ok: true, wamid: 'wamid.OK' },
+      markConfirmationSentThrows: true,
+    });
+    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation');
+
+    // La persistencia falló DESPUÉS del POST: el intento cuenta, outcome unknown.
+    expect(r.sendAttempted).toBe(true);
+    expect(r.outcome).toBe('unknown');
+    expect(h.log.filter((l) => l === 'sendText')).toHaveLength(1); // un solo POST
+  });
+});
 
 describe('dispatch — pickup', () => {
   it('envía solo la confirmación y nunca reclama location_request', async () => {

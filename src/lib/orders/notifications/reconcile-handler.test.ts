@@ -36,6 +36,9 @@ function baseDeps(context: ReconcileContext | null): NotificationReconcileDeps {
     async markTerminal() {
       return true;
     },
+    async terminalizeExhausted() {
+      return true;
+    },
   };
 }
 
