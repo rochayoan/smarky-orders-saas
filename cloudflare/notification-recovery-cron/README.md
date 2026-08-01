@@ -118,9 +118,25 @@ npx wrangler deploy
 
 ## Retirar o pausar el Cron
 
-- **Pausar**: eliminar el trigger en *Triggers → Cron Triggers* (o quitar
-  `triggers.crons` de `wrangler.jsonc` y re-desplegar).
-- **Retirar**: `npx wrangler delete` elimina el Worker por completo.
+- **Pausar (recomendado)**: dejar el array de crons **vacío** y re-desplegar:
+
+  ```jsonc
+  "triggers": {
+    "crons": []
+  }
+  ```
+
+  ```bash
+  npx wrangler deploy
+  ```
+
+  > ⚠️ Un array **vacío** es lo que desactiva el trigger. **Comentar o quitar la
+  > propiedad `triggers.crons`** NO desactiva un trigger ya desplegado: Wrangler
+  > solo reconcilia los crons que declaras, y si no declaras ninguno puede dejar
+  > intacto el que ya existe en Cloudflare. Para apagarlo con certeza, declara
+  > `"crons": []` y re-despliega (o elimina el trigger en el dashboard).
+
+- **Retirar por completo**: `npx wrangler delete` elimina el Worker entero.
 
 No crear un segundo trigger para el mismo propósito ni un Worker por restaurante.
 
