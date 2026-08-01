@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Paquete Cloudflare aislado: runtime y tsconfig propios (no Next).
+    "cloudflare/**",
   ]),
 ]);
 
