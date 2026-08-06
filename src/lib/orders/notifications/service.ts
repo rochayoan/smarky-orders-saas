@@ -15,6 +15,13 @@ import { RECOVERY_STATUSES, type RecoveryStatus } from './recovery-state';
 import type { NotificationStateRow, NotificationStatesResult } from './retry-plan';
 import { reconcileNotification } from './reconcile-runner';
 import { WORKER_ORDER_LIMIT, type WorkerDeps } from './worker';
+import {
+  ALERT_RETRY_DELAY_SECONDS,
+  type AlertClaimResult,
+  type AlertRescheduleResult,
+  type AlertRunnerDeps,
+} from './alert-runner';
+import { createTelegramAlertSender } from '@/lib/alerts/telegram';
 import type {
   OutboundReconciliationStore,
   ResolvedOrder,
@@ -753,6 +760,121 @@ export async function recoverStaleNotification(
   };
 }
 
+// ============================================================================
+// Alertas Telegram (Fase 5.2D.5E.2) — wrappers de las RPC de 0007.
+// Ninguno envía mensajes; solo persisten el ciclo de entrega de la alerta.
+// ============================================================================
+
+/** Fila de `select_due_notification_alerts`: solo un notification id. */
+const dueAlertSchema = z.object({ notification_id: z.uuid() });
+
+/** `select_due_notification_alerts(limit)` → notification ids válidos. */
+export async function selectDueNotificationAlerts(
+  supabase: SupabaseClient,
+  limit: number,
+): Promise<string[]> {
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, WORKER_ORDER_LIMIT) : 1;
+  const { data, error } = await supabase.rpc('select_due_notification_alerts', {
+    p_limit: safeLimit,
+  });
+  if (error) throw new NotificationPersistenceError();
+  if (!Array.isArray(data)) return [];
+  const ids: string[] = [];
+  for (const raw of data) {
+    const parsed = dueAlertSchema.safeParse(raw);
+    if (parsed.success) ids.push(parsed.data.notification_id);
+  }
+  return ids;
+}
+
+/** `claim_notification_alert`. Devuelve contexto sanitizado (sin datos personales). */
+export async function claimNotificationAlert(
+  supabase: SupabaseClient,
+  notificationId: string,
+): Promise<AlertClaimResult> {
+  const { data, error } = await supabase.rpc('claim_notification_alert', {
+    p_notification_id: notificationId,
+  });
+  if (error) throw new NotificationPersistenceError();
+  const d = asRecord(data);
+  if (d === null) throw new NotificationPersistenceError();
+
+  if (d.claimed === true) {
+    if (typeof d.notification_id !== 'string' || typeof d.claim_token !== 'string') {
+      throw new NotificationPersistenceError();
+    }
+    return {
+      claimed: true,
+      notificationId: d.notification_id,
+      claimToken: d.claim_token,
+      notificationType: typeof d.notification_type === 'string' ? d.notification_type : undefined,
+      orderNumber: typeof d.order_number === 'string' ? d.order_number : undefined,
+      reasonCode: typeof d.reason_code === 'string' ? d.reason_code : undefined,
+      reviewKind: typeof d.review_kind === 'string' ? d.review_kind : undefined,
+    };
+  }
+  return { claimed: false, reason: typeof d.reason === 'string' ? d.reason : undefined };
+}
+
+/** `mark_notification_alerted`. */
+export async function markNotificationAlerted(
+  supabase: SupabaseClient,
+  notificationId: string,
+  claimToken: string,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc('mark_notification_alerted', {
+    p_notification_id: notificationId,
+    p_claim_token: claimToken,
+  });
+  if (error) throw new NotificationPersistenceError();
+  return data === true;
+}
+
+/** `reschedule_notification_alert`. */
+export async function rescheduleNotificationAlert(
+  supabase: SupabaseClient,
+  notificationId: string,
+  claimToken: string,
+  errorCode: string,
+): Promise<AlertRescheduleResult> {
+  const { data, error } = await supabase.rpc('reschedule_notification_alert', {
+    p_notification_id: notificationId,
+    p_claim_token: claimToken,
+    p_error_code: errorCode,
+    p_delay_seconds: ALERT_RETRY_DELAY_SECONDS,
+  });
+  if (error) throw new NotificationPersistenceError();
+  const d = asRecord(data);
+  return {
+    rescheduled: d?.rescheduled === true,
+    terminal: d?.terminal === true,
+  };
+}
+
+/**
+ * Ensambla las dependencias del pase de alertas (server-only). Devuelve `null`
+ * si faltan las credenciales de Telegram: en ese caso el worker NO procesa
+ * alertas (sin fetch) y el resto del tick queda intacto.
+ */
+export function buildAlertRunnerDeps(supabase: SupabaseClient): AlertRunnerDeps | null {
+  const env = getServerEnv();
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return null;
+
+  const sender = createTelegramAlertSender({
+    botToken: env.TELEGRAM_BOT_TOKEN,
+    chatId: env.TELEGRAM_CHAT_ID,
+  });
+
+  return {
+    selectDueAlerts: (limit) => selectDueNotificationAlerts(supabase, limit),
+    claimAlert: (id) => claimNotificationAlert(supabase, id),
+    sendAlert: (text) => sender.send(text),
+    markAlerted: (id, token) => markNotificationAlerted(supabase, id, token),
+    rescheduleAlert: (id, token, code) => rescheduleNotificationAlert(supabase, id, token, code),
+    now: () => Date.now(),
+  };
+}
+
 /** Reserva de la invocación (60 s de maxDuration) menos margen de cierre. */
 const WORKER_DEADLINE_MS = 55_000;
 
@@ -780,5 +902,7 @@ export function buildWorkerDeps(): WorkerDeps {
     now: () => Date.now(),
     deadline: start + WORKER_DEADLINE_MS,
     log: (event, fields) => log.info(`internal.order_notifications.${event}`, fields ?? {}),
+    // Alertas Telegram: se omiten (undefined) si faltan credenciales → sin fetch.
+    alerts: buildAlertRunnerDeps(supabase) ?? undefined,
   };
 }

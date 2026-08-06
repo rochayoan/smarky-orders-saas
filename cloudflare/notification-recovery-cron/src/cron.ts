@@ -135,7 +135,7 @@ export async function runNotificationRecoveryTick(
       log('cron_invalid_response', { status, duration_ms: durationMs });
       return;
     }
-    // Solo recuentos/estado; NUNCA el contenido de `results`.
+    // Solo recuentos/estado; NUNCA el contenido de `results` ni de las alertas.
     log('cron_completed', {
       status,
       duration_ms: durationMs,
@@ -146,6 +146,10 @@ export async function runNotificationRecoveryTick(
       network_send_attempts: numOrNull(body.network_send_attempts),
       budget_exhausted: body.budget_exhausted === true,
       results_count: Array.isArray(body.results) ? body.results.length : 0,
+      alerts_selected: numOrNull(body.alerts_selected),
+      alert_send_attempts: numOrNull(body.alert_send_attempts),
+      alerts_sent: numOrNull(body.alerts_sent),
+      alerts_rescheduled: numOrNull(body.alerts_rescheduled),
     });
     return;
   }

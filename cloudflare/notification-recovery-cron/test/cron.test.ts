@@ -148,6 +148,26 @@ describe('runNotificationRecoveryTick — política de respuestas', () => {
     expect(h.fetchFn).toHaveBeenCalledTimes(1);
   });
 
+  it('cron_completed registra los contadores de alerta de forma sanitizada', async () => {
+    const h = harness({
+      response: jsonRes(200, {
+        ...okBody(),
+        alerts_selected: 1,
+        alert_send_attempts: 1,
+        alerts_sent: 1,
+        alerts_rescheduled: 0,
+      }),
+    });
+    await runNotificationRecoveryTick(h.env, h.deps);
+    const c = find(h.logs, 'cron_completed');
+    expect(c?.fields.alerts_selected).toBe(1);
+    expect(c?.fields.alert_send_attempts).toBe(1);
+    expect(c?.fields.alerts_sent).toBe(1);
+    expect(c?.fields.alerts_rescheduled).toBe(0);
+    // Nunca el contenido de la alerta.
+    expect(JSON.stringify(h.logs)).not.toContain('chat_id');
+  });
+
   it('9. budget_exhausted=true sigue siendo éxito controlado (cron_completed)', async () => {
     const h = harness({ response: jsonRes(200, { ...okBody(), budget_exhausted: true, selected: 5, network_send_attempts: 1 }) });
     await runNotificationRecoveryTick(h.env, h.deps);

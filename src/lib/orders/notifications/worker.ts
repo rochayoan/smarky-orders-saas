@@ -7,6 +7,7 @@ import { DEFAULT_HISTORY_TIMEOUT_MS } from '@/lib/kapso/message-history';
 import { planNotificationRetry, type NotificationStateRow, type NotificationStatesResult } from './retry-plan';
 import type { ReconcileOutcome } from './reconcile-runner';
 import type { NotificationType } from './recovery-state';
+import { runAlertPass, MAX_ALERT_SENDS_PER_WORKER_RUN, type AlertRunnerDeps } from './alert-runner';
 
 /**
  * Worker interno de recuperación de notificaciones (Fase 5.2D.5D) — orquestador
@@ -60,6 +61,14 @@ export interface WorkerTickResult {
   /** Intentos reales de POST a Kapso (sender invocado), no envíos exitosos. */
   network_send_attempts: number;
   budget_exhausted: boolean;
+  /** Incidencias con alerta pendiente descubiertas este tick. */
+  alerts_selected: number;
+  /** Intentos reales de envío Telegram (sender invocado), no éxitos. */
+  alert_send_attempts: number;
+  /** Alertas marcadas como enviadas. */
+  alerts_sent: number;
+  /** Alertas reprogramadas tras un fallo de Telegram. */
+  alerts_rescheduled: number;
   results: WorkerResultItem[];
 }
 
@@ -98,12 +107,19 @@ export interface WorkerDeps {
   /** Epoch ms límite de la invocación; sin él, no hay cota temporal. */
   deadline?: number;
   log?: WorkerLog;
+  /**
+   * Alertas Telegram (Fase 5.2D.5E.2). OPCIONAL: si no se inyecta (p. ej. sin
+   * credenciales), el worker NO procesa alertas y su comportamiento anterior
+   * queda intacto. El presupuesto de alerta es INDEPENDIENTE del de envío/GET.
+   */
+  alerts?: AlertRunnerDeps;
 }
 
 export interface WorkerConfig {
   orderLimit?: number;
   sendBudget?: number;
   historyBudget?: number;
+  alertBudget?: number;
 }
 
 const MAX_RESULTS = 50;
@@ -345,12 +361,33 @@ export async function runWorkerTick(
     }
   }
 
+  // Pase de alertas DESPUÉS de la recuperación, con presupuesto propio. Aislado:
+  // un fallo aquí nunca tumba el tick ni afecta a la recuperación ya hecha. Sin
+  // deps de alerta (sin credenciales), no se procesa ninguna alerta.
+  let alerts = { alerts_selected: 0, alert_send_attempts: 0, alerts_sent: 0, alerts_rescheduled: 0 };
+  if (deps.alerts) {
+    try {
+      alerts = await runAlertPass(
+        deps.alerts,
+        cfg.alertBudget ?? MAX_ALERT_SENDS_PER_WORKER_RUN,
+        log,
+        orderLimit,
+      );
+    } catch {
+      log('alert_error', { stage: 'alert_pass' });
+    }
+  }
+
   log('worker_finished', {
     selected: orderIds.length,
     processed: results.length,
     history_reads: historyReads,
     network_send_attempts: networkSendAttempts,
     budget_exhausted: budgetExhausted,
+    alerts_selected: alerts.alerts_selected,
+    alert_send_attempts: alerts.alert_send_attempts,
+    alerts_sent: alerts.alerts_sent,
+    alerts_rescheduled: alerts.alerts_rescheduled,
   });
 
   return {
@@ -360,6 +397,10 @@ export async function runWorkerTick(
     history_reads: historyReads,
     network_send_attempts: networkSendAttempts,
     budget_exhausted: budgetExhausted,
+    alerts_selected: alerts.alerts_selected,
+    alert_send_attempts: alerts.alert_send_attempts,
+    alerts_sent: alerts.alerts_sent,
+    alerts_rescheduled: alerts.alerts_rescheduled,
     results,
   };
 }

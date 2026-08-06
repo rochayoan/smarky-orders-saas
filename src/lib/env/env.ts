@@ -37,6 +37,13 @@ const serverEnvSchema = z.object({
   APP_BASE_URL: optionalUrl,
   /** Secreto para generar tokens de sesión de menú (HMAC-SHA256). Fase 5.2B. */
   MENU_SESSION_SECRET: optionalString,
+  /**
+   * Alertas Telegram para incidencias de notificaciones (Fase 5.2D.5E.2).
+   * SOLO server-side; nunca NEXT_PUBLIC_. Opcionales: si faltan, el worker no
+   * envía alertas (sin fetch) y el resto del tick sigue igual.
+   */
+  TELEGRAM_BOT_TOKEN: optionalString,
+  TELEGRAM_CHAT_ID: optionalString,
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;

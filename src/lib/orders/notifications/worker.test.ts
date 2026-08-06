@@ -14,6 +14,7 @@ import {
 import type { NotificationStateRow, NotificationStatesResult } from './retry-plan';
 import type { NotificationType } from './recovery-state';
 import type { ReconcileOutcome } from './reconcile-runner';
+import type { AlertRunnerDeps } from './alert-runner';
 
 const NOW = 1_000_000;
 const FAR_DEADLINE = NOW + 60_000;
@@ -55,6 +56,7 @@ interface HarnessOpts {
   deadline?: number;
   now?: number;
   cfg?: WorkerConfig;
+  alerts?: AlertRunnerDeps;
 }
 
 function harness(opts: HarnessOpts = {}) {
@@ -87,6 +89,7 @@ function harness(opts: HarnessOpts = {}) {
     now: () => opts.now ?? NOW,
     deadline: opts.deadline ?? FAR_DEADLINE,
     log: (event, fields) => logs.push({ event, fields: fields ?? {} }),
+    alerts: opts.alerts,
   };
   return { deps, calls, logs, run: () => runWorkerTick(deps, opts.cfg ?? {}) };
 }
@@ -483,6 +486,79 @@ describe('runWorkerTick — respuesta y logs saneados', () => {
     const r = await h.run();
     expect(JSON.stringify(r)).not.toContain(oid);
     expect(JSON.stringify(h.logs)).not.toContain(oid);
+  });
+});
+
+// ── Alertas Telegram (Fase 5.2D.5E.2) ───────────────────────────────────────
+
+function alertDeps(ids: string[]) {
+  const calls = { select: 0, send: [] as string[] };
+  const deps: AlertRunnerDeps = {
+    async selectDueAlerts() { calls.select += 1; return ids; },
+    async claimAlert(id) {
+      return { claimed: true, notificationId: id, claimToken: 't', notificationType: 'confirmation', orderNumber: 'ORD-000042', reasonCode: 'provider_failed', reviewKind: 'manual_review' };
+    },
+    async sendAlert(text) { calls.send.push(text); return { kind: 'sent' }; },
+    async markAlerted() { return true; },
+    async rescheduleAlert() { return { rescheduled: true, terminal: false }; },
+    now: () => NOW,
+  };
+  return { deps, calls };
+}
+
+describe('runWorkerTick — pase de alertas', () => {
+  it('sin alertas pendientes → cero llamadas Telegram, contadores en 0', async () => {
+    const a = alertDeps([]);
+    const h = harness({ orders: [], alerts: a.deps });
+    const r = await h.run();
+    expect(a.calls.send).toHaveLength(0);
+    expect(r.alerts_selected).toBe(0);
+    expect(r.alerts_sent).toBe(0);
+  });
+
+  it('21/22/23/24. una alerta no llama Kapso, no consulta GET, ni consume envío/historial', async () => {
+    const a = alertDeps(['n1']);
+    const h = harness({ orders: [], alerts: a.deps });
+    const r = await h.run();
+    expect(r.alerts_sent).toBe(1);
+    expect(a.calls.send).toHaveLength(1);
+    // La alerta jamás toca la recuperación:
+    expect(h.calls.send).toEqual([]); // sin POST a Kapso
+    expect(h.calls.reconcile).toEqual([]); // sin GET /messages
+    expect(r.network_send_attempts).toBe(0);
+    expect(r.history_reads).toBe(0);
+  });
+
+  it('28. la respuesta del worker no expone token, chat_id ni texto de alerta', async () => {
+    const a = alertDeps(['n1']);
+    const h = harness({ orders: [], alerts: a.deps });
+    const r = await h.run();
+    const dump = JSON.stringify(r);
+    expect(dump).not.toContain('chat_id');
+    expect(dump).not.toContain('token');
+    expect(dump).not.toContain('ORD-000042');
+    expect(dump).not.toContain('Revisión requerida');
+  });
+
+  it('el trabajo de recuperación y las alertas conviven en el mismo tick', async () => {
+    const a = alertDeps(['n1']);
+    const h = harness({
+      orders: ['o1'],
+      states: { o1: states([row({ status: 'pending' })]) },
+      alerts: a.deps,
+    });
+    const r = await h.run();
+    expect(r.network_send_attempts).toBe(1); // recuperación: un POST
+    expect(r.alerts_sent).toBe(1); // alerta: un envío Telegram
+  });
+
+  it('sin deps de alerta el comportamiento previo queda intacto (contadores 0)', async () => {
+    const h = harness({ orders: ['o1'], states: { o1: states([row({ status: 'pending' })]) } });
+    const r = await h.run();
+    expect(r.alerts_selected).toBe(0);
+    expect(r.alert_send_attempts).toBe(0);
+    expect(r.alerts_sent).toBe(0);
+    expect(r.alerts_rescheduled).toBe(0);
   });
 });
 
