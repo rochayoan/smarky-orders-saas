@@ -210,3 +210,72 @@ describe('6B.1R — seguridad: el servidor sigue siendo autoridad de precio', ()
     }
   });
 });
+
+describe('6B.2A — CartPanel responsive (bottom-sheet móvil / drawer desktop)', () => {
+  it('en móvil sigue siendo una hoja inferior', () => {
+    const s = comp('CartPanel');
+    expect(s).toContain('justify-end'); // anclada abajo
+    expect(s).toContain('rounded-t-3xl'); // esquinas superiores redondeadas
+    expect(s).toContain('max-h-[85vh]'); // altura de hoja
+  });
+
+  it('desde lg: es un drawer lateral derecho de altura completa', () => {
+    const s = comp('CartPanel');
+    expect(s).toContain('lg:flex-row'); // el contenedor pasa a fila (drawer a la derecha)
+    expect(s).toContain('lg:justify-end');
+    expect(s).toContain('lg:h-full'); // altura completa
+    expect(s).toContain('lg:rounded-l-3xl'); // se redondea solo el lado izquierdo
+    expect(s).toContain('lg:max-h-none'); // anula el tope de hoja en desktop
+  });
+
+  it('el drawer tiene ancho acotado (~520px) y max-width razonable', () => {
+    const s = comp('CartPanel');
+    expect(s).toContain('lg:w-[520px]');
+    expect(s).toContain('lg:max-w-[92vw]');
+  });
+
+  it('el contenido del carrito tiene scroll interno', () => {
+    expect(comp('CartPanel')).toMatch(/flex-1[^"]*overflow-y-auto/);
+  });
+});
+
+describe('6B.2A — catálogo responsive (grid)', () => {
+  it('móvil = 1 columna, tablet = 2, desktop amplio = 3', () => {
+    const s = comp('MenuStore');
+    expect(s).toContain('grid-cols-1');
+    expect(s).toContain('sm:grid-cols-2');
+    expect(s).toContain('xl:grid-cols-3');
+  });
+
+  it('mantiene un ancho máximo razonable centrado', () => {
+    expect(comp('MenuStore')).toContain('max-w-5xl');
+  });
+
+  it('ProductCard no cambia su lógica (sin fetch ni acceso a datos)', () => {
+    const s = comp('ProductCard');
+    expect(s).toContain('formatMoney(item.price)');
+    expect(s).toContain('item.is_active');
+    expect(s).not.toMatch(/\bfetch\(/);
+    expect(s).not.toContain('@/lib/supabase');
+  });
+});
+
+describe('6B.2A — sticky y sesión intactos', () => {
+  it('la barra de búsqueda + categorías sigue sticky con fondo propio', () => {
+    const s = comp('MenuStore');
+    expect(s).toMatch(/sticky top-0[^"]*bg-zinc-100/);
+    expect(s).toContain('<SearchBar');
+    expect(s).toContain('<CategoryTabs');
+  });
+
+  it('el CartButton sigue respetando la safe-area inferior', () => {
+    expect(comp('CartButton')).toContain('env(safe-area-inset-bottom)');
+  });
+
+  it('sin sesión, el checkout continúa bloqueado con el aviso de WhatsApp', () => {
+    const s = comp('MenuStore');
+    expect(s).toContain('Abre el menú desde WhatsApp');
+    expect(s).toContain('canCheckout');
+    expect(s).toContain('hasSession');
+  });
+});

@@ -9,9 +9,14 @@ import { ProductImage } from './ProductImage';
 import { QuantityControl } from './QuantityControl';
 
 /**
- * Panel del carrito: hoja inferior simple (sin librería de modales).
- * Se cierra con el botón, con Escape o tocando fuera; siempre se puede volver
- * al catálogo sin perder la selección.
+ * Panel del carrito (sin librería de modales). Se cierra con el botón, con
+ * Escape o tocando fuera; siempre se puede volver al catálogo sin perder la
+ * selección.
+ *
+ * Responsive: en móvil (< lg) es una hoja inferior (bottom-sheet). Desde `lg:`
+ * pasa a un drawer lateral derecho de altura completa y ancho acotado, para no
+ * ocupar toda la pantalla en monitor. El estado, las acciones, las cantidades,
+ * los cálculos y el checkout NO cambian: solo la disposición.
  */
 export function CartPanel({
   open,
@@ -52,7 +57,7 @@ export function CartPanel({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-40 flex flex-col justify-end">
+    <div className="fixed inset-0 z-40 flex flex-col justify-end lg:flex-row lg:justify-end">
       <button
         type="button"
         aria-label="Cerrar carrito"
@@ -64,7 +69,7 @@ export function CartPanel({
         role="dialog"
         aria-modal="true"
         aria-label="Tu carrito"
-        className="relative flex max-h-[85vh] flex-col rounded-t-3xl bg-white"
+        className="relative flex max-h-[85vh] flex-col rounded-t-3xl bg-white shadow-xl lg:h-full lg:max-h-none lg:w-[520px] lg:max-w-[92vw] lg:rounded-none lg:rounded-l-3xl"
       >
         <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-4">
           <h2 className="text-lg font-bold text-zinc-900">Tu pedido</h2>

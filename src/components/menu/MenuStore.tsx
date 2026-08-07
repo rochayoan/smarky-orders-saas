@@ -172,19 +172,23 @@ export function MenuStore({
 
   return (
     <>
-      <div className="sticky top-0 z-20 space-y-3 bg-zinc-100 px-4 pt-4 pb-3">
-        <SearchBar value={query} onChange={setQuery} />
-        <CategoryTabs active={category} onChange={setCategory} />
+      {/* Barra fija: fondo a todo el ancho, contenido centrado con el catálogo. */}
+      <div className="sticky top-0 z-20 bg-zinc-100 px-4 pt-4 pb-3">
+        <div className="mx-auto max-w-5xl space-y-3">
+          <SearchBar value={query} onChange={setQuery} />
+          <CategoryTabs active={category} onChange={setCategory} />
+        </div>
       </div>
 
-      <div className="space-y-6 px-4 pb-40">
+      <div className="mx-auto max-w-5xl space-y-6 px-4 pb-40">
         {hasResults ? (
           groups.map((group) => (
             <section key={group.category} aria-label={group.label}>
               <h2 className="mb-2 text-sm font-bold tracking-wide text-zinc-500 uppercase">
                 {group.label}
               </h2>
-              <div className="space-y-3">
+              {/* Móvil: 1 columna (igual que antes). Tablet: 2. Desktop amplio: 3. */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {group.items.map((item) => (
                   <ProductCard
                     key={item.code}
