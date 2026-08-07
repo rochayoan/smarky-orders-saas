@@ -62,13 +62,12 @@ export function productDescription(code: string): string | null {
 /**
  * Foto de cada producto, mapeada por `code`.
  *
- * ⚠️ TODAVÍA NO HAY FOTOS REALES. Mientras `src` sea `null` la tarjeta dibuja
- * un placeholder propio (gradiente + emoji), sin pedir ninguna imagen a la red.
+ * Los 9 productos actuales tienen su foto real en `public/menu/` (WebP). El
+ * `emoji` se conserva como fallback: si una foto falla al cargar, `ProductImage`
+ * cae al placeholder (gradiente + emoji) vía `onError`.
  *
- * Para agregar una foto real:
- *   1. Copiar el archivo a `public/menu/` con el nombre indicado en `file`
- *      (ver `public/menu/README.md`).
- *   2. Cambiar `src: null` por `src: '/menu/<archivo>'` en la línea del producto.
+ * Para un producto nuevo sin foto, dejar `src: null`: se dibuja el placeholder
+ * sin pedir ninguna imagen a la red (ver `public/menu/README.md`).
  *
  * No usar la imagen general del menú como foto de cada producto.
  */
@@ -82,15 +81,15 @@ export interface ProductImage {
 }
 
 const PRODUCT_IMAGES: Record<string, ProductImage> = {
-  la_fija: { src: null, file: 'la-fija.webp', emoji: '🍔' },
-  doble_o_nada: { src: null, file: 'doble-o-nada.webp', emoji: '🍔' },
-  hat_trick: { src: null, file: 'hat-trick.webp', emoji: '🍔' },
-  lomito_jackpot: { src: null, file: 'lomito-jackpot.webp', emoji: '🥪' },
-  gaseosa_2l: { src: null, file: 'gaseosa.webp', emoji: '🥤' },
-  gaseosa_personal: { src: null, file: 'gaseosa.webp', emoji: '🥤' },
-  gaseosa_pequena: { src: null, file: 'gaseosa.webp', emoji: '🥤' },
-  tocino: { src: null, file: 'tocino.webp', emoji: '🥓' },
-  porcion_papas: { src: null, file: 'papas.webp', emoji: '🍟' },
+  la_fija: { src: '/menu/la-fija.webp', file: 'la-fija.webp', emoji: '🍔' },
+  doble_o_nada: { src: '/menu/doble-o-nada.webp', file: 'doble-o-nada.webp', emoji: '🍔' },
+  hat_trick: { src: '/menu/hat-trick.webp', file: 'hat-trick.webp', emoji: '🍔' },
+  lomito_jackpot: { src: '/menu/lomito-jackpot.webp', file: 'lomito-jackpot.webp', emoji: '🥪' },
+  gaseosa_2l: { src: '/menu/gaseosa-2l.webp', file: 'gaseosa-2l.webp', emoji: '🥤' },
+  gaseosa_personal: { src: '/menu/gaseosa-personal.webp', file: 'gaseosa-personal.webp', emoji: '🥤' },
+  gaseosa_pequena: { src: '/menu/gaseosa-peque.webp', file: 'gaseosa-peque.webp', emoji: '🥤' },
+  tocino: { src: '/menu/tocino.webp', file: 'tocino.webp', emoji: '🥓' },
+  porcion_papas: { src: '/menu/porcion-papas.webp', file: 'porcion-papas.webp', emoji: '🍟' },
 };
 
 const FALLBACK_EMOJI: Record<MenuCategory, string> = {

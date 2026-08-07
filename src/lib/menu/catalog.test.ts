@@ -157,16 +157,18 @@ describe('descripciones e imágenes', () => {
     expect(productDescription('producto_inexistente')).toBeNull();
   });
 
-  it('todavía no hay fotos reales: todos usan placeholder', () => {
+  it('los 9 productos conocidos tienen foto real en /menu/*.webp', () => {
     for (const menuItem of MENU) {
       const image = productImage(menuItem);
-      expect(image.src, menuItem.code).toBeNull();
-      expect(image.file).toMatch(/\.webp$/);
-      expect(image.emoji).not.toBe('');
+      expect(image.src, menuItem.code).toMatch(/^\/menu\/[a-z0-9-]+\.webp$/);
+      // El src apunta al mismo archivo declarado en `file` (coherencia).
+      expect(image.src, menuItem.code).toBe(`/menu/${image.file}`);
+      // El emoji se conserva como fallback defensivo (onError → placeholder).
+      expect(image.emoji, menuItem.code).not.toBe('');
     }
   });
 
-  it('un producto nuevo cae en el placeholder de su categoría', () => {
+  it('un producto nuevo (código no mapeado) cae al placeholder de su categoría', () => {
     const image = productImage({ code: 'combo_nuevo', category: 'bebida' });
     expect(image.src).toBeNull();
     expect(image.file).toBe('combo-nuevo.webp');
