@@ -1,9 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useTransition } from 'react';
 import type { OrdersListResult } from '@/lib/dashboard/orders-repository';
+import type { OrderStatus } from '@/types';
 import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from '@/lib/dashboard/filters';
 import { createPollingController } from '@/lib/dashboard/polling';
+import { updateOrderStatusAction } from '@/app/dashboard/actions';
 import { DashboardHeader } from './DashboardHeader';
 import { SummaryCards } from './SummaryCards';
 import { OrderFilters, type FilterState } from './OrderFilters';
@@ -31,6 +33,8 @@ export function OrdersDashboard({ initial, serverNow }: { initial: OrdersListRes
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
+  const [busyOrder, setBusyOrder] = useState<string | null>(null);
+  const [, startAction] = useTransition();
   // Se inicializa con la hora del servidor para no provocar mismatch de hidratación.
   const [lastUpdated, setLastUpdated] = useState<number>(serverNow);
 
@@ -85,6 +89,24 @@ export function OrdersDashboard({ initial, serverNow }: { initial: OrdersListRes
     [fetchPage],
   );
 
+  // Acción rápida contextual desde la tarjeta: usa la MISMA Server Action y
+  // validaciones existentes. Evita doble clic con `busyOrder`.
+  const handleQuickAction = useCallback(
+    (orderNumber: string, to: OrderStatus) => {
+      if (busyOrder) return;
+      setBusyOrder(orderNumber);
+      startAction(async () => {
+        try {
+          await updateOrderStatusAction(orderNumber, to);
+          await refresh();
+        } finally {
+          setBusyOrder(null);
+        }
+      });
+    },
+    [busyOrder, refresh],
+  );
+
   // Refetch al cambiar filtros (búsqueda con debounce).
   useEffect(() => {
     const t = setTimeout(() => {
@@ -110,6 +132,7 @@ export function OrdersDashboard({ initial, serverNow }: { initial: OrdersListRes
       <DashboardHeader nowMs={serverNow} lastUpdated={lastUpdated} refreshing={refreshing} onRefresh={refresh} />
 
       <div className="mb-6">
+        <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">Resumen de hoy</p>
         <SummaryCards summary={data.summary} loading={loading && data.orders.length === 0} />
       </div>
 
@@ -122,7 +145,9 @@ export function OrdersDashboard({ initial, serverNow }: { initial: OrdersListRes
         loading={loading}
         error={error}
         activeOrder={selected}
+        busyOrder={busyOrder}
         onSelect={setSelected}
+        onQuickAction={handleQuickAction}
         hasMore={data.hasMore}
         onLoadMore={loadMore}
         onRetry={loadFirst}

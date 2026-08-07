@@ -1,12 +1,41 @@
 /**
  * Formateo de presentacion — modulo PURO (seguro en cliente). Sin datos tecnicos.
+ * Solo transforma la PRESENTACION: nunca modifica los datos almacenados ni los
+ * contratos internos (la moneda en base sigue siendo 'BOB').
  */
 
 const MONEY = new Intl.NumberFormat('es-BO', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+/** Simbolo visual por codigo de moneda. 'BOB' se muestra como 'Bs'. */
+const CURRENCY_SYMBOL: Record<string, string> = { BOB: 'Bs' };
+
+export function currencySymbol(currency = 'BOB'): string {
+  return CURRENCY_SYMBOL[currency] ?? currency;
+}
+
+/** Formatter monetario centralizado: `Bs 86,00`. Solo presentacion. */
 export function formatMoney(amount: number, currency = 'BOB'): string {
   const value = Number.isFinite(amount) ? amount : 0;
-  return `${currency} ${MONEY.format(value)}`;
+  return `${currencySymbol(currency)} ${MONEY.format(value)}`;
+}
+
+/**
+ * Normaliza SOLO visualmente el nombre del cliente: si viene todo en MAYUSCULAS
+ * lo pasa a Capitalizacion por palabra. Cualquier otro caso se deja intacto. No
+ * altera datos almacenados, numeros de pedido ni referencias.
+ */
+export function formatCustomerName(name: string | null | undefined): string | null {
+  if (name == null) return null;
+  const trimmed = name.trim();
+  if (trimmed === '') return null;
+  const hasLetters = /\p{L}/u.test(trimmed);
+  // Solo se transforma cuando esta completamente en mayusculas (grito de datos).
+  if (hasLetters && trimmed === trimmed.toUpperCase()) {
+    return trimmed
+      .toLocaleLowerCase('es-BO')
+      .replace(/\p{L}[\p{L}\p{M}'’-]*/gu, (w) => w.charAt(0).toLocaleUpperCase('es-BO') + w.slice(1));
+  }
+  return trimmed;
 }
 
 const TIME = new Intl.DateTimeFormat('es-BO', {

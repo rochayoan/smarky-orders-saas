@@ -76,3 +76,36 @@ describe('accesibilidad y responsive', () => {
     expect(badge).toContain('meta.label');
   });
 });
+
+describe('presentación 6A.2', () => {
+  it('la lista usa el formatter Bs centralizado (nunca "BOB " literal)', () => {
+    const list = componentSrc('OrderList.tsx');
+    expect(list).toContain('formatMoney');
+    for (const f of componentFiles) expect(componentSrc(f), f).not.toContain('BOB ');
+  });
+
+  it('la tarjeta ofrece acción contextual respetando las transiciones existentes', () => {
+    const list = componentSrc('OrderList.tsx');
+    expect(list).toContain('primaryActionFor');
+    // La acción rápida usa la Server Action existente (no crea transiciones nuevas).
+    expect(componentSrc('OrdersDashboard.tsx')).toContain('updateOrderStatusAction');
+  });
+
+  it('el estado vacío tiene título y explicación', () => {
+    const list = componentSrc('OrderList.tsx');
+    expect(list).toContain('No hay pedidos');
+    expect(list).toContain('No encontramos pedidos');
+  });
+
+  it('las tarjetas de resumen conservan las 5 categorías reales', () => {
+    const cards = componentSrc('SummaryCards.tsx');
+    for (const label of ['Pedidos de hoy', 'Pendientes', 'En preparación', 'Listos', 'Completados']) {
+      expect(cards).toContain(label);
+    }
+  });
+
+  it('los nombres de cliente se normalizan visualmente en lista y detalle', () => {
+    expect(componentSrc('OrderList.tsx')).toContain('formatCustomerName');
+    expect(componentSrc('OrderDetailPanel.tsx')).toContain('formatCustomerName');
+  });
+});

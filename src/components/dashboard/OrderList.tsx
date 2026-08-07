@@ -1,8 +1,10 @@
 'use client';
 
 import type { OrderListItem } from '@/lib/dashboard/order-view';
+import type { OrderStatus } from '@/types';
 import { StatusBadge } from './StatusBadge';
-import { formatMoney, formatTime, deliveryTypeLabel } from '@/lib/dashboard/format';
+import { primaryActionFor } from '@/lib/dashboard/status';
+import { formatMoney, formatTime, deliveryTypeLabel, formatCustomerName } from '@/lib/dashboard/format';
 
 function Flag({ tone, children }: { tone: 'amber' | 'red'; children: React.ReactNode }) {
   const cls =
@@ -16,42 +18,92 @@ function Flag({ tone, children }: { tone: 'amber' | 'red'; children: React.React
   );
 }
 
-function OrderCard({ order, active, onSelect }: { order: OrderListItem; active: boolean; onSelect: () => void }) {
+function OrderCard({
+  order,
+  active,
+  busy,
+  onSelect,
+  onQuickAction,
+}: {
+  order: OrderListItem;
+  active: boolean;
+  busy: boolean;
+  onSelect: () => void;
+  onQuickAction: (to: OrderStatus) => void;
+}) {
+  const primary = primaryActionFor(order.status, order.deliveryType);
+  const hasFlags = order.locationPending || order.manualReview || order.notificationIssue;
+
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onSelect}
-      className={`w-full rounded-xl border p-4 text-left transition hover:shadow-md ${
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+      aria-label={`Ver pedido ${order.orderNumber}`}
+      className={`group cursor-pointer rounded-xl border p-4 transition hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/20 dark:focus-visible:ring-white/20 ${
         active
           ? 'border-zinc-400 bg-zinc-50 dark:border-zinc-500 dark:bg-zinc-800/60'
           : 'border-black/[0.07] bg-white dark:border-white/10 dark:bg-zinc-900'
       }`}
     >
+      {/* Superior: número + estado */}
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">{order.orderNumber}</p>
-          <p className="truncate text-sm text-zinc-500">{order.customerName ?? 'Sin nombre'}</p>
-        </div>
+        <p className="font-semibold tracking-tight text-zinc-900 tabular-nums dark:text-zinc-50">{order.orderNumber}</p>
         <StatusBadge status={order.status} />
       </div>
 
-      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-zinc-600 dark:text-zinc-400">
+      {/* Centro: cliente + meta */}
+      <p className="mt-1 truncate text-sm font-medium text-zinc-700 dark:text-zinc-200">
+        {formatCustomerName(order.customerName) ?? 'Sin nombre'}
+      </p>
+      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-zinc-500">
         <span className="tabular-nums">{formatTime(order.createdAt)}</span>
+        <span aria-hidden>·</span>
         <span>{deliveryTypeLabel(order.deliveryType)}</span>
+        <span aria-hidden>·</span>
         <span>{order.itemCount} {order.itemCount === 1 ? 'producto' : 'productos'}</span>
-        <span className="ml-auto font-medium text-zinc-900 tabular-nums dark:text-zinc-100">
-          {formatMoney(order.total, order.currency)}
-        </span>
       </div>
 
-      {(order.locationPending || order.manualReview || order.notificationIssue) && (
+      {hasFlags && (
         <div className="mt-2 flex flex-wrap gap-1.5">
           {order.locationPending && <Flag tone="amber">📍 Ubicación pendiente</Flag>}
           {order.manualReview && <Flag tone="red">⚠ Revisión manual</Flag>}
           {order.notificationIssue && <Flag tone="amber">✉ Problema de notificación</Flag>}
         </div>
       )}
-    </button>
+
+      {/* Inferior: total + acciones */}
+      <div className="mt-3 flex items-center justify-between gap-2 border-t border-black/[0.06] pt-3 dark:border-white/[0.06]">
+        <span className="text-base font-semibold text-zinc-900 tabular-nums dark:text-zinc-50">
+          {formatMoney(order.total, order.currency)}
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); onSelect(); }}
+            className="rounded-lg px-2.5 py-1.5 text-sm font-medium text-zinc-600 hover:bg-black/[0.04] dark:text-zinc-300 dark:hover:bg-white/[0.06]"
+          >
+            Ver pedido
+          </button>
+          {primary && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={(e) => { e.stopPropagation(); onQuickAction(primary.to); }}
+              className="rounded-lg bg-zinc-900 px-3 py-1.5 text-sm font-semibold text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200"
+            >
+              {busy ? '…' : primary.label}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -59,7 +111,7 @@ function Skeleton() {
   return (
     <div className="space-y-3">
       {[0, 1, 2, 3].map((i) => (
-        <div key={i} className="h-24 animate-pulse rounded-xl border border-black/[0.05] bg-zinc-100 dark:border-white/5 dark:bg-zinc-900" />
+        <div key={i} className="h-32 animate-pulse rounded-xl border border-black/[0.05] bg-zinc-100 dark:border-white/5 dark:bg-zinc-900" />
       ))}
     </div>
   );
@@ -70,7 +122,9 @@ export function OrderList({
   loading,
   error,
   activeOrder,
+  busyOrder,
   onSelect,
+  onQuickAction,
   hasMore,
   onLoadMore,
   onRetry,
@@ -79,7 +133,9 @@ export function OrderList({
   loading: boolean;
   error: boolean;
   activeOrder: string | null;
+  busyOrder: string | null;
   onSelect: (orderNumber: string) => void;
+  onQuickAction: (orderNumber: string, to: OrderStatus) => void;
   hasMore: boolean;
   onLoadMore: () => void;
   onRetry: () => void;
@@ -90,11 +146,7 @@ export function OrderList({
     return (
       <div className="rounded-xl border border-red-200 bg-red-50 p-8 text-center dark:border-red-900 dark:bg-red-950/40">
         <p className="text-sm text-red-700 dark:text-red-300">No se pudieron cargar los pedidos.</p>
-        <button
-          type="button"
-          onClick={onRetry}
-          className="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700"
-        >
+        <button type="button" onClick={onRetry} className="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700">
           Reintentar
         </button>
       </div>
@@ -103,9 +155,10 @@ export function OrderList({
 
   if (orders.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed border-black/15 p-12 text-center dark:border-white/15">
-        <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">Sin pedidos</p>
-        <p className="mt-1 text-sm text-zinc-400">No hay pedidos para los filtros seleccionados.</p>
+      <div className="flex flex-col items-center rounded-xl border border-dashed border-black/15 px-6 py-14 text-center dark:border-white/15">
+        <span className="mb-3 grid h-12 w-12 place-items-center rounded-full bg-black/[0.04] text-2xl dark:bg-white/[0.06]" aria-hidden>🍽️</span>
+        <p className="text-sm font-semibold text-zinc-700 dark:text-zinc-200">No hay pedidos</p>
+        <p className="mt-1 max-w-xs text-sm text-zinc-400">No encontramos pedidos para los filtros seleccionados.</p>
       </div>
     );
   }
@@ -113,7 +166,14 @@ export function OrderList({
   return (
     <div className="space-y-3">
       {orders.map((o) => (
-        <OrderCard key={o.orderNumber} order={o} active={activeOrder === o.orderNumber} onSelect={() => onSelect(o.orderNumber)} />
+        <OrderCard
+          key={o.orderNumber}
+          order={o}
+          active={activeOrder === o.orderNumber}
+          busy={busyOrder === o.orderNumber}
+          onSelect={() => onSelect(o.orderNumber)}
+          onQuickAction={(to) => onQuickAction(o.orderNumber, to)}
+        />
       ))}
       {hasMore && (
         <button

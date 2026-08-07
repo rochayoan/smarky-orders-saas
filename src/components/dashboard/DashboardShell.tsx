@@ -30,8 +30,8 @@ function NavLinks({ pathname, onNavigate }: { pathname: string; onNavigate?: () 
               className="flex cursor-default items-center justify-between rounded-lg px-3 py-2 text-sm text-zinc-400 dark:text-zinc-600"
               aria-disabled="true"
             >
-              <span className="flex items-center gap-3"><span aria-hidden>{item.icon}</span>{item.label}</span>
-              <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-500 dark:bg-zinc-800">Próximamente</span>
+              <span className="flex items-center gap-3"><span aria-hidden className="opacity-60">{item.icon}</span>{item.label}</span>
+              <span className="rounded-full px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-zinc-400 ring-1 ring-inset ring-black/5 dark:text-zinc-600 dark:ring-white/10">Pronto</span>
             </span>
           );
         }
@@ -57,9 +57,12 @@ function NavLinks({ pathname, onNavigate }: { pathname: string; onNavigate?: () 
 
 function Brand() {
   return (
-    <div className="flex items-center gap-2 px-5 py-5">
-      <span className="grid h-8 w-8 place-items-center rounded-lg bg-zinc-900 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">LF</span>
-      <span className="text-base font-semibold tracking-tight">La Fija</span>
+    <div className="flex items-center gap-2.5 px-5 py-5">
+      <span className="grid h-9 w-9 place-items-center rounded-xl bg-zinc-900 text-sm font-bold text-white shadow-sm dark:bg-white dark:text-zinc-900">LF</span>
+      <span className="flex flex-col leading-tight">
+        <span className="text-base font-semibold tracking-tight">La Fija</span>
+        <span className="text-[11px] text-zinc-400">Panel operativo</span>
+      </span>
     </div>
   );
 }

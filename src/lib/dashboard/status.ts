@@ -118,3 +118,28 @@ export function actionsFor(
 export function actionRequiresConfirmation(to: OrderStatus): boolean {
   return to === 'cancelled';
 }
+
+/** Etiqueta contextual (más corta) para la acción PRIMARIA en la tarjeta. */
+function primaryActionLabel(to: OrderStatus): string {
+  switch (to) {
+    case 'preparing': return 'Iniciar preparación';
+    case 'ready': return 'Marcar listo';
+    case 'on_the_way': return 'En camino';
+    case 'delivered': return 'Entregado';
+    default: return statusLabel(to);
+  }
+}
+
+/**
+ * Acción PRIMARIA contextual de avance para la tarjeta: la primera transición
+ * permitida que NO sea cancelar. Reutiliza exactamente `allowedNextStatuses`
+ * (misma lógica/validación); solo cambia la etiqueta visual. `null` si no hay
+ * avance (terminal o solo-cancelar).
+ */
+export function primaryActionFor(
+  status: OrderStatus,
+  deliveryType: DeliveryType,
+): { to: OrderStatus; label: string } | null {
+  const next = allowedNextStatuses(status, deliveryType).find((s) => s !== 'cancelled');
+  return next ? { to: next, label: primaryActionLabel(next) } : null;
+}

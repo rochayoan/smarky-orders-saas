@@ -5,7 +5,7 @@ import type { OrderDetail } from '@/lib/dashboard/order-view';
 import type { OrderStatus } from '@/types';
 import { actionsFor, actionRequiresConfirmation } from '@/lib/dashboard/status';
 import { StatusBadge } from './StatusBadge';
-import { formatMoney, formatTime, formatDate, deliveryTypeLabel } from '@/lib/dashboard/format';
+import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
 
 const REASON_TEXT: Record<string, string> = {
@@ -135,6 +135,31 @@ export function OrderDetailPanel({
                 </div>
               )}
 
+              {/* Bloque: Pedido */}
+              <div>
+                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Pedido</h3>
+                <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
+                  <Row label="Cliente">{formatCustomerName(detail.customerName) ?? '—'}</Row>
+                  <Row label="Teléfono">{detail.contactPhone ?? '—'}</Row>
+                  <Row label="Entrega">{deliveryTypeLabel(detail.deliveryType)}</Row>
+                  <Row label="Creado">{formatDate(detail.createdAt)} · {formatTime(detail.createdAt)}</Row>
+                  {detail.confirmedAt && <Row label="Confirmado">{formatDate(detail.confirmedAt)} · {formatTime(detail.confirmedAt)}</Row>}
+                  <Row label="Actualizado">{formatDate(detail.updatedAt)} · {formatTime(detail.updatedAt)}</Row>
+                </div>
+              </div>
+
+              {/* Bloque: Entrega (solo delivery) */}
+              {detail.deliveryType === 'delivery' && (
+                <div>
+                  <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Entrega</h3>
+                  <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
+                    <Row label="Dirección">{detail.deliveryAddress ?? '—'}</Row>
+                    {detail.deliveryLocationName && <Row label="Referencia">{detail.deliveryLocationName}</Row>}
+                  </div>
+                </div>
+              )}
+
+              {/* Bloque: Productos */}
               <div>
                 <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Productos</h3>
                 <ul className="divide-y divide-black/[0.06] rounded-lg border border-black/[0.07] dark:divide-white/[0.06] dark:border-white/10">
@@ -147,43 +172,28 @@ export function OrderDetailPanel({
                 </ul>
               </div>
 
-              <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
-                <Row label="Subtotal">{formatMoney(detail.subtotal, detail.currency)}</Row>
-                {detail.deliveryAmount > 0 && <Row label="Envío">{formatMoney(detail.deliveryAmount, detail.currency)}</Row>}
-                <div className="mt-1 border-t border-black/[0.07] pt-1 dark:border-white/10">
-                  <Row label="Total"><span className="text-base">{formatMoney(detail.total, detail.currency)}</span></Row>
-                </div>
-              </div>
-
+              {/* Bloque: Totales */}
               <div>
-                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Contacto y entrega</h3>
+                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Totales</h3>
                 <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
-                  <Row label="Cliente">{detail.customerName ?? '—'}</Row>
-                  <Row label="Teléfono">{detail.contactPhone ?? '—'}</Row>
-                  {detail.deliveryType === 'delivery' && (
-                    <>
-                      <Row label="Dirección">{detail.deliveryAddress ?? '—'}</Row>
-                      {detail.deliveryLocationName && <Row label="Referencia">{detail.deliveryLocationName}</Row>}
-                    </>
-                  )}
+                  <Row label="Subtotal">{formatMoney(detail.subtotal, detail.currency)}</Row>
+                  {detail.deliveryAmount > 0 && <Row label="Envío">{formatMoney(detail.deliveryAmount, detail.currency)}</Row>}
+                  <div className="mt-1 border-t border-black/[0.07] pt-1 dark:border-white/10">
+                    <div className="flex items-center justify-between py-1">
+                      <span className="text-sm font-semibold text-zinc-700 dark:text-zinc-200">Total</span>
+                      <span className="text-lg font-bold text-zinc-900 tabular-nums dark:text-zinc-50">{formatMoney(detail.total, detail.currency)}</span>
+                    </div>
+                  </div>
                 </div>
               </div>
 
+              {/* Bloque: Observaciones */}
               {detail.notes && (
                 <div>
                   <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Observaciones</h3>
                   <p className="rounded-lg bg-black/[0.03] p-3 text-sm dark:bg-white/[0.06]">{detail.notes}</p>
                 </div>
               )}
-
-              <div>
-                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Cronología</h3>
-                <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
-                  <Row label="Creado">{formatDate(detail.createdAt)} · {formatTime(detail.createdAt)}</Row>
-                  {detail.confirmedAt && <Row label="Confirmado">{formatDate(detail.confirmedAt)} · {formatTime(detail.confirmedAt)}</Row>}
-                  <Row label="Actualizado">{formatDate(detail.updatedAt)} · {formatTime(detail.updatedAt)}</Row>
-                </div>
-              </div>
 
               {actionError && (
                 <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-300">{actionError}</p>
