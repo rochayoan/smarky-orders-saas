@@ -25,10 +25,10 @@ export function CategoryTabs({
             role="tab"
             aria-selected={selected}
             onClick={() => onChange(tab.id)}
-            className={`shrink-0 rounded-full px-4 py-2 text-sm font-medium transition-colors ${
+            className={`shrink-0 rounded-full px-4 py-2.5 text-sm font-semibold transition-colors ${
               selected
-                ? 'bg-[#0b3d2e] text-white'
-                : 'bg-white text-zinc-600 ring-1 ring-zinc-200'
+                ? 'bg-[#0b3d2e] text-white shadow-sm shadow-[#0b3d2e]/30 ring-1 ring-[#0b3d2e]'
+                : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-50'
             }`}
           >
             {tab.label}

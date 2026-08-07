@@ -1,7 +1,9 @@
 'use client';
 
 import type { MenuItem } from '@/types';
-import { formatBs } from '@/lib/orders/calculate';
+// Formatter monetario de presentación compartido (puro): `Bs 45,00`. El valor en
+// base sigue siendo BOB; esto solo cambia cómo se muestra.
+import { formatMoney } from '@/lib/dashboard/format';
 import { productDescription } from '@/lib/menu/catalog';
 import { ProductImage } from './ProductImage';
 import { QuantityControl } from './QuantityControl';
@@ -19,18 +21,25 @@ export function ProductCard({
   onRemove: () => void;
 }) {
   const description = productDescription(item.code);
+  const available = item.is_active;
   const inCart = quantity > 0;
 
   return (
     <article
       className={`flex gap-3 rounded-2xl bg-white p-3 ring-1 transition-shadow ${
         inCart ? 'ring-2 ring-[#0b3d2e]' : 'ring-zinc-200'
-      }`}
+      } ${available ? '' : 'opacity-70'}`}
     >
-      <ProductImage item={item} className="h-24 w-24 shrink-0 rounded-xl" />
+      <ProductImage
+        item={item}
+        unavailable={!available}
+        className="h-24 w-24 shrink-0 rounded-xl"
+      />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <h3 className="text-base leading-tight font-semibold text-zinc-900">{item.name}</h3>
+        <h3 className="line-clamp-2 text-base leading-tight font-semibold text-zinc-900">
+          {item.name}
+        </h3>
 
         {description ? (
           <p className="mt-1 line-clamp-2 text-sm leading-snug text-zinc-500">{description}</p>
@@ -38,10 +47,14 @@ export function ProductCard({
 
         <div className="mt-auto flex items-center justify-between gap-2 pt-2">
           <span className="text-base font-bold text-[#0b3d2e] tabular-nums">
-            {formatBs(item.price)}
+            {formatMoney(item.price)}
           </span>
 
-          {inCart ? (
+          {!available ? (
+            <span className="rounded-full bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-400">
+              No disponible
+            </span>
+          ) : inCart ? (
             <QuantityControl
               name={item.name}
               quantity={quantity}

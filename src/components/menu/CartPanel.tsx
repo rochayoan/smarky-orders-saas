@@ -3,7 +3,8 @@
 import { useEffect, useMemo } from 'react';
 import type { MenuItem } from '@/types';
 import type { CartSummary } from '@/lib/cart/cart';
-import { formatBs } from '@/lib/orders/calculate';
+// Formatter monetario de presentación compartido (puro): `Bs 45,00`.
+import { formatMoney } from '@/lib/dashboard/format';
 import { ProductImage } from './ProductImage';
 import { QuantityControl } from './QuantityControl';
 
@@ -95,13 +96,13 @@ export function CartPanel({
                     {line.product_name_snapshot}
                   </p>
                   <p className="text-xs text-zinc-500 tabular-nums">
-                    {line.quantity} × {formatBs(line.unit_price_snapshot)}
+                    {line.quantity} × {formatMoney(line.unit_price_snapshot)}
                   </p>
                 </div>
 
                 <div className="flex flex-col items-end gap-1.5">
                   <span className="text-sm font-bold text-zinc-900 tabular-nums">
-                    {formatBs(line.subtotal)}
+                    {formatMoney(line.subtotal)}
                   </span>
                   <QuantityControl
                     name={line.product_name_snapshot}
@@ -119,11 +120,11 @@ export function CartPanel({
         <div className="border-t border-zinc-100 px-4 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
           <div className="flex items-center justify-between text-sm text-zinc-500">
             <span>Subtotal</span>
-            <span className="tabular-nums">{formatBs(summary.subtotal)}</span>
+            <span className="tabular-nums">{formatMoney(summary.subtotal)}</span>
           </div>
           <div className="mt-1 flex items-center justify-between text-lg font-bold text-zinc-900">
             <span>Total</span>
-            <span className="tabular-nums">{formatBs(summary.total)}</span>
+            <span className="tabular-nums">{formatMoney(summary.total)}</span>
           </div>
           <p className="mt-1 text-xs text-zinc-400">
             El costo de envío se define al finalizar el pedido.

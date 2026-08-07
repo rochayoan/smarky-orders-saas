@@ -3,7 +3,9 @@
 import { useEffect, useId } from 'react';
 import type { DeliveryType } from '@/types';
 import type { CartSummary } from '@/lib/cart/cart';
-import { formatBs } from '@/lib/orders/calculate';
+// Solo presentación de totales: `Bs 45,00`. No altera campos, validaciones ni el
+// cálculo server-side (la autoridad de precio sigue en el servidor).
+import { formatMoney } from '@/lib/dashboard/format';
 import { MAX_CUSTOMER_NAME_LENGTH, MAX_NOTES_LENGTH } from '@/lib/checkout/limits';
 import type { CheckoutFormErrors, CheckoutFormFields } from '@/lib/checkout/form';
 import type { CheckoutFailure } from '@/lib/checkout/errors';
@@ -228,7 +230,7 @@ export function CheckoutPanel({
                     {line.quantity} × {line.product_name_snapshot}
                   </span>
                   <span className="shrink-0 text-zinc-900 tabular-nums">
-                    {formatBs(line.subtotal)}
+                    {formatMoney(line.subtotal)}
                   </span>
                 </li>
               ))}
@@ -257,7 +259,7 @@ export function CheckoutPanel({
           ) : null}
           <div className="flex items-center justify-between text-sm text-zinc-500">
             <span>Subtotal</span>
-            <span className="tabular-nums">{formatBs(summary.subtotal)}</span>
+            <span className="tabular-nums">{formatMoney(summary.subtotal)}</span>
           </div>
           {isDelivery ? (
             <div className="mt-0.5 flex items-center justify-between text-sm text-zinc-500">
@@ -267,7 +269,7 @@ export function CheckoutPanel({
           ) : null}
           <div className="mt-1 flex items-center justify-between text-lg font-bold text-zinc-900">
             <span>Total</span>
-            <span className="tabular-nums">{formatBs(summary.total)}</span>
+            <span className="tabular-nums">{formatMoney(summary.total)}</span>
           </div>
           {isDelivery ? (
             <p className="mt-0.5 text-xs text-zinc-400">

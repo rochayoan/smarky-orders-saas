@@ -59,6 +59,18 @@ describe('categorías', () => {
     expect(categoryLabel('bebida')).toBe('Bebidas');
     expect(categoryLabel('extra')).toBe('Extras');
   });
+
+  it('no expone categorías ficticias (Combos, Papas, Promos…)', () => {
+    // Solo existen 3 categorías reales en el esquema + la pestaña "all".
+    const realIds = CATEGORY_TABS.map((t) => t.id);
+    expect(realIds).toEqual(['all', 'plato', 'bebida', 'extra']);
+    expect(realIds).toHaveLength(4);
+
+    const labels = CATEGORY_TABS.map((t) => t.label.toLowerCase());
+    for (const fake of ['combos', 'combo', 'papas', 'promos', 'promociones', 'menús']) {
+      expect(labels, fake).not.toContain(fake);
+    }
+  });
 });
 
 describe('filterMenuItems — filtrado por categoría', () => {

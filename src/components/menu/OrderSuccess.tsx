@@ -1,6 +1,7 @@
 'use client';
 
-import { formatBs } from '@/lib/orders/calculate';
+// Formatter monetario de presentación compartido (puro): `Bs 45,00`.
+import { formatMoney } from '@/lib/dashboard/format';
 import type { CheckoutOrder } from '@/lib/checkout/client';
 
 /**
@@ -52,7 +53,7 @@ export function OrderSuccess({
           <dl className="mt-6 space-y-1.5 text-left">
             <div className="flex items-center justify-between text-sm text-zinc-500">
               <dt>Subtotal</dt>
-              <dd className="tabular-nums">{formatBs(order.subtotal_amount)}</dd>
+              <dd className="tabular-nums">{formatMoney(order.subtotal_amount)}</dd>
             </div>
 
             {isPickup ? null : (
@@ -64,7 +65,7 @@ export function OrderSuccess({
 
             <div className="flex items-center justify-between border-t border-zinc-100 pt-1.5 text-lg font-bold text-zinc-900">
               <dt>Total</dt>
-              <dd className="tabular-nums">{formatBs(order.total_amount)}</dd>
+              <dd className="tabular-nums">{formatMoney(order.total_amount)}</dd>
             </div>
 
             {isPickup ? null : (
