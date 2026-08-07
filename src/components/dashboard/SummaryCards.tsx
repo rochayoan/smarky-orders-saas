@@ -1,11 +1,59 @@
+import type { ReactNode } from 'react';
 import type { OrderSummary } from '@/lib/dashboard/order-view';
 
-const CARDS: Array<{ key: keyof OrderSummary; label: string; icon: string; num: string; bar: string }> = [
-  { key: 'today', label: 'Pedidos de hoy', icon: '📋', num: 'text-zinc-900 dark:text-zinc-50', bar: 'bg-zinc-400 dark:bg-zinc-500' },
-  { key: 'pending', label: 'Pendientes', icon: '🕒', num: 'text-blue-600 dark:text-blue-400', bar: 'bg-blue-500' },
-  { key: 'preparing', label: 'En preparación', icon: '🍳', num: 'text-indigo-600 dark:text-indigo-400', bar: 'bg-indigo-500' },
-  { key: 'ready', label: 'Listos', icon: '✅', num: 'text-teal-600 dark:text-teal-400', bar: 'bg-teal-500' },
-  { key: 'completed', label: 'Completados', icon: '🎉', num: 'text-green-600 dark:text-green-400', bar: 'bg-green-500' },
+type IconKey = keyof OrderSummary;
+
+// Iconos monocromaticos (trazo currentColor), consistentes y pequeños. Sin
+// dependencias: SVG inline. La barra lateral de color aporta la categoria; el
+// icono se mantiene neutro para no competir con el numero protagonista.
+const ICON_PATHS: Record<IconKey, ReactNode> = {
+  today: (
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M8.25 6.75h12M8.25 12h12M8.25 17.25h12M3.75 6.75h.008v.008H3.75V6.75Zm0 5.25h.008v.008H3.75V12Zm0 5.25h.008v.008H3.75v-.008Z"
+    />
+  ),
+  pending: <path strokeLinecap="round" strokeLinejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />,
+  preparing: (
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M15.362 5.214A8.252 8.252 0 0 1 12 21 8.25 8.25 0 0 1 6.038 7.048 8.287 8.287 0 0 0 9 9.6a8.983 8.983 0 0 1 3.362-6.867 8.21 8.21 0 0 0 3 2.48Z"
+    />
+  ),
+  ready: <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />,
+  completed: (
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z"
+    />
+  ),
+};
+
+function CardIcon({ name }: { name: IconKey }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {ICON_PATHS[name]}
+    </svg>
+  );
+}
+
+const CARDS: Array<{ key: IconKey; label: string; num: string; bar: string }> = [
+  { key: 'today', label: 'Pedidos de hoy', num: 'text-zinc-900 dark:text-zinc-50', bar: 'bg-zinc-400 dark:bg-zinc-500' },
+  { key: 'pending', label: 'Pendientes', num: 'text-blue-600 dark:text-blue-400', bar: 'bg-blue-500' },
+  { key: 'preparing', label: 'En preparación', num: 'text-indigo-600 dark:text-indigo-400', bar: 'bg-indigo-500' },
+  { key: 'ready', label: 'Listos', num: 'text-teal-600 dark:text-teal-400', bar: 'bg-teal-500' },
+  { key: 'completed', label: 'Completados', num: 'text-green-600 dark:text-green-400', bar: 'bg-green-500' },
 ];
 
 export function SummaryCards({ summary, loading }: { summary: OrderSummary | null; loading?: boolean }) {
@@ -18,7 +66,7 @@ export function SummaryCards({ summary, loading }: { summary: OrderSummary | nul
         >
           <span className={`absolute inset-y-0 left-0 w-1 ${c.bar}`} aria-hidden />
           <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-500">
-            <span aria-hidden className="text-sm">{c.icon}</span>
+            <CardIcon name={c.key} />
             <span className="truncate">{c.label}</span>
           </div>
           {loading || !summary ? (

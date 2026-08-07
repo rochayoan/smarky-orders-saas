@@ -5,7 +5,7 @@ import type { OrderDetail } from '@/lib/dashboard/order-view';
 import type { OrderStatus } from '@/types';
 import { actionsFor, actionRequiresConfirmation } from '@/lib/dashboard/status';
 import { StatusBadge } from './StatusBadge';
-import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName } from '@/lib/dashboard/format';
+import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
 
 const REASON_TEXT: Record<string, string> = {
@@ -93,8 +93,8 @@ export function OrderDetailPanel({
   return (
     <div className="fixed inset-0 z-40 flex justify-end" role="dialog" aria-modal="true" aria-label="Detalle del pedido">
       <button type="button" aria-label="Cerrar" className="absolute inset-0 bg-black/30 backdrop-blur-[1px]" onClick={onClose} />
-      <aside className="relative flex h-full w-full max-w-md flex-col overflow-y-auto border-l border-black/10 bg-white shadow-xl dark:border-white/10 dark:bg-zinc-950">
-        <header className="sticky top-0 flex items-center justify-between border-b border-black/[0.07] bg-white/90 px-5 py-4 backdrop-blur dark:border-white/10 dark:bg-zinc-950/90">
+      <aside className="relative flex h-full w-full max-w-md flex-col overflow-hidden border-l border-black/10 bg-white shadow-xl dark:border-white/10 dark:bg-zinc-950">
+        <header className="flex shrink-0 items-center justify-between border-b border-black/[0.07] bg-white/90 px-5 py-4 backdrop-blur dark:border-white/10 dark:bg-zinc-950/90">
           <div>
             <p className="text-lg font-semibold tracking-tight">{orderNumber}</p>
             {detail && <p className="text-xs text-zinc-500">{formatDate(detail.createdAt)} · {formatTime(detail.createdAt)}</p>}
@@ -102,7 +102,7 @@ export function OrderDetailPanel({
           <button type="button" onClick={onClose} className="rounded-lg p-2 text-zinc-500 hover:bg-black/5 dark:hover:bg-white/10" aria-label="Cerrar panel">✕</button>
         </header>
 
-        <div className="flex-1 px-5 py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 pb-8">
           {state === 'loading' && (
             <div className="space-y-3">
               {[0, 1, 2].map((i) => <div key={i} className="h-16 animate-pulse rounded-lg bg-zinc-100 dark:bg-zinc-900" />)}
@@ -140,7 +140,7 @@ export function OrderDetailPanel({
                 <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Pedido</h3>
                 <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
                   <Row label="Cliente">{formatCustomerName(detail.customerName) ?? '—'}</Row>
-                  <Row label="Teléfono">{detail.contactPhone ?? '—'}</Row>
+                  <Row label="Teléfono">{formatPhone(detail.contactPhone) ?? '—'}</Row>
                   <Row label="Entrega">{deliveryTypeLabel(detail.deliveryType)}</Row>
                   <Row label="Creado">{formatDate(detail.createdAt)} · {formatTime(detail.createdAt)}</Row>
                   {detail.confirmedAt && <Row label="Confirmado">{formatDate(detail.confirmedAt)} · {formatTime(detail.confirmedAt)}</Row>}
@@ -203,7 +203,7 @@ export function OrderDetailPanel({
         </div>
 
         {state === 'ready' && detail && actions.length > 0 && (
-          <footer className="sticky bottom-0 space-y-2 border-t border-black/[0.07] bg-white/95 px-5 py-4 backdrop-blur dark:border-white/10 dark:bg-zinc-950/95">
+          <footer className="shrink-0 space-y-2 border-t border-black/[0.07] bg-white/95 px-5 py-4 backdrop-blur dark:border-white/10 dark:bg-zinc-950/95">
             {actions.map((a) => {
               const isCancel = actionRequiresConfirmation(a.to);
               if (isCancel && confirmCancel) {

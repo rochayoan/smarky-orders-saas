@@ -109,3 +109,47 @@ describe('presentación 6A.2', () => {
     expect(componentSrc('OrderDetailPanel.tsx')).toContain('formatCustomerName');
   });
 });
+
+describe('microajustes 6A.3', () => {
+  it('el drawer usa una única región scrollable y el footer no se superpone al contenido', () => {
+    const panel = componentSrc('OrderDetailPanel.tsx');
+    // El contenedor raíz no scrollea; solo el área de contenido (evita doble scrollbar).
+    expect(panel).toMatch(/<aside[^>]*flex[^>]*flex-col[^>]*overflow-hidden/);
+    expect(panel).toMatch(/min-h-0 flex-1 overflow-y-auto[^"]*pb-8/);
+    // El footer deja de ser sticky: es un hermano flex fijo que nunca tapa el contenido.
+    expect(panel).not.toContain('sticky bottom-0');
+    expect(panel).toMatch(/<footer[^>]*shrink-0/);
+  });
+
+  it('las Summary Cards usan iconos SVG monocromáticos accesibles (sin emojis)', () => {
+    const cards = componentSrc('SummaryCards.tsx');
+    // Ya no hay emojis.
+    for (const emoji of ['📋', '🕒', '🕐', '🍳', '✅', '🎉']) {
+      expect(cards).not.toContain(emoji);
+    }
+    // Iconos SVG decorativos con currentColor y ocultos a lectores de pantalla.
+    expect(cards).toContain('<svg');
+    expect(cards).toContain('stroke="currentColor"');
+    expect(cards).toContain('aria-hidden="true"');
+    expect(cards).toContain('focusable="false"');
+    // Se conservan la barra de color y las 5 categorías reales.
+    expect(cards).toMatch(/absolute inset-y-0 left-0 w-1/);
+    for (const label of ['Pedidos de hoy', 'Pendientes', 'En preparación', 'Listos', 'Completados']) {
+      expect(cards).toContain(label);
+    }
+  });
+
+  it('el detalle operativo aplica el formatter visual de teléfono', () => {
+    const panel = componentSrc('OrderDetailPanel.tsx');
+    expect(panel).toContain('formatPhone');
+    expect(panel).toMatch(/formatPhone\(detail\.contactPhone\)/);
+  });
+
+  it('el header se compacta en móvil sin perder información (restaura tamaños en escritorio)', () => {
+    const header = componentSrc('DashboardHeader.tsx');
+    expect(header).toMatch(/text-xl[^"]*sm:text-2xl/); // título más pequeño en móvil
+    expect(header).toContain('Pedidos');
+    expect(header).toContain('Actualizar');
+    expect(header).toMatch(/Actualizado|Sin actualizar/);
+  });
+});

@@ -38,6 +38,23 @@ export function formatCustomerName(name: string | null | undefined): string | nu
   return trimmed;
 }
 
+/**
+ * Formatea SOLO visualmente un telefono. Cuando el valor es inequivocamente
+ * boliviano —codigo 591 + movil de 8 digitos que empieza en 6 o 7— lo muestra
+ * como `+591 65006685`. Cualquier otro formato se devuelve tal cual (sanitizado
+ * con trim). No altera el dato almacenado, las APIs, WhatsApp ni Supabase.
+ */
+export function formatPhone(phone: string | null | undefined): string | null {
+  if (phone == null) return null;
+  const trimmed = phone.trim();
+  if (trimmed === '') return null;
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length === 11 && digits.startsWith('591') && /^[67]/.test(digits.slice(3))) {
+    return `+591 ${digits.slice(3)}`;
+  }
+  return trimmed;
+}
+
 const TIME = new Intl.DateTimeFormat('es-BO', {
   hour: '2-digit',
   minute: '2-digit',

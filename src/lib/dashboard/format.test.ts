@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatMoney, currencySymbol, formatCustomerName } from './format';
+import { formatMoney, currencySymbol, formatCustomerName, formatPhone } from './format';
 
 describe('format — moneda Bs (solo presentación)', () => {
   it('9. muestra BOB como "Bs" y no como "BOB"', () => {
@@ -36,5 +36,25 @@ describe('format — normalización visual de nombres', () => {
     expect(formatCustomerName(null)).toBeNull();
     expect(formatCustomerName('   ')).toBeNull();
     expect(formatCustomerName('  Ana  ')).toBe('Ana');
+  });
+});
+
+describe('format — teléfono visual (solo presentación)', () => {
+  it('formatea el móvil boliviano inequívoco (591 + 8 dígitos que empiezan en 6/7)', () => {
+    expect(formatPhone('59165006685')).toBe('+591 65006685');
+    expect(formatPhone('59171234567')).toBe('+591 71234567');
+  });
+
+  it('deja intacto (sanitizado) cualquier formato no reconocible', () => {
+    expect(formatPhone('12345')).toBe('12345'); // muy corto
+    expect(formatPhone('59121234567')).toBe('59121234567'); // 8 dígitos que no empiezan en 6/7
+    expect(formatPhone('12345678901')).toBe('12345678901'); // 11 dígitos sin prefijo 591
+    expect(formatPhone('  +1 (555) 010-2020  ')).toBe('+1 (555) 010-2020'); // extranjero, solo trim
+  });
+
+  it('maneja nulos, vacíos y espacios', () => {
+    expect(formatPhone(null)).toBeNull();
+    expect(formatPhone(undefined)).toBeNull();
+    expect(formatPhone('   ')).toBeNull();
   });
 });
