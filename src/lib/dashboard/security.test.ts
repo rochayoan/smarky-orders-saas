@@ -1,0 +1,78 @@
+import { describe, it, expect } from 'vitest';
+import { readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+const componentsDir = fileURLToPath(new URL('../../components/dashboard', import.meta.url));
+const componentFiles = readdirSync(componentsDir).filter((f) => f.endsWith('.tsx'));
+const componentSrc = (f: string) => readFileSync(`${componentsDir}/${f}`, 'utf8');
+
+describe('seguridad — service_role nunca en el cliente', () => {
+  it('14. ningún componente del dashboard importa el cliente service_role ni la clave', () => {
+    for (const f of componentFiles) {
+      const src = componentSrc(f);
+      expect(src, f).not.toContain('@/lib/supabase/server');
+      expect(src, f).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
+      expect(src, f).not.toContain('@/lib/dashboard/data-source');
+    }
+  });
+
+  it('14. los componentes cliente no importan módulos server-only (auth/data-source)', () => {
+    for (const f of componentFiles) {
+      const src = componentSrc(f);
+      if (!src.includes("'use client'")) continue;
+      expect(src, f).not.toContain('@/lib/dashboard/auth');
+    }
+  });
+
+  it('los módulos server-only declaran server-only y usan service_role solo ahí', () => {
+    expect(read('./data-source.ts')).toContain("import 'server-only'");
+    expect(read('./auth.ts')).toContain("import 'server-only'");
+  });
+});
+
+describe('seguridad — sin NEXT_PUBLIC', () => {
+  it('15. ni los componentes ni la lógica del dashboard usan NEXT_PUBLIC_', () => {
+    for (const f of componentFiles) expect(componentSrc(f), f).not.toContain('NEXT_PUBLIC');
+    expect(read('./data-source.ts')).not.toContain('NEXT_PUBLIC');
+    expect(read('./auth.ts')).not.toContain('NEXT_PUBLIC');
+  });
+
+  it('15. las variables del dashboard en env.ts no son NEXT_PUBLIC_', () => {
+    const env = read('../env/env.ts');
+    expect(env).toContain('DASHBOARD_PASSWORD');
+    expect(env).toContain('DASHBOARD_SESSION_SECRET');
+    expect(env).not.toMatch(/NEXT_PUBLIC_DASHBOARD/);
+  });
+});
+
+describe('seguridad — el dashboard no altera notificaciones ni alertas', () => {
+  it('20. el adaptador de datos solo LEE order_notifications (nunca update/insert/delete)', () => {
+    const src = read('./data-source.ts');
+    // Cada referencia a order_notifications debe ir seguida solo de .select.
+    expect(src).toContain("from('order_notifications')");
+    expect(src).not.toMatch(/order_notifications'\)[\s\S]{0,80}\.(update|insert|delete|upsert)\(/);
+    // La única escritura permitida es sobre orders.status.
+    expect(src).toMatch(/from\('orders'\)\s*\.update\(\{ status/);
+  });
+
+  it('20. la Server Action de cambio de estado no accede a notificaciones ni a Telegram/Kapso', () => {
+    const actions = read('../../app/dashboard/actions.ts');
+    // No accede a la tabla de notificaciones ni importa transporte de alertas/WhatsApp.
+    expect(actions).not.toMatch(/from\(\s*['"]order_notifications['"]/);
+    expect(actions).not.toMatch(/@\/lib\/alerts|createTelegramAlertSender|sendMessage|@\/lib\/kapso/);
+  });
+});
+
+describe('accesibilidad y responsive', () => {
+  it('19. el shell define layout responsive (sidebar de escritorio + menú móvil)', () => {
+    const shell = componentSrc('DashboardShell.tsx');
+    expect(shell).toMatch(/lg:/); // breakpoints de escritorio
+    expect(shell).toContain('Abrir menú'); // toggle móvil
+  });
+
+  it('el badge de estado no comunica solo con color (incluye la etiqueta)', () => {
+    const badge = componentSrc('StatusBadge.tsx');
+    expect(badge).toContain('meta.label');
+  });
+});

@@ -1,0 +1,81 @@
+import { describe, it, expect } from 'vitest';
+import { toOrderListItem, toOrderDetail, summarize, isLocationPending, type RawOrderRow } from './order-view';
+
+function raw(over: Partial<RawOrderRow> = {}): RawOrderRow {
+  return {
+    id: '11111111-2222-3333-4444-555555555555',
+    order_number: 'ORD-000123',
+    customer_name: 'Ana',
+    customer_phone: '59170000000',
+    delivery_type: 'delivery',
+    status: 'confirmed',
+    subtotal_amount: 50,
+    delivery_amount: 0,
+    total_amount: 50,
+    currency: 'BOB',
+    notes: 'sin cebolla',
+    delivery_address: 'Calle Falsa 123',
+    delivery_location_name: 'Casa',
+    delivery_latitude: null,
+    delivery_longitude: null,
+    created_at: '2026-08-06T15:00:00.000Z',
+    updated_at: '2026-08-06T15:05:00.000Z',
+    confirmed_at: null,
+    ...over,
+  };
+}
+
+const TECHNICAL = ['11111111-2222-3333-4444-555555555555', 'claim_token', 'wamid', 'external_message_id'];
+
+describe('order-view — sanitización', () => {
+  it('8. la vista de lista NO expone datos técnicos (id UUID, wamid, etc.)', () => {
+    const item = toOrderListItem(raw(), 3, { manualReview: false, notificationIssue: false });
+    const dump = JSON.stringify(item);
+    for (const t of TECHNICAL) expect(dump).not.toContain(t);
+    expect(dump).not.toContain('59170000000'); // teléfono NO va en la lista
+    expect(item).not.toHaveProperty('id');
+  });
+
+  it('la lista incluye solo campos operativos', () => {
+    const item = toOrderListItem(raw({ status: 'preparing' }), 2);
+    expect(item.orderNumber).toBe('ORD-000123');
+    expect(item.itemCount).toBe(2);
+    expect(item.total).toBe(50);
+    expect(item.status).toBe('preparing');
+  });
+
+  it('el detalle expone contacto operativo pero nunca id/wamid/claim_token', () => {
+    const detail = toOrderDetail(raw(), [
+      { product_name_snapshot: 'Hamburguesa', unit_price_snapshot: 25, quantity: 2, subtotal: 50 },
+    ]);
+    const dump = JSON.stringify(detail);
+    for (const t of TECHNICAL) expect(dump).not.toContain(t);
+    expect(detail).not.toHaveProperty('id');
+    expect(detail.contactPhone).toBe('59170000000'); // permitido en detalle
+    expect(detail.items[0]).toEqual({ name: 'Hamburguesa', quantity: 2, unitPrice: 25, subtotal: 50 });
+  });
+
+  it('la dirección solo aparece en pedidos de delivery', () => {
+    expect(toOrderDetail(raw({ delivery_type: 'pickup' }), []).deliveryAddress).toBeNull();
+    expect(toOrderDetail(raw({ delivery_type: 'delivery' }), []).deliveryAddress).toBe('Calle Falsa 123');
+  });
+
+  it('ubicación pendiente se deriva de delivery sin coordenadas / awaiting_location', () => {
+    expect(isLocationPending(raw({ delivery_type: 'delivery', status: 'awaiting_location' }))).toBe(true);
+    expect(isLocationPending(raw({ delivery_type: 'delivery', delivery_latitude: null }))).toBe(true);
+    expect(isLocationPending(raw({ delivery_type: 'delivery', delivery_latitude: -17.7, delivery_longitude: -63.1, status: 'confirmed' }))).toBe(false);
+    expect(isLocationPending(raw({ delivery_type: 'pickup' }))).toBe(false);
+  });
+
+  it('17. resumen con estado vacío es todo cero', () => {
+    expect(summarize({}, 0)).toEqual({ today: 0, pending: 0, preparing: 0, ready: 0, completed: 0 });
+  });
+
+  it('el resumen agrupa por estados reales', () => {
+    const s = summarize(
+      { awaiting_location: 1, confirmed: 2, preparing: 3, ready: 1, on_the_way: 1, delivered: 4 },
+      12,
+    );
+    expect(s).toEqual({ today: 12, pending: 3, preparing: 3, ready: 2, completed: 4 });
+  });
+});

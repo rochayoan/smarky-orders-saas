@@ -44,6 +44,14 @@ const serverEnvSchema = z.object({
    */
   TELEGRAM_BOT_TOKEN: optionalString,
   TELEGRAM_CHAT_ID: optionalString,
+  /**
+   * Dashboard operativo interno (Fase 6A). Server-only, nunca NEXT_PUBLIC_.
+   * DASHBOARD_PASSWORD: contrasena compartida del panel. DASHBOARD_SESSION_SECRET:
+   * secreto HMAC (>=32 chars) que firma la cookie de sesion. Si faltan, el
+   * dashboard queda cerrado (fail-closed) y no autentica a nadie.
+   */
+  DASHBOARD_PASSWORD: optionalString,
+  DASHBOARD_SESSION_SECRET: optionalString,
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
