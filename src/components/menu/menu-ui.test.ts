@@ -263,7 +263,7 @@ describe('6B.2A — catálogo responsive (grid)', () => {
 describe('6B.2A — sticky y sesión intactos', () => {
   it('la barra de búsqueda + categorías sigue sticky con fondo propio', () => {
     const s = comp('MenuStore');
-    expect(s).toMatch(/sticky top-0[^"]*bg-zinc-100/);
+    expect(s).toMatch(/sticky top-0[^"]*bg-lafija-surface/);
     expect(s).toContain('<SearchBar');
     expect(s).toContain('<CategoryTabs');
   });

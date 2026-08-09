@@ -23,7 +23,7 @@ export function SearchBar({
         onChange={(event) => onChange(event.target.value)}
         placeholder="Buscar hamburguesa, bebida…"
         aria-label="Buscar en el menú"
-        className="w-full rounded-full border border-zinc-200 bg-white py-3 pr-4 pl-10 text-base text-zinc-900 placeholder:text-zinc-400 focus:border-[#0b3d2e] focus:ring-2 focus:ring-[#0b3d2e]/20 focus:outline-none"
+        className="w-full rounded-full border border-zinc-200 bg-white py-3 pr-4 pl-10 text-base text-zinc-900 placeholder:text-zinc-400 focus:border-lafija-green-dark focus:ring-2 focus:ring-lafija-green-dark/20 focus:outline-none"
       />
     </div>
   );

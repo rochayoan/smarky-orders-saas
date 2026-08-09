@@ -27,7 +27,7 @@ export function CategoryTabs({
             onClick={() => onChange(tab.id)}
             className={`shrink-0 rounded-full px-4 py-2.5 text-sm font-semibold transition-colors ${
               selected
-                ? 'bg-[#0b3d2e] text-white shadow-sm shadow-[#0b3d2e]/30 ring-1 ring-[#0b3d2e]'
+                ? 'bg-lafija-green-dark text-white shadow-sm shadow-lafija-green-dark/30 ring-1 ring-lafija-green-dark'
                 : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-50'
             }`}
           >
