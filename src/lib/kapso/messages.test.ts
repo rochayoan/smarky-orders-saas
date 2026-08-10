@@ -135,6 +135,6 @@ describe('buildImagePayload (6D.1)', () => {
   });
 
   it('PAYMENT_QR_URL es la URL pública https del QR fijo', () => {
-    expect(PAYMENT_QR_URL).toBe('https://la-fija-orders.vercel.app/payment/qr.webp');
+    expect(PAYMENT_QR_URL).toBe('https://la-fija-orders.vercel.app/payment/qr.png');
   });
 });

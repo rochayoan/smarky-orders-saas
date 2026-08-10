@@ -66,7 +66,7 @@ function imageConfirmationMessage(overrides: Record<string, unknown> = {}) {
     type: 'image',
     to: '59170000001',
     image: {
-      link: 'https://la-fija-orders.vercel.app/payment/qr.webp',
+      link: 'https://la-fija-orders.vercel.app/payment/qr.png',
       caption: '📦 ¡Recibí tu pedido ORD-000006!\nTotal: Bs. 90\n\n💳 Escanea este QR para pagar tu pedido.',
     },
     kapso: {

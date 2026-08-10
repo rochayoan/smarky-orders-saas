@@ -543,7 +543,7 @@ describe('createKapsoTransport.sendImage (6D.1)', () => {
 
     const res = await client.sendImage(
       '59170000001',
-      'https://la-fija-orders.vercel.app/payment/qr.webp',
+      'https://la-fija-orders.vercel.app/payment/qr.png',
       'Pedido ORD-000042: paga con QR',
     );
     expect(res).toEqual({ ok: true, wamid: 'wamid.IMG_1' });
@@ -555,7 +555,7 @@ describe('createKapsoTransport.sendImage (6D.1)', () => {
       to: '59170000001',
       type: 'image',
       image: {
-        link: 'https://la-fija-orders.vercel.app/payment/qr.webp',
+        link: 'https://la-fija-orders.vercel.app/payment/qr.png',
         caption: 'Pedido ORD-000042: paga con QR',
       },
     });
@@ -567,7 +567,7 @@ describe('createKapsoTransport.sendImage (6D.1)', () => {
       ...CONFIG,
       fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
     });
-    expect(await client.sendImage('abc', 'https://x/qr.webp', 'cap')).toEqual({
+    expect(await client.sendImage('abc', 'https://x/qr.png', 'cap')).toEqual({
       ok: false,
       error: 'invalid_phone',
     });
@@ -580,7 +580,7 @@ describe('createKapsoTransport.sendImage (6D.1)', () => {
       ...CONFIG,
       fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
     });
-    expect(await client.sendImage('59170000001', 'https://x/qr.webp', '   ')).toEqual({
+    expect(await client.sendImage('59170000001', 'https://x/qr.png', '   ')).toEqual({
       ok: false,
       error: 'invalid_image',
     });

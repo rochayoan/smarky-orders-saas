@@ -91,7 +91,7 @@ export function buildTextPayload(toDigits: string, text: string) {
  * `http://localhost:3000`, inaccesible desde el teléfono. Fuente única: si
  * cambia el dominio del deployment, cambiar aquí.
  */
-export const PAYMENT_QR_URL = 'https://la-fija-orders.vercel.app/payment/qr.webp';
+export const PAYMENT_QR_URL = 'https://la-fija-orders.vercel.app/payment/qr.png';
 
 /**
  * Payload de un mensaje de imagen por enlace (formato Kapso/WhatsApp Cloud).
