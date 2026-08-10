@@ -4,6 +4,7 @@ import { useEffect, useState, useTransition, useCallback } from 'react';
 import type { OrderDetail } from '@/lib/dashboard/order-view';
 import type { OrderStatus } from '@/types';
 import { actionsFor, actionRequiresConfirmation } from '@/lib/dashboard/status';
+import { googleMapsUrl } from '@/lib/dashboard/geo';
 import { StatusBadge } from './StatusBadge';
 import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
@@ -123,7 +124,7 @@ export function OrderDetailPanel({
           {state === 'ready' && detail && (
             <div className="space-y-5">
               <div className="flex items-center justify-between">
-                <StatusBadge status={detail.status} />
+                <StatusBadge status={detail.status} deliveryType={detail.deliveryType} />
                 <span className="text-sm text-zinc-500">{deliveryTypeLabel(detail.deliveryType)}</span>
               </div>
 
@@ -155,6 +156,21 @@ export function OrderDetailPanel({
                   <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
                     <Row label="Dirección">{detail.deliveryAddress ?? '—'}</Row>
                     {detail.deliveryLocationName && <Row label="Referencia">{detail.deliveryLocationName}</Row>}
+                    {(() => {
+                      // Solo se ofrece el enlace si hay coordenadas válidas; si no,
+                      // se conserva la dirección/referencia sin un botón roto.
+                      const mapsUrl = googleMapsUrl(detail.deliveryLatitude, detail.deliveryLongitude);
+                      return mapsUrl ? (
+                        <a
+                          href={mapsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-black/10 py-2 text-sm font-medium text-zinc-700 hover:bg-black/[0.04] dark:border-white/15 dark:text-zinc-200 dark:hover:bg-white/[0.06]"
+                        >
+                          📍 Abrir en mapa
+                        </a>
+                      ) : null;
+                    })()}
                   </div>
                 </div>
               )}

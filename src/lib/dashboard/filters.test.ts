@@ -1,12 +1,31 @@
 import { describe, it, expect } from 'vitest';
-import { normalizeFilters, dateBounds, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from './filters';
+import { normalizeFilters, dateBounds, STATUS_GROUPS, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from './filters';
 
 describe('filters — normalización y límites', () => {
-  it('3/4. valida enums de estado y tipo de entrega; ignora valores desconocidos', () => {
-    expect(normalizeFilters({ status: 'preparing' }).status).toBe('preparing');
-    expect(normalizeFilters({ status: 'hacker' }).status).toBeNull();
+  it('3/4. mapea el grupo operativo a un conjunto de estados; ignora grupos desconocidos', () => {
+    // "En preparación" NO incluye draft (borrador del Flow, invisible al encargado).
+    expect(STATUS_GROUPS.en_preparacion).not.toContain('draft');
+    expect(normalizeFilters({ statusGroup: 'en_preparacion' }).statuses).toEqual([
+      'awaiting_location',
+      'confirmed',
+      'preparing',
+    ]);
+    // Ningún grupo operativo expone draft.
+    for (const g of Object.values(STATUS_GROUPS)) expect(g).not.toContain('draft');
+    expect(normalizeFilters({ statusGroup: 'en_camino_listos' }).statuses).toEqual(['ready', 'on_the_way']);
+    expect(normalizeFilters({ statusGroup: 'entregados' }).statuses).toEqual(['delivered']);
+    expect(normalizeFilters({ statusGroup: 'cancelados' }).statuses).toEqual(['cancelled']);
+    expect(normalizeFilters({ statusGroup: 'hacker' }).statuses).toBeNull();
+    expect(normalizeFilters({}).statuses).toBeNull();
     expect(normalizeFilters({ deliveryType: 'pickup' }).deliveryType).toBe('pickup');
     expect(normalizeFilters({ deliveryType: 'drone' }).deliveryType).toBeNull();
+  });
+
+  it('compatibilidad: un estado técnico único válido se acepta como conjunto de uno', () => {
+    expect(normalizeFilters({ status: 'preparing' }).statuses).toEqual(['preparing']);
+    expect(normalizeFilters({ status: 'hacker' }).statuses).toBeNull();
+    // El grupo operativo tiene prioridad sobre el estado único.
+    expect(normalizeFilters({ statusGroup: 'entregados', status: 'preparing' }).statuses).toEqual(['delivered']);
   });
 
   it('5. saneo de búsqueda: whitelist alfanumérica, sin comodines de ILIKE', () => {

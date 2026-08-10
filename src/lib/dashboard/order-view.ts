@@ -84,6 +84,9 @@ export interface OrderDetail {
   customerName: string | null;
   deliveryAddress: string | null;
   deliveryLocationName: string | null;
+  /** Coordenadas de entrega (dato operativo para el repartidor, solo delivery). */
+  deliveryLatitude: number | null;
+  deliveryLongitude: number | null;
   locationPending: boolean;
   manualReview: boolean;
   notificationIssue: boolean;
@@ -145,16 +148,27 @@ export function toOrderDetail(
     customerName: row.customer_name,
     deliveryAddress: row.delivery_type === 'delivery' ? row.delivery_address : null,
     deliveryLocationName: row.delivery_type === 'delivery' ? row.delivery_location_name : null,
+    deliveryLatitude: row.delivery_type === 'delivery' ? row.delivery_latitude : null,
+    deliveryLongitude: row.delivery_type === 'delivery' ? row.delivery_longitude : null,
     locationPending: isLocationPending(row),
     manualReview: flags.manualReview,
     notificationIssue: flags.notificationIssue,
   };
 }
 
-/** Tarjetas de resumen. Solo estados reales, agrupados para la operación. */
+/**
+ * Tarjetas de resumen — lenguaje OPERATIVO simplificado (Fase 6C). Los
+ * contadores se derivan de los estados internos reales, pero se agrupan en las
+ * etapas que el encargado gestiona. No hay tarjeta "Confirmados".
+ *
+ * - `preparing`  = "En preparación"      (awaiting_location + confirmed + preparing)
+ * - `ready`      = "En camino / Listos"  (ready + on_the_way)
+ * - `completed`  = "Entregados"          (delivered)
+ * Los `draft` (borradores del Flow) NUNCA cuentan: la fuente ya los excluye del
+ * conteo, y aquí tampoco se suman. Los cancelados no se muestran como tarjeta.
+ */
 export interface OrderSummary {
   today: number;
-  pending: number;
   preparing: number;
   ready: number;
   completed: number;
@@ -167,9 +181,14 @@ const n = (counts: StatusCounts, s: OrderStatus): number => counts[s] ?? 0;
 export function summarize(counts: StatusCounts, todayCount: number): OrderSummary {
   return {
     today: todayCount,
-    // "Pendientes": esperando aceptación/ubicación.
-    pending: n(counts, 'awaiting_location') + n(counts, 'confirmed'),
-    preparing: n(counts, 'preparing'),
+    // "En preparación": todo lo que el encargado aún está atendiendo antes del
+    // despacho (awaiting_location/confirmed y el legacy preparing). `draft` NO
+    // se cuenta: es un borrador del Flow que el cliente aún no confirmó.
+    preparing:
+      n(counts, 'awaiting_location') +
+      n(counts, 'confirmed') +
+      n(counts, 'preparing'),
+    // "En camino / Listos": en reparto (on_the_way) o listos para recoger (ready).
     ready: n(counts, 'ready') + n(counts, 'on_the_way'),
     completed: n(counts, 'delivered'),
   };

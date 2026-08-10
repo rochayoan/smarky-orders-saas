@@ -6,7 +6,7 @@ import { OrdersDashboard } from '@/components/dashboard/OrdersDashboard';
 export const dynamic = 'force-dynamic';
 
 const EMPTY: OrdersListResult = {
-  summary: { today: 0, pending: 0, preparing: 0, ready: 0, completed: 0 },
+  summary: { today: 0, preparing: 0, ready: 0, completed: 0 },
   orders: [],
   hasMore: false,
   limit: 20,

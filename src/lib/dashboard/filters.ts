@@ -12,7 +12,40 @@ export const DATE_RANGES: readonly DateRange[] = ['today', 'yesterday', 'last7',
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 50;
 
+/**
+ * Filtros OPERATIVOS (Fase 6C): el encargado no elige estados técnicos internos,
+ * sino etapas de trabajo. Cada grupo mapea a uno o varios estados reales, que la
+ * fuente aplica con `.in('status', […])` (sin migración ni SQL nuevo). El estado
+ * interno de los pedidos NO cambia; solo se filtra por conjuntos.
+ */
+export type StatusGroup = 'en_preparacion' | 'en_camino_listos' | 'entregados' | 'cancelados';
+// `draft` no aparece en ningún grupo: es un borrador del Flow, invisible para el
+// encargado (la exclusión dura vive además en la capa de lectura de la fuente).
+export const STATUS_GROUPS: Record<StatusGroup, readonly OrderStatus[]> = {
+  en_preparacion: ['awaiting_location', 'confirmed', 'preparing'],
+  en_camino_listos: ['ready', 'on_the_way'],
+  entregados: ['delivered'],
+  cancelados: ['cancelled'],
+};
+export const STATUS_GROUP_LABELS: Record<StatusGroup, string> = {
+  en_preparacion: 'En preparación',
+  en_camino_listos: 'En camino / Listos',
+  entregados: 'Entregados',
+  cancelados: 'Cancelados',
+};
+/** Orden de aparición en el selector. */
+export const STATUS_GROUP_ORDER: readonly StatusGroup[] = [
+  'en_preparacion',
+  'en_camino_listos',
+  'entregados',
+  'cancelados',
+];
+const STATUS_GROUP_KEYS = STATUS_GROUP_ORDER;
+
 export interface OrderFiltersInput {
+  /** Grupo operativo (preferido). */
+  statusGroup?: string | null;
+  /** Compatibilidad: un estado técnico único (se mapea a un conjunto de uno). */
   status?: string | null;
   deliveryType?: string | null;
   dateRange?: string | null;
@@ -22,7 +55,8 @@ export interface OrderFiltersInput {
 }
 
 export interface OrderFilters {
-  status: OrderStatus | null;
+  /** Conjunto de estados internos a incluir (`null` = todos). */
+  statuses: OrderStatus[] | null;
   deliveryType: DeliveryType | null;
   dateRange: DateRange;
   /** Busqueda por numero de pedido o nombre de cliente (saneada). */
@@ -37,9 +71,14 @@ function asInt(v: unknown, fallback: number): number {
 }
 
 export function normalizeFilters(input: OrderFiltersInput = {}): OrderFilters {
-  const status = ORDER_STATUSES.includes(input.status as OrderStatus)
-    ? (input.status as OrderStatus)
+  // Grupo operativo (preferido) → conjunto de estados internos.
+  let statuses: OrderStatus[] | null = STATUS_GROUP_KEYS.includes(input.statusGroup as StatusGroup)
+    ? [...STATUS_GROUPS[input.statusGroup as StatusGroup]]
     : null;
+  // Compatibilidad: un estado técnico único válido se acepta como conjunto de uno.
+  if (statuses === null && ORDER_STATUSES.includes(input.status as OrderStatus)) {
+    statuses = [input.status as OrderStatus];
+  }
   const deliveryType = DELIVERY_TYPES.includes(input.deliveryType as DeliveryType)
     ? (input.deliveryType as DeliveryType)
     : null;
@@ -56,7 +95,7 @@ export function normalizeFilters(input: OrderFiltersInput = {}): OrderFilters {
   const limit = Math.min(Math.max(asInt(input.limit, DEFAULT_PAGE_SIZE), 1), MAX_PAGE_SIZE);
   const offset = Math.max(asInt(input.offset, 0), 0);
 
-  return { status, deliveryType, dateRange, search, limit, offset };
+  return { statuses, deliveryType, dateRange, search, limit, offset };
 }
 
 /** Limites de fecha [desde, hasta) en ISO, segun el rango y un `now` inyectado. */

@@ -1,12 +1,16 @@
 'use client';
 
-import { ORDER_STATUSES, DELIVERY_TYPES } from '@/types';
-import { statusLabel } from '@/lib/dashboard/status';
+import { DELIVERY_TYPES } from '@/types';
 import { deliveryTypeLabel } from '@/lib/dashboard/format';
-import type { DateRange } from '@/lib/dashboard/filters';
+import {
+  type DateRange,
+  STATUS_GROUP_ORDER,
+  STATUS_GROUP_LABELS,
+} from '@/lib/dashboard/filters';
 
 export interface FilterState {
-  status: string;
+  /** Grupo operativo (clave de STATUS_GROUPS) o '' para todos. */
+  statusGroup: string;
   deliveryType: string;
   dateRange: DateRange;
   search: string;
@@ -71,10 +75,10 @@ export function OrderFilters({
 
         <span className="hidden h-5 w-px bg-black/10 dark:bg-white/10 sm:block" aria-hidden />
 
-        <select aria-label="Filtrar por estado" className={selectCls} value={value.status} onChange={(e) => set({ status: e.target.value })}>
-          <option value="">Todos los estados</option>
-          {ORDER_STATUSES.map((s) => (
-            <option key={s} value={s}>{statusLabel(s)}</option>
+        <select aria-label="Filtrar por etapa" className={selectCls} value={value.statusGroup} onChange={(e) => set({ statusGroup: e.target.value })}>
+          <option value="">Todas las etapas</option>
+          {STATUS_GROUP_ORDER.map((g) => (
+            <option key={g} value={g}>{STATUS_GROUP_LABELS[g]}</option>
           ))}
         </select>
 

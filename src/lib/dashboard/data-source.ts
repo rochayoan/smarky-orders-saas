@@ -25,6 +25,15 @@ const ORDER_COLUMNS =
   'delivery_address,delivery_location_name,delivery_latitude,delivery_longitude,' +
   'created_at,updated_at,confirmed_at';
 
+/**
+ * Estados que NUNCA se muestran en el dashboard operativo. `draft` es un
+ * borrador del WhatsApp Flow que el cliente aún no confirmó: no debe llegarle al
+ * encargado por ninguna vía (lista, búsqueda, filtros ni contadores). Se excluye
+ * en el nivel de lectura para que sea una garantía central, no solo visual. El
+ * estado sigue existiendo en la base y en el pipeline del Flow, intactos.
+ */
+export const DASHBOARD_HIDDEN_STATUSES = ['draft'] as const;
+
 /** Deriva banderas sanitizadas desde las filas de notificacion de un pedido. */
 function flagsFrom(
   notifs: Array<{ manual_review_required: boolean | null; terminal_at: string | null; status: string | null }>,
@@ -49,7 +58,11 @@ export function createSupabaseOrdersDataSource(
         .order('created_at', { ascending: false })
         .range(spec.offset, spec.offset + spec.limit - 1);
 
-      if (spec.status) q = q.eq('status', spec.status);
+      // Garantía central: los borradores del Flow nunca entran al dashboard.
+      for (const hidden of DASHBOARD_HIDDEN_STATUSES) q = q.neq('status', hidden);
+      // Filtro operativo: conjunto de estados internos (uno o varios) vía `.in`.
+      // Mantiene intactos order/range (paginación) y el `.or` de búsqueda.
+      if (spec.statuses && spec.statuses.length > 0) q = q.in('status', spec.statuses);
       if (spec.deliveryType) q = q.eq('delivery_type', spec.deliveryType);
       if (spec.since) q = q.gte('created_at', spec.since);
       if (spec.until) q = q.lt('created_at', spec.until);
@@ -88,6 +101,8 @@ export function createSupabaseOrdersDataSource(
 
     async countsByStatus(since, until): Promise<StatusCounts> {
       let q = client.from('orders').select('status').limit(2000);
+      // Los borradores no cuentan en NINGÚN resumen (ni "Pedidos de hoy").
+      for (const hidden of DASHBOARD_HIDDEN_STATUSES) q = q.neq('status', hidden);
       if (since) q = q.gte('created_at', since);
       if (until) q = q.lt('created_at', until);
       const { data, error } = await q;

@@ -60,6 +60,15 @@ describe('order-view — sanitización', () => {
     expect(toOrderDetail(raw({ delivery_type: 'delivery' }), []).deliveryAddress).toBe('Calle Falsa 123');
   });
 
+  it('las coordenadas solo aparecen en delivery (para el enlace a mapa)', () => {
+    const pickup = toOrderDetail(raw({ delivery_type: 'pickup', delivery_latitude: -17.7, delivery_longitude: -63.1 }), []);
+    expect(pickup.deliveryLatitude).toBeNull();
+    expect(pickup.deliveryLongitude).toBeNull();
+    const delivery = toOrderDetail(raw({ delivery_type: 'delivery', delivery_latitude: -17.7, delivery_longitude: -63.1 }), []);
+    expect(delivery.deliveryLatitude).toBe(-17.7);
+    expect(delivery.deliveryLongitude).toBe(-63.1);
+  });
+
   it('ubicación pendiente se deriva de delivery sin coordenadas / awaiting_location', () => {
     expect(isLocationPending(raw({ delivery_type: 'delivery', status: 'awaiting_location' }))).toBe(true);
     expect(isLocationPending(raw({ delivery_type: 'delivery', delivery_latitude: null }))).toBe(true);
@@ -68,14 +77,23 @@ describe('order-view — sanitización', () => {
   });
 
   it('17. resumen con estado vacío es todo cero', () => {
-    expect(summarize({}, 0)).toEqual({ today: 0, pending: 0, preparing: 0, ready: 0, completed: 0 });
+    expect(summarize({}, 0)).toEqual({ today: 0, preparing: 0, ready: 0, completed: 0 });
   });
 
-  it('el resumen agrupa por estados reales', () => {
+  it('el resumen agrupa en etapas operativas (sin tarjeta "Confirmados")', () => {
     const s = summarize(
-      { awaiting_location: 1, confirmed: 2, preparing: 3, ready: 1, on_the_way: 1, delivered: 4 },
-      12,
+      { awaiting_location: 1, confirmed: 2, preparing: 3, ready: 1, on_the_way: 1, delivered: 4, cancelled: 2 },
+      14,
     );
-    expect(s).toEqual({ today: 12, pending: 3, preparing: 3, ready: 2, completed: 4 });
+    // En preparación = awaiting_location + confirmed + preparing = 6
+    // En camino / Listos = ready + on_the_way = 2 ; Entregados = 4
+    expect(s).toEqual({ today: 14, preparing: 6, ready: 2, completed: 4 });
+  });
+
+  it('summarize NUNCA cuenta borradores (draft) en ninguna etapa', () => {
+    // Aunque llegaran counts con draft, no suman en preparación ni en otra etapa.
+    const s = summarize({ draft: 9, confirmed: 1 }, 1);
+    expect(s).toEqual({ today: 1, preparing: 1, ready: 0, completed: 0 });
+    expect(summarize({ draft: 5 }, 0)).toEqual({ today: 0, preparing: 0, ready: 0, completed: 0 });
   });
 });

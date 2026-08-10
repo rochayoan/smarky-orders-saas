@@ -47,11 +47,18 @@ describe('orders-handler — lista', () => {
   it('3/4/5/6. parsea filtros del query string', async () => {
     let seen: OrderFilters | null = null;
     const res = await handleListRequest(
-      req('http://x/api/dashboard/orders?status=preparing&deliveryType=delivery&search=ORD-1&dateRange=last7&limit=5&offset=10'),
+      req('http://x/api/dashboard/orders?statusGroup=en_camino_listos&deliveryType=delivery&search=ORD-1&dateRange=last7&limit=5&offset=10'),
       deps({ onList: async (f) => { seen = f; return LIST; } }),
     );
     expect(res.status).toBe(200);
-    expect(seen!).toMatchObject({ status: 'preparing', deliveryType: 'delivery', search: 'ORD-1', dateRange: 'last7', limit: 5, offset: 10 });
+    expect(seen!).toMatchObject({
+      statuses: ['ready', 'on_the_way'],
+      deliveryType: 'delivery',
+      search: 'ORD-1',
+      dateRange: 'last7',
+      limit: 5,
+      offset: 10,
+    });
   });
 
   it('18. error del repositorio → 500 sanitizado (sin detalle)', async () => {

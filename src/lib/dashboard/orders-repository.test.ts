@@ -59,14 +59,18 @@ describe('orders-repository — lista, filtros, detalle', () => {
     const repo = createOrdersRepository(source);
     const result = await repo.getList(normalizeFilters({}), NOW);
     expect(result.orders).toEqual([]);
-    expect(result.summary).toEqual({ today: 3, pending: 2, preparing: 1, ready: 0, completed: 0 });
+    // countsByStatus = {confirmed:2, preparing:1} → todo cae en "En preparación".
+    expect(result.summary).toEqual({ today: 3, preparing: 3, ready: 0, completed: 0 });
   });
 
-  it('3/4/5. pasa estado, tipo de entrega y búsqueda a la fuente', async () => {
+  it('3/4/5. pasa el conjunto de estados del grupo, tipo de entrega y búsqueda a la fuente', async () => {
     const { source, calls } = fakeSource();
     const repo = createOrdersRepository(source);
-    await repo.getList(normalizeFilters({ status: 'preparing', deliveryType: 'delivery', search: 'ORD-1', dateRange: 'all' }), NOW);
-    expect(calls.list?.status).toBe('preparing');
+    await repo.getList(
+      normalizeFilters({ statusGroup: 'en_camino_listos', deliveryType: 'delivery', search: 'ORD-1', dateRange: 'all' }),
+      NOW,
+    );
+    expect(calls.list?.statuses).toEqual(['ready', 'on_the_way']);
     expect(calls.list?.deliveryType).toBe('delivery');
     expect(calls.list?.search).toBe('ORD-1');
   });
@@ -126,11 +130,12 @@ describe('orders-repository — lista, filtros, detalle', () => {
 
 describe('orders-repository — actualización de estado', () => {
   it('9. transición válida actualiza con guarda optimista (from, to)', async () => {
+    // getMeta por defecto = confirmed/pickup → avance operativo a "ready".
     const { source, calls } = fakeSource();
     const repo = createOrdersRepository(source);
-    const out = await repo.updateStatus('ORD-1', 'preparing');
-    expect(out).toEqual({ ok: true, status: 'preparing' });
-    expect(calls.update).toEqual(['ORD-1', 'confirmed', 'preparing']);
+    const out = await repo.updateStatus('ORD-1', 'ready');
+    expect(out).toEqual({ ok: true, status: 'ready' });
+    expect(calls.update).toEqual(['ORD-1', 'confirmed', 'ready']);
   });
 
   it('10. transición inválida se rechaza SIN llamar a la fuente', async () => {
@@ -146,8 +151,9 @@ describe('orders-repository — actualización de estado', () => {
   });
 
   it('11. doble actualización: la fuente responde conflict (estado ya cambiado)', async () => {
+    // confirmed/pickup → 'ready' es válido; la fuente simula el conflicto.
     const { source } = fakeSource({ async updateStatus() { return 'conflict'; } });
-    expect(await createOrdersRepository(source).updateStatus('ORD-1', 'preparing')).toEqual({ ok: false, reason: 'conflict' });
+    expect(await createOrdersRepository(source).updateStatus('ORD-1', 'ready')).toEqual({ ok: false, reason: 'conflict' });
   });
 
   it('pedido inexistente → not_found', async () => {

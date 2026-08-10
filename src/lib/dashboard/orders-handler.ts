@@ -32,6 +32,7 @@ export async function handleListRequest(
   const url = new URL(request.url);
   const q = url.searchParams;
   const filters = normalizeFilters({
+    statusGroup: q.get('statusGroup'),
     status: q.get('status'),
     deliveryType: q.get('deliveryType'),
     dateRange: q.get('dateRange'),

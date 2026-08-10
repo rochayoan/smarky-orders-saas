@@ -34,6 +34,40 @@ export function statusLabel(status: OrderStatus): string {
   return STATUS_META[status]?.label ?? status;
 }
 
+/**
+ * Presentación OPERATIVA del estado (Fase 6C): desacopla el estado técnico
+ * interno del lenguaje que ve el encargado. El estado guardado NO cambia; solo
+ * cambia cómo se muestra. El encargado nunca ve "Confirmado" ni "Esperando
+ * ubicación" como paso: esos aparecen como "En preparación" (la ubicación
+ * pendiente se comunica aparte, como advertencia del pedido, no como estado).
+ */
+export function operationalStatusMeta(
+  status: OrderStatus,
+  deliveryType: DeliveryType,
+): StatusMeta {
+  switch (status) {
+    case 'draft':
+    case 'awaiting_location':
+    case 'confirmed':
+    case 'preparing':
+      return { label: 'En preparación', tone: 'indigo' };
+    case 'ready':
+      // pickup: listo para recoger. delivery legacy: sigue "en preparación"
+      // (su acción primaria será "En camino").
+      return deliveryType === 'pickup'
+        ? { label: 'Listo para recoger', tone: 'teal' }
+        : { label: 'En preparación', tone: 'indigo' };
+    case 'on_the_way':
+      return { label: 'En camino', tone: 'purple' };
+    case 'delivered':
+      return { label: 'Entregado', tone: 'green' };
+    case 'cancelled':
+      return { label: 'Cancelado', tone: 'red' };
+    default:
+      return { label: 'En preparación', tone: 'indigo' };
+  }
+}
+
 /** Estados terminales: nunca se degradan ni admiten transición. */
 const TERMINAL: ReadonlySet<OrderStatus> = new Set<OrderStatus>(['delivered', 'cancelled']);
 
@@ -42,9 +76,19 @@ export function isTerminalStatus(status: OrderStatus): boolean {
 }
 
 /**
- * Transiciones operativas permitidas. `ready` depende del tipo de entrega:
- * delivery → `on_the_way`; pickup → `delivered`. Nunca hay saltos hacia atrás
- * ni degradación de un pedido terminal.
+ * Transiciones operativas permitidas (Fase 6C — flujo simplificado).
+ *
+ * El encargado ve un flujo corto por tipo de entrega:
+ *   DELIVERY: En preparación → En camino → Entregado
+ *   RECOJO:   En preparación → Listo para recoger → Entregado
+ *
+ * Para lograrlo el avance salta el estado técnico intermedio `preparing`
+ * (delivery pasa directo `confirmed → on_the_way`; pickup `confirmed → ready`).
+ * `preparing`/`ready` NO se eliminan: un pedido histórico que ya esté ahí sigue
+ * avanzando correctamente (compatibilidad legacy). `awaiting_location` solo
+ * permite cancelar: el avance se habilita cuando la ubicación llega por WhatsApp
+ * y el webhook lo pasa a `confirmed`. Nunca hay retrocesos ni degradación de un
+ * pedido terminal.
  */
 export function allowedNextStatuses(
   status: OrderStatus,
@@ -57,10 +101,14 @@ export function allowedNextStatuses(
       // La ubicación llega por WhatsApp; operativamente solo se puede cancelar.
       return ['cancelled'];
     case 'confirmed':
-      return ['preparing', 'cancelled'];
     case 'preparing':
-      return ['ready', 'cancelled'];
+      // "En preparación" para el encargado: avanza directo al despacho.
+      // (preparing legacy comparte el mismo destino, sin quedar bloqueado.)
+      return deliveryType === 'delivery'
+        ? ['on_the_way', 'cancelled']
+        : ['ready', 'cancelled'];
     case 'ready':
+      // pickup: listo para recoger → entregado. delivery legacy: aún puede salir.
       return deliveryType === 'delivery'
         ? ['on_the_way', 'cancelled']
         : ['delivered', 'cancelled'];
@@ -90,13 +138,13 @@ export interface OrderAction {
   destructive: boolean;
 }
 
-/** Etiqueta de la acción que lleva a `to` (verbo operativo). */
+/** Etiqueta de la acción que lleva a `to` (verbo operativo, lenguaje 6C). */
 function actionLabel(to: OrderStatus): string {
   switch (to) {
     case 'preparing': return 'Marcar en preparación';
-    case 'ready': return 'Marcar listo';
-    case 'on_the_way': return 'Marcar en camino';
-    case 'delivered': return 'Marcar entregado';
+    case 'ready': return 'Listo para recoger';
+    case 'on_the_way': return 'En camino';
+    case 'delivered': return 'Entregado';
     case 'cancelled': return 'Cancelar pedido';
     default: return statusLabel(to);
   }
@@ -122,8 +170,8 @@ export function actionRequiresConfirmation(to: OrderStatus): boolean {
 /** Etiqueta contextual (más corta) para la acción PRIMARIA en la tarjeta. */
 function primaryActionLabel(to: OrderStatus): string {
   switch (to) {
-    case 'preparing': return 'Iniciar preparación';
-    case 'ready': return 'Marcar listo';
+    case 'preparing': return 'En preparación';
+    case 'ready': return 'Listo para recoger';
     case 'on_the_way': return 'En camino';
     case 'delivered': return 'Entregado';
     default: return statusLabel(to);

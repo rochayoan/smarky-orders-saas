@@ -3,7 +3,8 @@
 import type { OrderListItem } from '@/lib/dashboard/order-view';
 import type { OrderStatus } from '@/types';
 import { StatusBadge } from './StatusBadge';
-import { primaryActionFor } from '@/lib/dashboard/status';
+import { primaryActionFor, isTerminalStatus } from '@/lib/dashboard/status';
+import { elapsedMinutes, waitingLabel, urgencyLevel, urgencyMeta } from '@/lib/dashboard/urgency';
 import { formatMoney, formatTime, deliveryTypeLabel, formatCustomerName } from '@/lib/dashboard/format';
 
 function Flag({ tone, children }: { tone: 'amber' | 'red'; children: React.ReactNode }) {
@@ -18,21 +19,39 @@ function Flag({ tone, children }: { tone: 'amber' | 'red'; children: React.React
   );
 }
 
+/** Acento de borde izquierdo por urgencia (o pedido nuevo). Nunca solo color. */
+function accentClass(urgency: 'none' | 'normal' | 'attention' | 'overdue', isNew: boolean): string {
+  if (urgency === 'overdue') return 'border-l-4 border-l-red-500';
+  if (urgency === 'attention') return 'border-l-4 border-l-amber-500';
+  if (isNew) return 'border-l-4 border-l-green-500';
+  return '';
+}
+
 function OrderCard({
   order,
   active,
   busy,
+  isNew,
+  nowMs,
   onSelect,
   onQuickAction,
 }: {
   order: OrderListItem;
   active: boolean;
   busy: boolean;
+  isNew: boolean;
+  nowMs: number;
   onSelect: () => void;
   onQuickAction: (to: OrderStatus) => void;
 }) {
   const primary = primaryActionFor(order.status, order.deliveryType);
   const hasFlags = order.locationPending || order.manualReview || order.notificationIssue;
+
+  const terminal = isTerminalStatus(order.status);
+  const minutes = elapsedMinutes(order.createdAt, nowMs);
+  const urgency = urgencyLevel(minutes, order.status);
+  const uMeta = urgencyMeta(urgency);
+  const showSignals = hasFlags || uMeta !== null;
 
   return (
     <div
@@ -50,12 +69,19 @@ function OrderCard({
         active
           ? 'border-zinc-400 bg-zinc-50 dark:border-zinc-500 dark:bg-zinc-800/60'
           : 'border-black/[0.07] bg-white dark:border-white/10 dark:bg-zinc-900'
-      }`}
+      } ${accentClass(urgency, isNew)} ${isNew ? 'ring-1 ring-green-500/40' : ''}`}
     >
-      {/* Superior: número + estado */}
+      {/* Superior: número (+ "Nuevo") + estado */}
       <div className="flex items-start justify-between gap-3">
-        <p className="font-semibold tracking-tight text-zinc-900 tabular-nums dark:text-zinc-50">{order.orderNumber}</p>
-        <StatusBadge status={order.status} />
+        <div className="flex min-w-0 items-center gap-2">
+          <p className="font-semibold tracking-tight text-zinc-900 tabular-nums dark:text-zinc-50">{order.orderNumber}</p>
+          {isNew && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-green-600 px-1.5 py-0.5 text-[11px] font-semibold text-white">
+              <span aria-hidden>●</span> Nuevo
+            </span>
+          )}
+        </div>
+        <StatusBadge status={order.status} deliveryType={order.deliveryType} />
       </div>
 
       {/* Centro: cliente + meta */}
@@ -63,15 +89,28 @@ function OrderCard({
         {formatCustomerName(order.customerName) ?? 'Sin nombre'}
       </p>
       <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-zinc-500">
-        <span className="tabular-nums">{formatTime(order.createdAt)}</span>
+        {terminal ? (
+          <span className="tabular-nums">{formatTime(order.createdAt)}</span>
+        ) : (
+          <span className="font-medium text-zinc-600 tabular-nums dark:text-zinc-300" title={`Creado ${formatTime(order.createdAt)}`}>
+            {waitingLabel(minutes)}
+          </span>
+        )}
         <span aria-hidden>·</span>
         <span>{deliveryTypeLabel(order.deliveryType)}</span>
         <span aria-hidden>·</span>
         <span>{order.itemCount} {order.itemCount === 1 ? 'producto' : 'productos'}</span>
+        {!terminal && (
+          <>
+            <span aria-hidden>·</span>
+            <span className="tabular-nums text-zinc-400">{formatTime(order.createdAt)}</span>
+          </>
+        )}
       </div>
 
-      {hasFlags && (
+      {showSignals && (
         <div className="mt-2 flex flex-wrap gap-1.5">
+          {uMeta && <Flag tone={uMeta.tone}>{uMeta.icon} {uMeta.label}</Flag>}
           {order.locationPending && <Flag tone="amber">📍 Ubicación pendiente</Flag>}
           {order.manualReview && <Flag tone="red">⚠ Revisión manual</Flag>}
           {order.notificationIssue && <Flag tone="amber">✉ Problema de notificación</Flag>}
@@ -123,6 +162,8 @@ export function OrderList({
   error,
   activeOrder,
   busyOrder,
+  newOrderNumbers,
+  nowMs,
   onSelect,
   onQuickAction,
   hasMore,
@@ -134,6 +175,10 @@ export function OrderList({
   error: boolean;
   activeOrder: string | null;
   busyOrder: string | null;
+  /** Números de pedido marcados como "Nuevo" (detección por polling en cliente). */
+  newOrderNumbers: ReadonlySet<string>;
+  /** Reloj compartido del dashboard: alimenta tiempo de espera y urgencia. */
+  nowMs: number;
   onSelect: (orderNumber: string) => void;
   onQuickAction: (orderNumber: string, to: OrderStatus) => void;
   hasMore: boolean;
@@ -171,6 +216,8 @@ export function OrderList({
           order={o}
           active={activeOrder === o.orderNumber}
           busy={busyOrder === o.orderNumber}
+          isNew={newOrderNumbers.has(o.orderNumber)}
+          nowMs={nowMs}
           onSelect={() => onSelect(o.orderNumber)}
           onQuickAction={(to) => onQuickAction(o.orderNumber, to)}
         />

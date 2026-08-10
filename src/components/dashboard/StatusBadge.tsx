@@ -1,5 +1,5 @@
-import type { OrderStatus } from '@/types';
-import { STATUS_META, type StatusTone } from '@/lib/dashboard/status';
+import type { OrderStatus, DeliveryType } from '@/types';
+import { operationalStatusMeta, type StatusTone } from '@/lib/dashboard/status';
 
 const TONE: Record<StatusTone, string> = {
   gray: 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300',
@@ -17,11 +17,13 @@ const DOT: Record<StatusTone, string> = {
 };
 
 /**
- * Badge de estado. La informacion NUNCA se comunica solo con color: siempre
- * lleva la etiqueta de texto (ademas del punto), para accesibilidad.
+ * Badge de estado OPERATIVO (Fase 6C). Muestra el lenguaje del encargado (no el
+ * estado técnico interno), derivado del estado + tipo de entrega. La informacion
+ * NUNCA se comunica solo con color: siempre lleva la etiqueta de texto (ademas
+ * del punto), para accesibilidad.
  */
-export function StatusBadge({ status }: { status: OrderStatus }) {
-  const meta = STATUS_META[status] ?? { label: status, tone: 'gray' as StatusTone };
+export function StatusBadge({ status, deliveryType }: { status: OrderStatus; deliveryType: DeliveryType }) {
+  const meta = operationalStatusMeta(status, deliveryType);
   return (
     <span
       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${TONE[meta.tone]}`}

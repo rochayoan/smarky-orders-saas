@@ -97,11 +97,12 @@ describe('presentación 6A.2', () => {
     expect(list).toContain('No encontramos pedidos');
   });
 
-  it('las tarjetas de resumen conservan las 5 categorías reales', () => {
+  it('las tarjetas de resumen usan el lenguaje operativo 6C (sin "Confirmados")', () => {
     const cards = componentSrc('SummaryCards.tsx');
-    for (const label of ['Pedidos de hoy', 'Pendientes', 'En preparación', 'Listos', 'Completados']) {
+    for (const label of ['Pedidos de hoy', 'En preparación', 'En camino / Listos', 'Entregados']) {
       expect(cards).toContain(label);
     }
+    expect(cards).not.toContain('Confirmados');
   });
 
   it('los nombres de cliente se normalizan visualmente en lista y detalle', () => {
@@ -132,9 +133,9 @@ describe('microajustes 6A.3', () => {
     expect(cards).toContain('stroke="currentColor"');
     expect(cards).toContain('aria-hidden="true"');
     expect(cards).toContain('focusable="false"');
-    // Se conservan la barra de color y las 5 categorías reales.
+    // Se conserva la barra de color y las etapas operativas.
     expect(cards).toMatch(/absolute inset-y-0 left-0 w-1/);
-    for (const label of ['Pedidos de hoy', 'Pendientes', 'En preparación', 'Listos', 'Completados']) {
+    for (const label of ['Pedidos de hoy', 'En preparación', 'En camino / Listos', 'Entregados']) {
       expect(cards).toContain(label);
     }
   });

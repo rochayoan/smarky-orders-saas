@@ -23,7 +23,8 @@ import { isValidTransition, isTerminalStatus } from './status';
 import { dateBounds, type OrderFilters } from './filters';
 
 export interface ListSpec {
-  status: OrderStatus | null;
+  /** Conjunto de estados internos a incluir (`null` = todos). Se aplica con `.in`. */
+  statuses: OrderStatus[] | null;
   deliveryType: DeliveryType | null;
   since: string | null;
   until: string | null;
@@ -90,7 +91,7 @@ export function createOrdersRepository(source: OrdersDataSource): OrdersReposito
 
       // Se pide limit+1 para saber si hay mas sin descargar toda la tabla.
       const spec: ListSpec = {
-        status: filters.status,
+        statuses: filters.statuses,
         deliveryType: filters.deliveryType,
         since: listBounds.since,
         until: listBounds.until,

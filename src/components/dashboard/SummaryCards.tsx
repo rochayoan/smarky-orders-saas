@@ -14,7 +14,6 @@ const ICON_PATHS: Record<IconKey, ReactNode> = {
       d="M8.25 6.75h12M8.25 12h12M8.25 17.25h12M3.75 6.75h.008v.008H3.75V6.75Zm0 5.25h.008v.008H3.75V12Zm0 5.25h.008v.008H3.75v-.008Z"
     />
   ),
-  pending: <path strokeLinecap="round" strokeLinejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />,
   preparing: (
     <path
       strokeLinecap="round"
@@ -22,7 +21,7 @@ const ICON_PATHS: Record<IconKey, ReactNode> = {
       d="M15.362 5.214A8.252 8.252 0 0 1 12 21 8.25 8.25 0 0 1 6.038 7.048 8.287 8.287 0 0 0 9 9.6a8.983 8.983 0 0 1 3.362-6.867 8.21 8.21 0 0 0 3 2.48Z"
     />
   ),
-  ready: <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />,
+  ready: <path strokeLinecap="round" strokeLinejoin="round" d="M8.25 18.75a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m3 0h6m-9 0H3.375a1.125 1.125 0 0 1-1.125-1.125V14.25m17.25 4.5a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m3 0h1.125c.621 0 1.129-.504 1.09-1.124a17.902 17.902 0 0 0-3.213-9.193 2.056 2.056 0 0 0-1.58-.86H14.25M16.5 18.75h-6.75M3 6.75h11.25c.621 0 1.125.504 1.125 1.125v10.5m0-14.25v14.25" />,
   completed: (
     <path
       strokeLinecap="round"
@@ -48,17 +47,18 @@ function CardIcon({ name }: { name: IconKey }) {
   );
 }
 
+// Lenguaje operativo 6C: cuatro etapas que el encargado realmente gestiona,
+// derivadas de los estados internos en `summarize` (sin jerga técnica).
 const CARDS: Array<{ key: IconKey; label: string; num: string; bar: string }> = [
   { key: 'today', label: 'Pedidos de hoy', num: 'text-zinc-900 dark:text-zinc-50', bar: 'bg-zinc-400 dark:bg-zinc-500' },
-  { key: 'pending', label: 'Pendientes', num: 'text-blue-600 dark:text-blue-400', bar: 'bg-blue-500' },
   { key: 'preparing', label: 'En preparación', num: 'text-indigo-600 dark:text-indigo-400', bar: 'bg-indigo-500' },
-  { key: 'ready', label: 'Listos', num: 'text-teal-600 dark:text-teal-400', bar: 'bg-teal-500' },
-  { key: 'completed', label: 'Completados', num: 'text-green-600 dark:text-green-400', bar: 'bg-green-500' },
+  { key: 'ready', label: 'En camino / Listos', num: 'text-purple-600 dark:text-purple-400', bar: 'bg-purple-500' },
+  { key: 'completed', label: 'Entregados', num: 'text-green-600 dark:text-green-400', bar: 'bg-green-500' },
 ];
 
 export function SummaryCards({ summary, loading }: { summary: OrderSummary | null; loading?: boolean }) {
   return (
-    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
       {CARDS.map((c) => (
         <div
           key={c.key}
