@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useId } from 'react';
-import type { DeliveryType } from '@/types';
+import type { DeliveryType, PaymentMethod } from '@/types';
 import type { CartSummary } from '@/lib/cart/cart';
 // Solo presentación de totales: `Bs 45,00`. No altera campos, validaciones ni el
 // cálculo server-side (la autoridad de precio sigue en el servidor).
@@ -53,6 +53,7 @@ export function CheckoutPanel({
   const nameId = useId();
   const notesId = useId();
   const deliveryId = useId();
+  const paymentId = useId();
 
   useEffect(() => {
     if (!open) return;
@@ -178,6 +179,44 @@ export function CheckoutPanel({
             {errors.delivery_type ? (
               <p id={`${deliveryId}-error`} role="alert" className="mt-1.5 text-sm text-red-600">
                 {errors.delivery_type}
+              </p>
+            ) : null}
+          </div>
+
+          {/* Método de pago (6D.1) */}
+          <div>
+            <span id={paymentId} className="block text-sm font-semibold text-zinc-900">
+              Método de pago <span className="text-red-600">*</span>
+            </span>
+            <div
+              role="radiogroup"
+              aria-labelledby={paymentId}
+              aria-invalid={errors.payment_method ? true : undefined}
+              aria-describedby={errors.payment_method ? `${paymentId}-error` : undefined}
+              className="mt-1.5 grid grid-cols-2 gap-2"
+            >
+              <PaymentOption
+                label="QR"
+                hint="Escanea y paga"
+                icon="📱"
+                value="qr"
+                active={fields.payment_method === 'qr'}
+                disabled={frozen}
+                onSelect={() => onChange('payment_method', 'qr')}
+              />
+              <PaymentOption
+                label="Efectivo"
+                hint="Pagas al recibir"
+                icon="💵"
+                value="cash"
+                active={fields.payment_method === 'cash'}
+                disabled={frozen}
+                onSelect={() => onChange('payment_method', 'cash')}
+              />
+            </div>
+            {errors.payment_method ? (
+              <p id={`${paymentId}-error`} role="alert" className="mt-1.5 text-sm text-red-600">
+                {errors.payment_method}
               </p>
             ) : null}
           </div>
@@ -359,6 +398,47 @@ function DeliveryOption({
   hint: string;
   icon: string;
   value: DeliveryType;
+  active: boolean;
+  disabled: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      data-value={value}
+      onClick={onSelect}
+      disabled={disabled}
+      className={`flex flex-col items-center gap-0.5 rounded-xl border px-3 py-3 transition-colors disabled:opacity-50 ${
+        active
+          ? 'border-lafija-green-dark bg-lafija-green-dark text-white'
+          : 'border-zinc-200 bg-white text-zinc-700'
+      }`}
+    >
+      <span className="text-xl leading-none" aria-hidden>
+        {icon}
+      </span>
+      <span className="text-sm font-semibold">{label}</span>
+      <span className={`text-xs ${active ? 'text-white/70' : 'text-zinc-400'}`}>{hint}</span>
+    </button>
+  );
+}
+
+/** Opción del selector de pago (6D.1). Mismo diseño que la de entrega. */
+function PaymentOption({
+  label,
+  hint,
+  icon,
+  value,
+  active,
+  disabled,
+  onSelect,
+}: {
+  label: string;
+  hint: string;
+  icon: string;
+  value: PaymentMethod;
   active: boolean;
   disabled: boolean;
   onSelect: () => void;

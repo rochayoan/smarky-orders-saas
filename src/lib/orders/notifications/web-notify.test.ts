@@ -32,6 +32,7 @@ function order(overrides: Partial<LoadedOrder> = {}): LoadedOrder {
     subtotal_amount: 90,
     delivery_amount: 0,
     total_amount: 90,
+    payment_method: 'cash',
     phone_number_id: PNID,
     location_request_message_id: null,
     items: [{ product_name_snapshot: 'La Fija', quantity: 2, subtotal: 80 }],
@@ -55,6 +56,7 @@ function harness(options: {
   loaded?: LoadedOrder | null;
   claims?: Partial<Record<NotificationType, ClaimResult>>;
   sendText?: SendResult;
+  sendImage?: SendResult;
   sendLocation?: SendResult;
   markConfirmationSent?: boolean;
   markLocationSent?: boolean;
@@ -62,6 +64,7 @@ function harness(options: {
   initializeThrows?: boolean;
   claimThrows?: boolean;
   sendTextThrows?: boolean;
+  sendImageThrows?: boolean;
   sendLocationThrows?: boolean;
   markFailedThrows?: boolean;
   markConfirmationSentThrows?: boolean;
@@ -70,6 +73,7 @@ function harness(options: {
   const log: string[] = [];
   const claimed: NotificationType[] = [];
   const sentTexts: string[] = [];
+  const sentImages: Array<{ imageUrl: string; caption: string }> = [];
   const locationOrderNumbers: string[] = [];
   const markConfirmationCalls: MarkCall[] = [];
   const markLocationCalls: MarkCall[] = [];
@@ -120,6 +124,12 @@ function harness(options: {
       if (options.sendTextThrows) throw new Error(SECRET_MESSAGE);
       return options.sendText ?? { ok: true, wamid: 'wamid.CONF' };
     },
+    async sendImage(_phone, imageUrl, caption) {
+      log.push('sendImage');
+      sentImages.push({ imageUrl, caption });
+      if (options.sendImageThrows) throw new Error(SECRET_MESSAGE);
+      return options.sendImage ?? { ok: true, wamid: 'wamid.CONF' };
+    },
     async sendLocationRequest(_phone, _phoneNumberId, orderNumber) {
       log.push('sendLocationRequest');
       locationOrderNumbers.push(orderNumber);
@@ -134,6 +144,7 @@ function harness(options: {
     log,
     claimed,
     sentTexts,
+    sentImages,
     locationOrderNumbers,
     markConfirmationCalls,
     markLocationCalls,
@@ -226,6 +237,93 @@ describe('dispatch — pickup', () => {
     expect(h.claimed).toEqual(['confirmation']);
     expect(h.log).not.toContain('sendLocationRequest');
     expect(h.log).not.toContain('claim:location_request');
+  });
+});
+
+describe('6D.1 — confirmación según método de pago', () => {
+  it('cash: confirmación por TEXTO (comportamiento actual, sin imagen)', async () => {
+    const h = harness({ loaded: order({ delivery_type: 'pickup', status: 'confirmed', payment_method: 'cash' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('sent');
+    expect(h.log).toContain('sendText');
+    expect(h.log).not.toContain('sendImage');
+    expect(h.sentImages).toHaveLength(0);
+  });
+
+  it('NULL (histórico / WhatsApp Flow): confirmación por TEXTO, NUNCA imagen', async () => {
+    const h = harness({ loaded: order({ delivery_type: 'pickup', status: 'confirmed', payment_method: null }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('sent');
+    expect(h.log).toContain('sendText');
+    expect(h.log).not.toContain('sendImage');
+  });
+
+  it('qr: confirmación como IMAGEN del QR con caption que incluye el pedido', async () => {
+    const h = harness({ loaded: order({ delivery_type: 'pickup', status: 'confirmed', payment_method: 'qr' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('sent');
+    expect(h.log).toContain('sendImage');
+    expect(h.log).not.toContain('sendText'); // un solo mensaje, no texto aparte
+    expect(h.sentImages).toHaveLength(1);
+    const img = h.sentImages[0];
+    expect(img.imageUrl).toBe('https://la-fija-orders.vercel.app/payment/qr.webp');
+    // El caption lleva el número de pedido (clave de reconciliación) y la indicación de pago.
+    expect(img.caption).toContain('ORD-000042');
+    expect(img.caption).toContain('QR');
+  });
+
+  it('delivery + qr: imagen QR marcada sent → location_request continúa igual', async () => {
+    const h = harness({ loaded: order({ delivery_type: 'delivery', status: 'awaiting_location', payment_method: 'qr' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res).toEqual({
+      ok: true,
+      orderId: ORDER_ID,
+      confirmation: 'sent',
+      locationRequest: 'sent',
+    });
+    // La confirmación es imagen, pero el flujo de ubicación es idéntico.
+    expect(h.log).toEqual([
+      'loadOrder',
+      'claim:confirmation',
+      'sendImage',
+      'markConfirmationSent',
+      'claim:location_request',
+      'sendLocationRequest',
+      'markLocationSent',
+    ]);
+    expect(h.sentImages).toHaveLength(1);
+  });
+
+  it('qr: un fallo de envío de la imagen NO se marca enviada y no se duplica', async () => {
+    const h = harness({
+      loaded: order({ delivery_type: 'pickup', status: 'confirmed', payment_method: 'qr' }),
+      // network_error es AMBIGUO → pending_reconciliation (nunca se reenvía a ciegas).
+      sendImage: { ok: false, error: 'network_error' },
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).not.toBe('sent');
+    expect(res.confirmation).not.toBe('already_sent');
+    expect(h.log).toContain('sendImage');
+    expect(h.log).toContain('markFailed'); // el intento se registra (misma infra de reintento)
+    expect(h.log).not.toContain('markConfirmationSent'); // no se marca enviada si falló
+    expect(h.sentImages).toHaveLength(1); // un solo intento, sin duplicado
+  });
+
+  it('qr: si la confirmación ya estaba enviada, NO se reenvía la imagen (idempotencia)', async () => {
+    const h = harness({
+      loaded: order({ delivery_type: 'pickup', status: 'confirmed', payment_method: 'qr' }),
+      claims: { confirmation: { claimed: false, status: 'sent' } },
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('already_sent');
+    expect(h.log).not.toContain('sendImage');
+    expect(h.sentImages).toHaveLength(0);
   });
 });
 

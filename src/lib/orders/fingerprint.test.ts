@@ -5,6 +5,7 @@ function input(overrides: Partial<CheckoutFingerprintInput> = {}): CheckoutFinge
   return {
     customer_name: 'Juan García',
     delivery_type: 'delivery',
+    payment_method: 'cash',
     notes: 'Sin cebolla',
     items: [
       { code: 'la_fija', quantity: 1 },
@@ -133,5 +134,19 @@ describe('calculateCheckoutFingerprint', () => {
     expect(calculateCheckoutFingerprint(input({ notes: null }))).not.toBe(
       calculateCheckoutFingerprint(input({ notes: 'Sin cebolla' })),
     );
+  });
+
+  describe('método de pago (6D.1)', () => {
+    it('el mismo carrito con el mismo método produce la MISMA huella (reintento legítimo)', () => {
+      expect(calculateCheckoutFingerprint(input({ payment_method: 'qr' }))).toBe(
+        calculateCheckoutFingerprint(input({ payment_method: 'qr' })),
+      );
+    });
+
+    it('cambiar de efectivo a QR cambia la huella (intención de checkout distinta)', () => {
+      expect(calculateCheckoutFingerprint(input({ payment_method: 'cash' }))).not.toBe(
+        calculateCheckoutFingerprint(input({ payment_method: 'qr' })),
+      );
+    });
   });
 });

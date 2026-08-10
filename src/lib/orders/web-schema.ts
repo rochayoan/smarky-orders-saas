@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DELIVERY_TYPES } from '@/types';
+import { DELIVERY_TYPES, PAYMENT_METHODS } from '@/types';
 import {
   MAX_CART_LINES,
   MAX_CUSTOMER_NAME_LENGTH,
@@ -61,6 +61,11 @@ export const createWebOrderSchema = z.strictObject({
 
   delivery_type: z.enum(DELIVERY_TYPES, {
     error: 'El tipo de entrega debe ser delivery o pickup.',
+  }),
+
+  /** Método de pago (Fase 6D.1). Obligatorio para pedidos web: 'cash' | 'qr'. */
+  payment_method: z.enum(PAYMENT_METHODS, {
+    error: 'El método de pago debe ser efectivo o QR.',
   }),
 
   /** Opcional. Se recorta y las notas vacías se normalizan a `null`. */

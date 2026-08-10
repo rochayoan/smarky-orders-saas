@@ -5,6 +5,7 @@ import type { OrderStatus } from '@/types';
 import { StatusBadge } from './StatusBadge';
 import { primaryActionFor, isTerminalStatus } from '@/lib/dashboard/status';
 import { elapsedMinutes, waitingLabel, urgencyLevel, urgencyMeta } from '@/lib/dashboard/urgency';
+import { paymentMethodMeta } from '@/lib/dashboard/payment';
 import { formatMoney, formatTime, deliveryTypeLabel, formatCustomerName } from '@/lib/dashboard/format';
 
 function Flag({ tone, children }: { tone: 'amber' | 'red'; children: React.ReactNode }) {
@@ -51,6 +52,7 @@ function OrderCard({
   const minutes = elapsedMinutes(order.createdAt, nowMs);
   const urgency = urgencyLevel(minutes, order.status);
   const uMeta = urgencyMeta(urgency);
+  const payment = paymentMethodMeta(order.paymentMethod);
   const showSignals = hasFlags || uMeta !== null;
 
   return (
@@ -104,6 +106,14 @@ function OrderCard({
           <>
             <span aria-hidden>·</span>
             <span className="tabular-nums text-zinc-400">{formatTime(order.createdAt)}</span>
+          </>
+        )}
+        {payment && (
+          <>
+            <span aria-hidden>·</span>
+            <span className="inline-flex items-center gap-1 rounded bg-black/[0.04] px-1.5 py-0.5 font-medium text-zinc-600 dark:bg-white/[0.06] dark:text-zinc-300">
+              <span aria-hidden>{payment.icon}</span> {payment.label}
+            </span>
           </>
         )}
       </div>

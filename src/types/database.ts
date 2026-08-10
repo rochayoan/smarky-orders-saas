@@ -14,6 +14,14 @@ export type MenuCategory = (typeof MENU_CATEGORIES)[number];
 export const DELIVERY_TYPES = ['delivery', 'pickup'] as const;
 export type DeliveryType = (typeof DELIVERY_TYPES)[number];
 
+/**
+ * Método de pago manual (Fase 6D.1). En base es nullable SIN default: los
+ * pedidos históricos y los del WhatsApp Flow quedan `NULL` ("pago no
+ * registrado"). Solo los pedidos creados desde /menu guardan 'cash' | 'qr'.
+ */
+export const PAYMENT_METHODS = ['cash', 'qr'] as const;
+export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+
 export const ORDER_STATUSES = [
   'draft',
   'awaiting_location',

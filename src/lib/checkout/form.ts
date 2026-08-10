@@ -1,4 +1,4 @@
-import type { DeliveryType } from '@/types';
+import type { DeliveryType, PaymentMethod } from '@/types';
 import {
   MAX_CART_LINES,
   MAX_CUSTOMER_NAME_LENGTH,
@@ -23,6 +23,8 @@ import {
 export interface CheckoutFormFields {
   customer_name: string;
   delivery_type: DeliveryType | null;
+  /** Método de pago (Fase 6D.1). `null` mientras el usuario no elige. */
+  payment_method: PaymentMethod | null;
   notes: string;
 }
 
@@ -36,6 +38,7 @@ export interface CheckoutItem {
 export interface CheckoutFormErrors {
   customer_name?: string;
   delivery_type?: string;
+  payment_method?: string;
   notes?: string;
   items?: string;
 }
@@ -44,6 +47,7 @@ export interface CheckoutFormErrors {
 export interface NormalizedCheckout {
   customer_name: string;
   delivery_type: DeliveryType;
+  payment_method: PaymentMethod;
   notes: string | null;
   items: CheckoutItem[];
 }
@@ -56,6 +60,7 @@ export type CheckoutFormResult =
 export const EMPTY_FORM_FIELDS: CheckoutFormFields = {
   customer_name: '',
   delivery_type: null,
+  payment_method: null,
   notes: '',
 };
 
@@ -68,6 +73,10 @@ export function normalizeNotes(notes: string | null | undefined): string | null 
 
 function isValidDeliveryType(value: unknown): value is DeliveryType {
   return value === 'delivery' || value === 'pickup';
+}
+
+function isValidPaymentMethod(value: unknown): value is PaymentMethod {
+  return value === 'cash' || value === 'qr';
 }
 
 /**
@@ -93,6 +102,11 @@ export function validateCheckoutForm(
   // ── Tipo de entrega ──────────────────────────────────────────────────────
   if (!isValidDeliveryType(fields.delivery_type)) {
     errors.delivery_type = 'Elige cómo quieres recibir tu pedido.';
+  }
+
+  // ── Método de pago (6D.1) ─────────────────────────────────────────────────
+  if (!isValidPaymentMethod(fields.payment_method)) {
+    errors.payment_method = 'Elige cómo quieres pagar.';
   }
 
   // ── Notas ────────────────────────────────────────────────────────────────
@@ -134,6 +148,7 @@ export function validateCheckoutForm(
       customer_name: customerName,
       // Ya validado arriba; el cast es seguro dentro de esta rama.
       delivery_type: fields.delivery_type as DeliveryType,
+      payment_method: fields.payment_method as PaymentMethod,
       notes,
       items: normalizedItems,
     },

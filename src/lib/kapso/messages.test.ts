@@ -1,9 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
+  buildImagePayload,
   buildLocationRequestPayload,
   buildTextPayload,
   buildWebLocationRequestBodyText,
   LOCATION_REQUEST_BODY_TEXT,
+  PAYMENT_QR_URL,
 } from './messages';
 
 const WEB_LOCATION_REQUEST_BODY_TEXT = buildWebLocationRequestBodyText('ORD-000042');
@@ -112,5 +114,27 @@ describe('buildWebLocationRequestBodyText', () => {
     expect(flow.interactive.body.text).toBe(LOCATION_REQUEST_BODY_TEXT);
     expect(flow.interactive.body.text).not.toContain('Pedido');
     expect(flow.interactive.body.text).not.toContain('ORD-');
+  });
+});
+
+describe('buildImagePayload (6D.1)', () => {
+  it('construye un payload de imagen por enlace con caption', () => {
+    const payload = buildImagePayload('59170000001', PAYMENT_QR_URL, 'Pedido ORD-000042: paga con QR');
+    expect(payload).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '59170000001',
+      type: 'image',
+      image: { link: PAYMENT_QR_URL, caption: 'Pedido ORD-000042: paga con QR' },
+    });
+  });
+
+  it('lanza si la URL o el caption están vacíos', () => {
+    expect(() => buildImagePayload('59170000001', '', 'x')).toThrow();
+    expect(() => buildImagePayload('59170000001', PAYMENT_QR_URL, '  ')).toThrow();
+  });
+
+  it('PAYMENT_QR_URL es la URL pública https del QR fijo', () => {
+    expect(PAYMENT_QR_URL).toBe('https://la-fija-orders.vercel.app/payment/qr.webp');
   });
 });

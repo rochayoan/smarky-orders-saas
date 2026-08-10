@@ -6,6 +6,7 @@ function body(overrides: Record<string, unknown> = {}): Record<string, unknown> 
     session_token: 'token-opaco-base64url',
     customer_name: 'Juan García',
     delivery_type: 'delivery',
+    payment_method: 'cash',
     notes: 'Sin cebolla',
     items: [{ code: 'la_fija', quantity: 1 }],
     ...overrides,
@@ -245,6 +246,26 @@ describe('createWebOrderSchema', () => {
 
     it('rechaza un string', () => {
       expect(createWebOrderSchema.safeParse('la_fija').success).toBe(false);
+    });
+  });
+
+  describe('payment_method (6D.1)', () => {
+    it('acepta cash y qr', () => {
+      const cash = createWebOrderSchema.safeParse(body({ payment_method: 'cash' }));
+      expect(cash.success).toBe(true);
+      if (cash.success) expect(cash.data.payment_method).toBe('cash');
+      const qr = createWebOrderSchema.safeParse(body({ payment_method: 'qr' }));
+      expect(qr.success).toBe(true);
+      if (qr.success) expect(qr.data.payment_method).toBe('qr');
+    });
+
+    it('rechaza un método inválido', () => {
+      expect(createWebOrderSchema.safeParse(body({ payment_method: 'card' })).success).toBe(false);
+      expect(createWebOrderSchema.safeParse(body({ payment_method: 'CASH' })).success).toBe(false);
+    });
+
+    it('rechaza un body SIN método de pago (obligatorio en web)', () => {
+      expect(createWebOrderSchema.safeParse(body({ payment_method: undefined })).success).toBe(false);
     });
   });
 });

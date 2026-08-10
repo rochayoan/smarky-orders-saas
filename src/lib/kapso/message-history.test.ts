@@ -55,6 +55,30 @@ function textMessage(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * Forma representativa de una confirmación-QR saliente (6D.1): mensaje de imagen
+ * cuyo caption lleva el texto de confirmación (con el número de pedido).
+ */
+function imageConfirmationMessage(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'wamid.IMG_1',
+    timestamp: '2026-07-21T14:01:00.000Z',
+    type: 'image',
+    to: '59170000001',
+    image: {
+      link: 'https://la-fija-orders.vercel.app/payment/qr.webp',
+      caption: '📦 ¡Recibí tu pedido ORD-000006!\nTotal: Bs. 90\n\n💳 Escanea este QR para pagar tu pedido.',
+    },
+    kapso: {
+      direction: 'outbound',
+      status: 'sent',
+      processing_status: 'processed',
+      whatsapp_conversation_id: 'conv-1',
+    },
+    ...overrides,
+  };
+}
+
 /** Forma representativa de un location_request_message saliente. */
 function locationMessage(overrides: Record<string, unknown> = {}) {
   return {
@@ -448,6 +472,40 @@ describe('normalizeOutboundMessage', () => {
       interactive: { type: 'cta_url' },
     });
     expect(otherInteractive?.type).toBe('unknown');
+  });
+
+  describe('6D.1 — confirmación como imagen del QR (reconciliación robusta)', () => {
+    it('imagen con caption que lleva el número de pedido → confirmation + orderNumber', () => {
+      const n = normalizeOutboundMessage(imageConfirmationMessage());
+      expect(n?.type).toBe('confirmation');
+      expect(n?.orderNumber).toBe('ORD-000006');
+      expect(n?.recipient).toBe('59170000001');
+    });
+
+    it('imagen SIN número de pedido en el caption → NO es confirmación (unknown)', () => {
+      const n = normalizeOutboundMessage(
+        imageConfirmationMessage({ image: { link: 'x', caption: 'Escanea este QR para pagar.' } }),
+      );
+      expect(n?.type).toBe('unknown');
+      expect(n?.orderNumber).toBeNull();
+    });
+
+    it('imagen SIN caption alguno → unknown (no es un "image = confirmation" ciego)', () => {
+      const n = normalizeOutboundMessage(
+        imageConfirmationMessage({ image: { link: 'x' } }),
+      );
+      expect(n?.type).toBe('unknown');
+      expect(n?.orderNumber).toBeNull();
+    });
+
+    it('el matcher extrae el order_number del caption para emparejar el saliente', () => {
+      // Un caption con OTRO pedido produce OTRO orderNumber (no matchearía el actual).
+      const n = normalizeOutboundMessage(
+        imageConfirmationMessage({ image: { link: 'x', caption: '📦 ¡Recibí tu pedido ORD-999999!' } }),
+      );
+      expect(n?.type).toBe('confirmation');
+      expect(n?.orderNumber).toBe('ORD-999999');
+    });
   });
 
   it('rechaza formas sin id', () => {

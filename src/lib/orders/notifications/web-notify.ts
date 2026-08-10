@@ -1,5 +1,6 @@
-import type { DeliveryType, OrderStatus } from '@/types';
-import { buildConfirmationText, type NotifyItem } from './notify-text';
+import type { DeliveryType, OrderStatus, PaymentMethod } from '@/types';
+import { PAYMENT_QR_URL } from '@/lib/kapso/messages';
+import { buildConfirmationText, buildQrPaymentCaption, type NotifyItem } from './notify-text';
 import { classifySendFailure } from './retry-policy';
 import { isAmbiguousError, type RecoveryStatus } from './recovery-state';
 
@@ -50,6 +51,12 @@ export interface LoadedOrder {
   subtotal_amount: number;
   delivery_amount: number;
   total_amount: number;
+  /**
+   * Método de pago (6D.1). `'qr'` → la confirmación se envía como imagen del QR
+   * con caption; cualquier otro valor (incluido `null` en históricos y pedidos
+   * del WhatsApp Flow) → confirmación de texto, exactamente como antes.
+   */
+  payment_method: PaymentMethod | null;
   /** Proviene de menu_sessions vía orders.menu_session_id. */
   phone_number_id: string;
   location_request_message_id: string | null;
@@ -86,6 +93,17 @@ export interface NotificationStore {
  */
 export interface NotificationSender {
   sendText(phone: string, text: string, phoneNumberId: string): Promise<SendResult>;
+  /**
+   * Envía una imagen por enlace con caption (6D.1: confirmación con QR). Devuelve
+   * el MISMO `SendResult` que el resto de envíos, de modo que claim/mark/reconcile
+   * no dependen del tipo físico del mensaje, solo del wamid/resultado.
+   */
+  sendImage(
+    phone: string,
+    imageUrl: string,
+    caption: string,
+    phoneNumberId: string,
+  ): Promise<SendResult>;
   sendLocationRequest(
     phone: string,
     phoneNumberId: string,
@@ -318,8 +336,18 @@ async function processConfirmation(
   // Claim no concedido: el sender NO se invoca → no cuenta como intento.
   if (!claim.claimed) return { outcome: confirmationFromDeniedClaim(claim), sendAttempted: false };
 
+  // 6D.1: si el pago es por QR, la confirmación es la imagen del QR con el texto
+  // de confirmación como caption (un solo mensaje). Cualquier otro método
+  // —incluido NULL (históricos / WhatsApp Flow)— conserva el texto de siempre.
   const sent = await safeSend(() =>
-    sender.sendText(order.customer_phone, text, order.phone_number_id),
+    order.payment_method === 'qr'
+      ? sender.sendImage(
+          order.customer_phone,
+          PAYMENT_QR_URL,
+          buildQrPaymentCaption(text),
+          order.phone_number_id,
+        )
+      : sender.sendText(order.customer_phone, text, order.phone_number_id),
   );
   if (!sent.ok) {
     // La RPC decide el estado real (ambiguo -> pending_reconciliation); el

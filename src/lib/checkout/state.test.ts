@@ -24,6 +24,7 @@ import type { CheckoutOrder } from './client';
 const SNAPSHOT: NormalizedCheckout = {
   customer_name: 'Juan García',
   delivery_type: 'delivery',
+  payment_method: 'cash',
   notes: 'Sin cebolla',
   items: [{ code: 'la_fija', quantity: 1 }],
 };
@@ -31,6 +32,7 @@ const SNAPSHOT: NormalizedCheckout = {
 const OTHER_SNAPSHOT: NormalizedCheckout = {
   customer_name: 'Ana Rojas',
   delivery_type: 'pickup',
+  payment_method: 'qr',
   notes: null,
   items: [{ code: 'gaseosa_2l', quantity: 3 }],
 };
@@ -171,6 +173,7 @@ describe('envío y bloqueo del doble toque', () => {
       'delivery_type',
       'items',
       'notes',
+      'payment_method',
     ]);
     expect(JSON.stringify(state.snapshot)).not.toContain('session_token');
   });

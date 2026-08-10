@@ -3,7 +3,7 @@ import { log } from '@/lib/log';
 import type { DispatchResult } from '@/lib/orders/notifications/web-notify';
 import { calculateCheckoutFingerprint } from './fingerprint';
 import { createWebOrderSchema } from './web-schema';
-import type { DeliveryType, OrderStatus } from '@/types';
+import type { DeliveryType, OrderStatus, PaymentMethod } from '@/types';
 
 /**
  * Orquestación del checkout web (Fase 5.2C) — sin dependencias server-only.
@@ -13,13 +13,13 @@ import type { DeliveryType, OrderStatus } from '@/types';
  * tocar la base de datos.
  *
  * Este módulo NO escribe en `orders` ni en `order_items`. Toda la escritura
- * ocurre dentro de `public.create_order_web`, que es la única responsable de:
+ * ocurre dentro de `public.create_order_web_v2`, que es la única responsable de:
  * leer el teléfono desde `menu_sessions`, validar productos activos, leer los
  * precios reales, calcular subtotal y total, crear el pedido y sus líneas,
  * y resolver idempotencia y concurrencia.
  */
 
-/** Fila que devuelve `public.create_order_web` como jsonb. */
+/** Fila que devuelve `public.create_order_web_v2` como jsonb. */
 export interface CreateOrderWebRow {
   order_id: string;
   order_number: string;
@@ -30,6 +30,8 @@ export interface CreateOrderWebRow {
   subtotal_amount: number;
   delivery_amount: number;
   total_amount: number;
+  /** La RPC lo exige ('cash' | 'qr') para pedidos web. */
+  payment_method: PaymentMethod;
   created_at: string;
   created: boolean;
 }
@@ -42,6 +44,8 @@ export interface CreateOrderWebParams {
   p_notes: string | null;
   p_items_json: Array<{ code: string; quantity: number }>;
   p_checkout_fingerprint: string;
+  /** Método de pago (6D.1). Obligatorio: 'cash' | 'qr'. */
+  p_payment_method: PaymentMethod;
 }
 
 /**
@@ -82,7 +86,7 @@ export interface WebCheckoutDeps {
    * Solo devuelve el id: el teléfono nunca sale del repositorio hacia la ruta.
    */
   findSessionIdByTokenHash(tokenHash: string): Promise<string | null>;
-  /** Invoca `public.create_order_web` con el cliente `service_role`. */
+  /** Invoca `public.create_order_web_v2` con el cliente `service_role`. */
   callCreateOrderWeb(params: CreateOrderWebParams): Promise<CreateOrderWebOutcome>;
 
   /**
@@ -226,6 +230,7 @@ export async function handleCreateWebOrder(
   const checkoutFingerprint = calculateCheckoutFingerprint({
     customer_name: body.customer_name,
     delivery_type: body.delivery_type,
+    payment_method: body.payment_method,
     notes: body.notes,
     items: body.items,
   });
@@ -240,6 +245,7 @@ export async function handleCreateWebOrder(
       p_notes: body.notes,
       p_items_json: body.items.map((item) => ({ code: item.code, quantity: item.quantity })),
       p_checkout_fingerprint: checkoutFingerprint,
+      p_payment_method: body.payment_method,
     });
   } catch (error) {
     log.error('store.orders.rpc_threw', {
@@ -258,6 +264,7 @@ export async function handleCreateWebOrder(
     order_id: row.order_id,
     order_number: row.order_number,
     delivery_type: row.delivery_type,
+    payment_method: row.payment_method,
     status: row.status,
     created: row.created,
     lines: body.items.length,

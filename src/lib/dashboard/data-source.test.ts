@@ -68,6 +68,9 @@ describe('data-source — draft excluido en la capa de lectura', () => {
     // No rompe orden ni paginación.
     expect(q.calls).toContainEqual(['order', 'created_at', { ascending: false }]);
     expect(q.calls).toContainEqual(['range', 0, 19]);
+    // 6D.1: la lectura incluye payment_method para el chip del dashboard.
+    const select = q.calls.find((c) => c[0] === 'select');
+    expect(String(select?.[1])).toContain('payment_method');
   });
 
   it('listOrders combina grupo (.in) + búsqueda (.or) + tipo (.eq) SIN dejar de excluir draft', async () => {

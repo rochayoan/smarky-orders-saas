@@ -4,7 +4,7 @@ import type { OrdersRepository, OrdersListResult } from './orders-repository';
 import type { OrderFilters } from './filters';
 
 const LIST: OrdersListResult = {
-  summary: { today: 0, pending: 0, preparing: 0, ready: 0, completed: 0 },
+  summary: { today: 0, preparing: 0, ready: 0, completed: 0 },
   orders: [],
   hasMore: false,
   limit: 20,

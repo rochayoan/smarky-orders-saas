@@ -21,7 +21,7 @@ import type {
 
 const ORDER_COLUMNS =
   'id,order_number,customer_name,customer_phone,delivery_type,status,' +
-  'subtotal_amount,delivery_amount,total_amount,currency,notes,' +
+  'subtotal_amount,delivery_amount,total_amount,currency,notes,payment_method,' +
   'delivery_address,delivery_location_name,delivery_latitude,delivery_longitude,' +
   'created_at,updated_at,confirmed_at';
 

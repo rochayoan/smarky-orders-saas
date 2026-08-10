@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { DeliveryType } from '@/types';
+import type { DeliveryType, PaymentMethod } from '@/types';
 
 /**
  * Huella canónica del checkout web — módulo puro.
@@ -22,6 +22,13 @@ import type { DeliveryType } from '@/types';
 export interface CheckoutFingerprintInput {
   customer_name: string;
   delivery_type: DeliveryType;
+  /**
+   * Método de pago (Fase 6D.1). Entra en la huella porque cambiar de efectivo a
+   * QR ES una intención de checkout distinta (cambia el mensaje y la forma de
+   * pagar): un reintento legítimo conserva el mismo método; cambiarlo sobre la
+   * misma sesión produce otra huella → P1003 (enlace ya usado).
+   */
+  payment_method: PaymentMethod;
   notes: string | null;
   items: ReadonlyArray<{ code: string; quantity: number }>;
 }
@@ -49,6 +56,7 @@ function canonicalize(input: CheckoutFingerprintInput): string {
   return JSON.stringify({
     customer_name: input.customer_name.trim(),
     delivery_type: input.delivery_type,
+    payment_method: input.payment_method,
     notes: notes === '' ? null : notes,
     items,
   });

@@ -82,6 +82,44 @@ export function buildTextPayload(toDigits: string, text: string) {
   } as const;
 }
 
+// ── Imagen (Fase 6D.1: QR de pago) ────────────────────────────────────────
+
+/**
+ * URL pública del QR de pago fijo del restaurante. Es una constante (igual que
+ * `MENU_URL`) y NO se deriva de `APP_BASE_URL` a propósito: WhatsApp exige una
+ * URL pública https para la imagen, y en local `APP_BASE_URL` valdría
+ * `http://localhost:3000`, inaccesible desde el teléfono. Fuente única: si
+ * cambia el dominio del deployment, cambiar aquí.
+ */
+export const PAYMENT_QR_URL = 'https://la-fija-orders.vercel.app/payment/qr.webp';
+
+/**
+ * Payload de un mensaje de imagen por enlace (formato Kapso/WhatsApp Cloud).
+ *
+ * `imageUrl` debe ser una URL pública https. `caption` viaja verbatim como pie
+ * de la imagen (WhatsApp lo admite hasta ~1024 caracteres) y NO puede estar
+ * vacío ni ser solo espacios. `toDigits` se espera ya normalizado (lo hace el
+ * transporte).
+ */
+export function buildImagePayload(toDigits: string, imageUrl: string, caption: string) {
+  if (imageUrl.trim() === '') {
+    throw new Error('buildImagePayload: imageUrl must not be empty');
+  }
+  if (caption.trim() === '') {
+    throw new Error('buildImagePayload: caption must not be empty');
+  }
+  return {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: toDigits,
+    type: 'image',
+    image: {
+      link: imageUrl,
+      caption,
+    },
+  } as const;
+}
+
 // ── CTA URL "Ver menú" (Fase 5.2A) ───────────────────────────────────────
 
 /** Texto del cuerpo del mensaje interactivo con el botón del menú. */

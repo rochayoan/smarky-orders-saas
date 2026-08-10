@@ -532,3 +532,58 @@ describe('createKapsoTransport.sendLocationRequest — validación de bodyText',
     expect(captured).toHaveLength(0);
   });
 });
+
+describe('createKapsoTransport.sendImage (6D.1)', () => {
+  it('envía un payload de imagen por enlace con caption y devuelve el wamid', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.IMG_1' }] }, captured),
+    });
+
+    const res = await client.sendImage(
+      '59170000001',
+      'https://la-fija-orders.vercel.app/payment/qr.webp',
+      'Pedido ORD-000042: paga con QR',
+    );
+    expect(res).toEqual({ ok: true, wamid: 'wamid.IMG_1' });
+    expect(captured).toHaveLength(1);
+    expect(captured[0].method).toBe('POST');
+    expect(captured[0].body).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '59170000001',
+      type: 'image',
+      image: {
+        link: 'https://la-fija-orders.vercel.app/payment/qr.webp',
+        caption: 'Pedido ORD-000042: paga con QR',
+      },
+    });
+  });
+
+  it('teléfono inválido → invalid_phone, sin fetch', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
+    });
+    expect(await client.sendImage('abc', 'https://x/qr.webp', 'cap')).toEqual({
+      ok: false,
+      error: 'invalid_phone',
+    });
+    expect(captured).toHaveLength(0);
+  });
+
+  it('caption vacío → invalid_image, sin fetch', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'x' }] }, captured),
+    });
+    expect(await client.sendImage('59170000001', 'https://x/qr.webp', '   ')).toEqual({
+      ok: false,
+      error: 'invalid_image',
+    });
+    expect(captured).toHaveLength(0);
+  });
+});

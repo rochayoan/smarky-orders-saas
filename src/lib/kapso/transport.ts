@@ -1,5 +1,6 @@
 import { normalizePhone } from '@/lib/phone';
 import {
+  buildImagePayload,
   buildLocationRequestPayload,
   buildMenuCtaPayload,
   buildTextPayload,
@@ -22,6 +23,7 @@ export type KapsoSendResult =
         | 'invalid_phone'
         | 'invalid_text'
         | 'invalid_body_text'
+        | 'invalid_image'
         | 'http_error'
         | 'invalid_response'
         | 'timeout'
@@ -161,6 +163,34 @@ export function createKapsoTransport(cfg: KapsoTransportConfig) {
         payload = buildTextPayload(to, text);
       } catch {
         return { ok: false, error: 'invalid_text' };
+      }
+      return postMessage(payload, {
+        phoneNumberId: options?.phoneNumberId,
+        timeoutMs: options?.timeoutMs,
+      });
+    },
+
+    /**
+     * Envía un mensaje de IMAGEN por enlace con caption y devuelve el wamid
+     * (Fase 6D.1: QR de pago). No lanza: devuelve los mismos errores tipados que
+     * el resto de envíos. `imageUrl` debe ser una URL pública https.
+     * `options.phoneNumberId` permite responder por el número indicado.
+     */
+    async sendImage(
+      customerPhone: string,
+      imageUrl: string,
+      caption: string,
+      options?: SendOptions,
+    ): Promise<KapsoSendResult> {
+      const to = normalizePhone(customerPhone);
+      if (!to) return { ok: false, error: 'invalid_phone' };
+      // El builder lanza si imageUrl/caption están vacíos; se traduce a error
+      // tipado y NO se llama a fetch.
+      let payload: ReturnType<typeof buildImagePayload>;
+      try {
+        payload = buildImagePayload(to, imageUrl, caption);
+      } catch {
+        return { ok: false, error: 'invalid_image' };
       }
       return postMessage(payload, {
         phoneNumberId: options?.phoneNumberId,

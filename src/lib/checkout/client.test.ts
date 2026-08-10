@@ -7,6 +7,7 @@ const TOKEN = 'token-opaco-de-prueba';
 const CHECKOUT: NormalizedCheckout = {
   customer_name: 'Juan García',
   delivery_type: 'delivery',
+  payment_method: 'cash',
   notes: 'Sin cebolla',
   items: [
     { code: 'la_fija', quantity: 1 },
@@ -131,7 +132,7 @@ describe('submitOrder — body enviado', () => {
     expect(calls[0].init.headers).toMatchObject({ 'content-type': 'application/json' });
   });
 
-  it('envía exactamente las cinco claves permitidas', async () => {
+  it('envía exactamente las seis claves permitidas', async () => {
     const { impl, calls } = fakeFetch(jsonResponse(201, orderPayload()));
     await submitOrder(TOKEN, CHECKOUT, { fetchImpl: impl });
 
@@ -141,8 +142,10 @@ describe('submitOrder — body enviado', () => {
       'delivery_type',
       'items',
       'notes',
+      'payment_method',
       'session_token',
     ]);
+    expect(body.payment_method).toBe('cash');
   });
 
   it('cada item lleva solo code y quantity', async () => {

@@ -175,6 +175,10 @@ export function checkoutReducer(state: CheckoutState, action: CheckoutAction): C
         fields.delivery_type =
           action.value === 'delivery' || action.value === 'pickup' ? action.value : null;
       }
+      if (action.field === 'payment_method') {
+        fields.payment_method =
+          action.value === 'cash' || action.value === 'qr' ? action.value : null;
+      }
 
       // Editar limpia el error de ese campo: el usuario ya está corrigiendo.
       const errors = { ...state.errors };
@@ -262,6 +266,8 @@ function mapIssuesToErrors(
       errors.customer_name = issue.message;
     } else if (issue.field === 'delivery_type' && !errors.delivery_type) {
       errors.delivery_type = issue.message;
+    } else if (issue.field === 'payment_method' && !errors.payment_method) {
+      errors.payment_method = issue.message;
     } else if (issue.field === 'notes' && !errors.notes) {
       errors.notes = issue.message;
     } else if (issue.field.startsWith('items') && !errors.items) {

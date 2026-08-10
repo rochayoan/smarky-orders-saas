@@ -29,6 +29,7 @@ function row(overrides: Partial<CreateOrderWebRow> = {}): CreateOrderWebRow {
     subtotal_amount: 40,
     delivery_amount: 0,
     total_amount: 40,
+    payment_method: 'cash',
     created_at: '2026-07-20T14:30:00.000Z',
     created: true,
     ...overrides,
@@ -80,6 +81,7 @@ function validBody(overrides: Record<string, unknown> = {}): Record<string, unkn
     session_token: SESSION_TOKEN,
     customer_name: 'Juan García',
     delivery_type: 'delivery',
+    payment_method: 'cash',
     notes: 'Sin cebolla',
     items: [
       { code: 'la_fija', quantity: 1 },
@@ -326,6 +328,7 @@ describe('handleCreateWebOrder', () => {
       const esperado = calculateCheckoutFingerprint({
         customer_name: 'Juan García',
         delivery_type: 'delivery',
+        payment_method: 'cash',
         notes: 'Sin cebolla',
         items: [
           { code: 'la_fija', quantity: 1 },
@@ -392,7 +395,9 @@ describe('handleCreateWebOrder', () => {
         'p_items_json',
         'p_menu_session_id',
         'p_notes',
+        'p_payment_method',
       ]);
+      expect(deps.rpcCalls[0].p_payment_method).toBe('cash');
     });
   });
 
@@ -452,8 +457,10 @@ describe('handleCreateWebOrder', () => {
       expect(source).not.toMatch(/\.delete\s*\(/);
       expect(source).not.toMatch(/from\(['"]orders['"]\)/);
       expect(source).not.toMatch(/from\(['"]order_items['"]\)/);
-      // La única vía de escritura es la RPC transaccional.
-      expect(source).toMatch(/rpc\(['"]create_order_web['"]/);
+      // La única vía de escritura es la RPC transaccional. 6D.1: el código nuevo
+      // llama create_order_web_v2 (7 args); NUNCA la legacy create_order_web.
+      expect(source).toMatch(/rpc\(['"]create_order_web_v2['"]/);
+      expect(source).not.toMatch(/rpc\(['"]create_order_web['"]/);
     });
 
     it('la ruta resuelve la sesión con findValidIdByHash, no con findByHash', () => {

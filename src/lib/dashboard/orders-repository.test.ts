@@ -18,6 +18,7 @@ function row(id: string, over: Partial<RawOrderRow> = {}): RawOrderRow {
     total_amount: 10,
     currency: 'BOB',
     notes: null,
+    payment_method: null,
     delivery_address: null,
     delivery_location_name: null,
     delivery_latitude: null,

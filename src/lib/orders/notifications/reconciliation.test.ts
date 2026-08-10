@@ -5,7 +5,10 @@ import {
   selectMatchingCandidates,
   type ReconciliationInput,
 } from './reconciliation';
-import type { NormalizedOutboundMessage } from '@/lib/kapso/message-history';
+import {
+  normalizeOutboundMessage,
+  type NormalizedOutboundMessage,
+} from '@/lib/kapso/message-history';
 
 const ORDER_NUMBER = 'ORD-000006';
 const PHONE = '59170000001';
@@ -272,5 +275,42 @@ describe('reconcileOutbound — seguridad del resultado', () => {
       input({ candidates: [candidate({ externalMessageId: 'a' }), candidate({ externalMessageId: 'b' })] }),
     );
     expect(ambiguous).not.toHaveProperty('externalMessageId');
+  });
+});
+
+describe('6D.1 — reconciliación de confirmación-QR (imagen) de extremo a extremo', () => {
+  // Payload real de una imagen QR saliente, tal como llegaría de Kapso.
+  function imageQr(caption: string, to = PHONE) {
+    return {
+      id: 'wamid.IMG_QR',
+      timestamp: '2026-07-21T14:00:30.000Z',
+      type: 'image',
+      to,
+      image: { link: 'https://la-fija-orders.vercel.app/payment/qr.webp', caption },
+      kapso: { direction: 'outbound', status: 'sent', whatsapp_conversation_id: 'conv-1' },
+    };
+  }
+
+  const CAPTION = `📦 ¡Recibí tu pedido ${ORDER_NUMBER}!\n\n💳 Escanea este QR para pagar tu pedido.`;
+
+  it('la imagen QR con el número de pedido en el caption SÍ empareja la confirmación', () => {
+    const cand = normalizeOutboundMessage(imageQr(CAPTION))!;
+    const res = reconcileOutbound(input({ candidates: [cand] }));
+    expect(res.result).toBe('matched');
+  });
+
+  it('imagen sin número de pedido en el caption → no empareja (queda unknown)', () => {
+    const cand = normalizeOutboundMessage(imageQr('Escanea este QR para pagar.'))!;
+    expect(selectMatchingCandidates(input({ candidates: [cand] }))).toEqual([]);
+  });
+
+  it('imagen de OTRO pedido → no empareja', () => {
+    const cand = normalizeOutboundMessage(imageQr('📦 ¡Recibí tu pedido ORD-999999!'))!;
+    expect(selectMatchingCandidates(input({ candidates: [cand] }))).toEqual([]);
+  });
+
+  it('imagen al destinatario incorrecto → no empareja', () => {
+    const cand = normalizeOutboundMessage(imageQr(CAPTION, '59170000002'))!;
+    expect(selectMatchingCandidates(input({ candidates: [cand] }))).toEqual([]);
   });
 });

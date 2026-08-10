@@ -14,6 +14,7 @@ function raw(over: Partial<RawOrderRow> = {}): RawOrderRow {
     total_amount: 50,
     currency: 'BOB',
     notes: 'sin cebolla',
+    payment_method: null,
     delivery_address: 'Calle Falsa 123',
     delivery_location_name: 'Casa',
     delivery_latitude: null,
@@ -95,5 +96,20 @@ describe('order-view — sanitización', () => {
     const s = summarize({ draft: 9, confirmed: 1 }, 1);
     expect(s).toEqual({ today: 1, preparing: 1, ready: 0, completed: 0 });
     expect(summarize({ draft: 5 }, 0)).toEqual({ today: 0, preparing: 0, ready: 0, completed: 0 });
+  });
+});
+
+describe('order-view — método de pago (6D.1)', () => {
+  it('la lista expone paymentMethod (cash/qr/null)', () => {
+    expect(toOrderListItem(raw({ payment_method: 'cash' }), 1).paymentMethod).toBe('cash');
+    expect(toOrderListItem(raw({ payment_method: 'qr' }), 1).paymentMethod).toBe('qr');
+    // Histórico / WhatsApp Flow: sin método → null (sin chip).
+    expect(toOrderListItem(raw({ payment_method: null }), 1).paymentMethod).toBeNull();
+  });
+
+  it('el detalle expone paymentMethod (cash/qr/null)', () => {
+    expect(toOrderDetail(raw({ payment_method: 'qr' }), []).paymentMethod).toBe('qr');
+    expect(toOrderDetail(raw({ payment_method: 'cash' }), []).paymentMethod).toBe('cash');
+    expect(toOrderDetail(raw({ payment_method: null }), []).paymentMethod).toBeNull();
   });
 });

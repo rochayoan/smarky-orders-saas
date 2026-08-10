@@ -5,6 +5,7 @@ import type { OrderDetail } from '@/lib/dashboard/order-view';
 import type { OrderStatus } from '@/types';
 import { actionsFor, actionRequiresConfirmation } from '@/lib/dashboard/status';
 import { googleMapsUrl } from '@/lib/dashboard/geo';
+import { paymentMethodMeta } from '@/lib/dashboard/payment';
 import { StatusBadge } from './StatusBadge';
 import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
@@ -143,6 +144,16 @@ export function OrderDetailPanel({
                   <Row label="Cliente">{formatCustomerName(detail.customerName) ?? '—'}</Row>
                   <Row label="Teléfono">{formatPhone(detail.contactPhone) ?? '—'}</Row>
                   <Row label="Entrega">{deliveryTypeLabel(detail.deliveryType)}</Row>
+                  {(() => {
+                    // Pago: dimensión independiente del estado operativo (6D.1).
+                    // Sin método (histórico / Flow) no se muestra la fila.
+                    const payment = paymentMethodMeta(detail.paymentMethod);
+                    return payment ? (
+                      <Row label="Pago">
+                        <span aria-hidden>{payment.icon}</span> {payment.label}
+                      </Row>
+                    ) : null;
+                  })()}
                   <Row label="Creado">{formatDate(detail.createdAt)} · {formatTime(detail.createdAt)}</Row>
                   {detail.confirmedAt && <Row label="Confirmado">{formatDate(detail.confirmedAt)} · {formatTime(detail.confirmedAt)}</Row>}
                   <Row label="Actualizado">{formatDate(detail.updatedAt)} · {formatTime(detail.updatedAt)}</Row>

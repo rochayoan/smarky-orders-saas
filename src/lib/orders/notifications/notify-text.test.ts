@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildConfirmationText, type ConfirmationTextInput } from './notify-text';
+import { buildConfirmationText, buildQrPaymentCaption, type ConfirmationTextInput } from './notify-text';
 
 const ITEMS = [
   { product_name_snapshot: 'La Fija', quantity: 2, subtotal: 80 },
@@ -169,5 +169,16 @@ describe('buildConfirmationText — seguridad y pedido vacío', () => {
     expect(text).toContain('ORD-000777');
     expect(text).toContain('Pollo entero');
     expect(text).toContain('Bs. 70');
+  });
+});
+
+describe('buildQrPaymentCaption (6D.1)', () => {
+  it('conserva el texto de confirmación (con su número de pedido) y añade la indicación de QR', () => {
+    const confirmation = '📦 ¡Recibí tu pedido ORD-000042!\nTotal: Bs. 90';
+    const caption = buildQrPaymentCaption(confirmation);
+    // El número de pedido sigue presente: es la clave de reconciliación en la caption.
+    expect(caption).toContain('ORD-000042');
+    expect(caption.startsWith(confirmation)).toBe(true);
+    expect(caption).toContain('Escanea este QR para pagar');
   });
 });

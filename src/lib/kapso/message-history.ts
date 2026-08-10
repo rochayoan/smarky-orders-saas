@@ -294,20 +294,34 @@ export function normalizeOutboundMessage(raw: unknown): NormalizedOutboundMessag
   const typeData = record(kapso?.message_type_data);
   const interactive = record(msg.interactive);
   const text = record(msg.text);
+  const image = record(msg.image);
+  // Caption de una imagen (6D.1: confirmación con QR). Puede venir en
+  // `image.caption` o, según la forma de Kapso, en `kapso.content`.
+  const imageCaption = str(image?.caption);
 
-  // Texto del cuerpo, buscando en las tres ubicaciones posibles.
+  // Texto del cuerpo, buscando en las ubicaciones posibles (incluida la caption).
   const bodyText =
     str(text?.body) ??
     str(record(interactive?.body)?.text) ??
+    imageCaption ??
     str(kapso?.content);
 
   const interactiveType = str(interactive?.type) ?? str(typeData?.interactive_type);
+  // El número de pedido es el token de emparejamiento; se extrae del cuerpo/caption.
+  const orderNumber = extractOrderNumber(bodyText);
 
   let type: OutboundMessageType = 'unknown';
   if (msg.type === 'text' && str(text?.body)) {
     type = 'confirmation';
   } else if (interactiveType === 'location_request_message') {
     type = 'location_request';
+  } else if (msg.type === 'image' && orderNumber !== null) {
+    // 6D.1: confirmación enviada como IMAGEN del QR. NO es un "image =
+    // confirmation" ciego: se exige que la caption lleve un número de pedido
+    // (ORD-XXXXXX); sin él, la imagen queda 'unknown'. El matcher, además,
+    // valida destinatario + número + ventana temporal. Otras imágenes futuras
+    // (sin order_number en la caption) NO se clasifican como confirmación.
+    type = 'confirmation';
   }
 
   // El timestamp puede llegar como Unix (segundos o ms) o como ISO.
@@ -320,7 +334,7 @@ export function normalizeOutboundMessage(raw: unknown): NormalizedOutboundMessag
     recipient: normalizePhone(str(msg.to) ?? '') || null,
     direction: str(kapso?.direction) ?? str(msg.direction),
     type,
-    orderNumber: extractOrderNumber(bodyText),
+    orderNumber,
     status: str(kapso?.status) ?? str(msg.status),
     conversationId: str(kapso?.whatsapp_conversation_id) ?? str(msg.conversation_id),
   };

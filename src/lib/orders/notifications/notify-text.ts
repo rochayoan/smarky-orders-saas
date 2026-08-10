@@ -92,3 +92,13 @@ export function buildConfirmationText(input: ConfirmationTextInput): Confirmatio
     ].join('\n'),
   };
 }
+
+/**
+ * Caption de la confirmación cuando el pago es por QR (Fase 6D.1). Reutiliza el
+ * texto de confirmación completo (que YA incluye el número de pedido, clave para
+ * reconciliar) y añade una indicación simple para pagar escaneando el QR. La
+ * imagen del QR viaja aparte (es el propio mensaje); esto solo es su pie.
+ */
+export function buildQrPaymentCaption(confirmationText: string): string {
+  return `${confirmationText}\n\n💳 Escanea este QR para pagar tu pedido.`;
+}

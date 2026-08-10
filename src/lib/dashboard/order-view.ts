@@ -5,7 +5,7 @@
  * (UUID), claim_token, wamid, external_message_id, payloads, secretos, detalles
  * internos de recuperación ni errores técnicos. Solo datos operativos.
  */
-import type { OrderStatus, DeliveryType } from '@/types';
+import type { OrderStatus, DeliveryType, PaymentMethod } from '@/types';
 
 /** Fila cruda mínima de `orders` (más `id` solo para joins server-side). */
 export interface RawOrderRow {
@@ -20,6 +20,8 @@ export interface RawOrderRow {
   total_amount: number;
   currency: string;
   notes: string | null;
+  /** Método de pago (6D.1). `null` en históricos y pedidos del WhatsApp Flow. */
+  payment_method: PaymentMethod | null;
   delivery_address: string | null;
   delivery_location_name: string | null;
   delivery_latitude: number | null;
@@ -49,6 +51,8 @@ export interface OrderListItem {
   createdAt: string;
   status: OrderStatus;
   deliveryType: DeliveryType;
+  /** Método de pago (6D.1). `null` → sin chip (histórico / Flow). */
+  paymentMethod: PaymentMethod | null;
   total: number;
   currency: string;
   itemCount: number;
@@ -82,6 +86,8 @@ export interface OrderDetail {
   /** Teléfono de contacto: dato operativo permitido en el detalle. */
   contactPhone: string | null;
   customerName: string | null;
+  /** Método de pago (6D.1). `null` → sin chip (histórico / Flow). */
+  paymentMethod: PaymentMethod | null;
   deliveryAddress: string | null;
   deliveryLocationName: string | null;
   /** Coordenadas de entrega (dato operativo para el repartidor, solo delivery). */
@@ -111,6 +117,7 @@ export function toOrderListItem(
     createdAt: row.created_at,
     status: row.status,
     deliveryType: row.delivery_type,
+    paymentMethod: row.payment_method,
     total: row.total_amount,
     currency: row.currency,
     itemCount,
@@ -146,6 +153,7 @@ export function toOrderDetail(
     notes: row.notes,
     contactPhone: row.customer_phone,
     customerName: row.customer_name,
+    paymentMethod: row.payment_method,
     deliveryAddress: row.delivery_type === 'delivery' ? row.delivery_address : null,
     deliveryLocationName: row.delivery_type === 'delivery' ? row.delivery_location_name : null,
     deliveryLatitude: row.delivery_type === 'delivery' ? row.delivery_latitude : null,

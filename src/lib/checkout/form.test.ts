@@ -12,6 +12,7 @@ function fields(overrides: Partial<CheckoutFormFields> = {}): CheckoutFormFields
   return {
     customer_name: 'Juan García',
     delivery_type: 'delivery',
+    payment_method: 'cash',
     notes: 'Sin cebolla',
     ...overrides,
   };
@@ -49,6 +50,7 @@ describe('validateCheckoutForm — casos válidos', () => {
       expect(result.value).toEqual({
         customer_name: 'Juan García',
         delivery_type: 'delivery',
+        payment_method: 'cash',
         notes: 'Sin cebolla',
         items: [{ code: 'la_fija', quantity: 1 }],
       });
@@ -209,7 +211,7 @@ describe('validateCheckoutForm — carrito', () => {
 describe('validateCheckoutForm — errores acumulados', () => {
   it('devuelve todos los errores en una sola pasada', () => {
     const result = validateCheckoutForm(
-      { customer_name: '', delivery_type: null, notes: 'a'.repeat(501) },
+      { customer_name: '', delivery_type: null, payment_method: null, notes: 'a'.repeat(501) },
       [],
     );
     expect(result.ok).toBe(false);
@@ -223,5 +225,24 @@ describe('validateCheckoutForm — errores acumulados', () => {
 
   it('el formulario vacío inicial no valida', () => {
     expect(validateCheckoutForm(EMPTY_FORM_FIELDS, ITEMS).ok).toBe(false);
+  });
+});
+
+describe('validateCheckoutForm — método de pago (6D.1)', () => {
+  it('acepta cash y qr', () => {
+    expect(validateCheckoutForm(fields({ payment_method: 'cash' }), ITEMS).ok).toBe(true);
+    expect(validateCheckoutForm(fields({ payment_method: 'qr' }), ITEMS).ok).toBe(true);
+  });
+
+  it('sin método de pago devuelve error de payment_method', () => {
+    const result = validateCheckoutForm(fields({ payment_method: null }), ITEMS);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.payment_method).toBeTruthy();
+  });
+
+  it('el método normalizado llega al valor', () => {
+    const result = validateCheckoutForm(fields({ payment_method: 'qr' }), ITEMS);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.payment_method).toBe('qr');
   });
 });

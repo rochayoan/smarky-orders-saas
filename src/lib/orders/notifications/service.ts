@@ -73,7 +73,7 @@ export class NotificationPersistenceError extends Error {
  */
 export const ORDER_SELECT =
   'id, order_number, customer_phone, customer_name, delivery_type, status, ' +
-  'subtotal_amount, delivery_amount, total_amount, menu_session_id, ' +
+  'subtotal_amount, delivery_amount, total_amount, payment_method, menu_session_id, ' +
   'location_request_message_id, ' +
   'menu_session:menu_sessions!orders_menu_session_id_fk ( phone_number_id ), ' +
   'items:order_items ( product_name_snapshot, quantity, subtotal )';
@@ -175,6 +175,10 @@ export function createSupabaseNotificationStore(supabase: SupabaseClient): Notif
         subtotal_amount: Number(row.subtotal_amount),
         delivery_amount: Number(row.delivery_amount),
         total_amount: Number(row.total_amount),
+        payment_method:
+          row.payment_method === 'cash' || row.payment_method === 'qr'
+            ? row.payment_method
+            : null,
         phone_number_id: phoneNumberId,
         location_request_message_id: (row.location_request_message_id as string | null) ?? null,
         items,
@@ -318,6 +322,19 @@ export function createKapsoNotificationSender(kapso: KapsoClient): NotificationS
   return {
     async sendText(phone: string, text: string, phoneNumberId: string): Promise<SendResult> {
       const res = await kapso.sendText(phone, text, {
+        phoneNumberId,
+        timeoutMs: NOTIFICATION_SEND_TIMEOUT_MS,
+      });
+      return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, error: res.error };
+    },
+
+    async sendImage(
+      phone: string,
+      imageUrl: string,
+      caption: string,
+      phoneNumberId: string,
+    ): Promise<SendResult> {
+      const res = await kapso.sendImage(phone, imageUrl, caption, {
         phoneNumberId,
         timeoutMs: NOTIFICATION_SEND_TIMEOUT_MS,
       });

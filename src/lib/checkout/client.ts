@@ -58,6 +58,7 @@ function buildRequestBody(sessionToken: string, checkout: NormalizedCheckout) {
     session_token: sessionToken,
     customer_name: checkout.customer_name,
     delivery_type: checkout.delivery_type,
+    payment_method: checkout.payment_method,
     notes: checkout.notes,
     items: checkout.items.map((item) => ({ code: item.code, quantity: item.quantity })),
   };
