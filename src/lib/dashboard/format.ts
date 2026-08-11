@@ -95,3 +95,14 @@ export function formatLongDate(nowMs: number): string {
 export function deliveryTypeLabel(t: string): string {
   return t === 'delivery' ? 'Delivery' : 'Recojo';
 }
+
+/**
+ * Formatea una distancia de ruta (metros enteros de la base) a kilómetros con
+ * dos decimales, p. ej. `1627 → "1.63 km"`, `6169 → "6.17 km"`. Solo presentación
+ * (información operativa del detalle). Defensivo: `null`/`undefined`/`NaN`/negativo
+ * devuelven `null` para que la UI simplemente no muestre la fila (sin lanzar).
+ */
+export function formatDistanceKm(meters: number | null | undefined): string | null {
+  if (meters == null || !Number.isFinite(meters) || meters < 0) return null;
+  return `${(meters / 1000).toFixed(2)} km`;
+}

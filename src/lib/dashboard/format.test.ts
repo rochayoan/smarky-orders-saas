@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatMoney, currencySymbol, formatCustomerName, formatPhone } from './format';
+import { formatMoney, currencySymbol, formatCustomerName, formatPhone, formatDistanceKm } from './format';
 
 describe('format — moneda Bs (solo presentación)', () => {
   it('9. muestra BOB como "Bs" y no como "BOB"', () => {
@@ -17,6 +17,32 @@ describe('format — moneda Bs (solo presentación)', () => {
 
   it('valores no finitos caen a 0 sin romper', () => {
     expect(formatMoney(NaN, 'BOB')).toMatch(/^Bs 0[.,]00$/);
+  });
+});
+
+describe('format — distancia de ruta metros→km (6D.2D)', () => {
+  it('6. 1627 m → "1.63 km"', () => {
+    expect(formatDistanceKm(1627)).toBe('1.63 km');
+  });
+
+  it('7. 6169 m → "6.17 km"', () => {
+    expect(formatDistanceKm(6169)).toBe('6.17 km');
+  });
+
+  it('out_of_coverage 21864 m → "21.86 km"', () => {
+    expect(formatDistanceKm(21864)).toBe('21.86 km');
+  });
+
+  it('8. valores inválidos → null sin lanzar', () => {
+    expect(formatDistanceKm(null)).toBeNull();
+    expect(formatDistanceKm(undefined)).toBeNull();
+    expect(formatDistanceKm(NaN)).toBeNull();
+    expect(formatDistanceKm(-1)).toBeNull();
+    expect(formatDistanceKm(Infinity)).toBeNull();
+  });
+
+  it('0 m es válido → "0.00 km"', () => {
+    expect(formatDistanceKm(0)).toBe('0.00 km');
   });
 });
 

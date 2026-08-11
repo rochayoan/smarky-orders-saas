@@ -3,6 +3,7 @@
 import type { OrderListItem } from '@/lib/dashboard/order-view';
 import type { OrderStatus } from '@/types';
 import { StatusBadge } from './StatusBadge';
+import { DeliveryStateChip } from './DeliveryStateChip';
 import { primaryActionFor, isTerminalStatus } from '@/lib/dashboard/status';
 import { elapsedMinutes, waitingLabel, urgencyLevel, urgencyMeta } from '@/lib/dashboard/urgency';
 import { paymentMethodMeta } from '@/lib/dashboard/payment';
@@ -53,7 +54,9 @@ function OrderCard({
   const urgency = urgencyLevel(minutes, order.status);
   const uMeta = urgencyMeta(urgency);
   const payment = paymentMethodMeta(order.paymentMethod);
-  const showSignals = hasFlags || uMeta !== null;
+  // 6D.2D: en dynamic, el chip de estado de envío reemplaza el flag genérico de
+  // "Ubicación pendiente" (no se muestran juntos).
+  const showSignals = hasFlags || uMeta !== null || order.deliveryState !== null;
 
   return (
     <div
@@ -121,7 +124,11 @@ function OrderCard({
       {showSignals && (
         <div className="mt-2 flex flex-wrap gap-1.5">
           {uMeta && <Flag tone={uMeta.tone}>{uMeta.icon} {uMeta.label}</Flag>}
-          {order.locationPending && <Flag tone="amber">📍 Ubicación pendiente</Flag>}
+          {order.deliveryState ? (
+            <DeliveryStateChip state={order.deliveryState} />
+          ) : (
+            order.locationPending && <Flag tone="amber">📍 Ubicación pendiente</Flag>
+          )}
           {order.manualReview && <Flag tone="red">⚠ Revisión manual</Flag>}
           {order.notificationIssue && <Flag tone="amber">✉ Problema de notificación</Flag>}
         </div>

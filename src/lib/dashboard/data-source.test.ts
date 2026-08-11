@@ -73,6 +73,26 @@ describe('data-source — draft excluido en la capa de lectura', () => {
     expect(String(select?.[1])).toContain('payment_method');
   });
 
+  it('15. listOrders selecciona los campos de cotización dinámica (6D.2D)', async () => {
+    const { client, queries } = fakeClient({ data: [], error: null });
+    const ds = createSupabaseOrdersDataSource(client);
+    await ds.listOrders(baseSpec);
+    const cols = String(queries[0].calls.find((c) => c[0] === 'select')?.[1]);
+    expect(cols).toContain('delivery_pricing');
+    expect(cols).toContain('delivery_quote_status');
+    expect(cols).toContain('delivery_distance_meters');
+  });
+
+  it('getDetail también selecciona los campos de cotización dinámica (6D.2D)', async () => {
+    const { client, queries } = fakeClient({ data: [], error: null });
+    const ds = createSupabaseOrdersDataSource(client);
+    await ds.getDetail('ORD-000027');
+    const cols = String(queries[0].calls.find((c) => c[0] === 'select')?.[1]);
+    expect(cols).toContain('delivery_pricing');
+    expect(cols).toContain('delivery_quote_status');
+    expect(cols).toContain('delivery_distance_meters');
+  });
+
   it('listOrders combina grupo (.in) + búsqueda (.or) + tipo (.eq) SIN dejar de excluir draft', async () => {
     const { client, queries } = fakeClient({ data: [], error: null });
     const ds = createSupabaseOrdersDataSource(client);

@@ -7,7 +7,8 @@ import { actionsFor, actionRequiresConfirmation } from '@/lib/dashboard/status';
 import { googleMapsUrl } from '@/lib/dashboard/geo';
 import { paymentMethodMeta } from '@/lib/dashboard/payment';
 import { StatusBadge } from './StatusBadge';
-import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone } from '@/lib/dashboard/format';
+import { DeliveryStateChip } from './DeliveryStateChip';
+import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone, formatDistanceKm } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
 
 const REASON_TEXT: Record<string, string> = {
@@ -161,17 +162,34 @@ export function OrderDetailPanel({
               </div>
 
               {/* Bloque: Entrega (solo delivery) */}
-              {detail.deliveryType === 'delivery' && (
-                <div>
-                  <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Entrega</h3>
-                  <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
-                    <Row label="Dirección">{detail.deliveryAddress ?? '—'}</Row>
-                    {detail.deliveryLocationName && <Row label="Referencia">{detail.deliveryLocationName}</Row>}
-                    {(() => {
-                      // Solo se ofrece el enlace si hay coordenadas válidas; si no,
-                      // se conserva la dirección/referencia sin un botón roto.
-                      const mapsUrl = googleMapsUrl(detail.deliveryLatitude, detail.deliveryLongitude);
-                      return mapsUrl ? (
+              {detail.deliveryType === 'delivery' && (() => {
+                // Solo se ofrece el enlace si hay coordenadas válidas; si no, se
+                // conserva la dirección/referencia sin un botón roto.
+                const mapsUrl = googleMapsUrl(detail.deliveryLatitude, detail.deliveryLongitude);
+                const hasCoords = detail.deliveryLatitude !== null && detail.deliveryLongitude !== null;
+                const distanceLabel = formatDistanceKm(detail.deliveryDistanceMeters);
+                const st = detail.deliveryState; // null en legacy → bloque igual que antes.
+                const showReceived =
+                  st != null && (st.key === 'awaiting_location' || st.key === 'quoting' || st.key === 'failed');
+                const showDistance =
+                  distanceLabel != null && (st?.key === 'quoted' || st?.key === 'out_of_coverage');
+                return (
+                  <div>
+                    <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Entrega</h3>
+                    <div className="rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/10">
+                      {st && (
+                        <Row label="Estado envío"><DeliveryStateChip state={st} /></Row>
+                      )}
+                      <Row label="Dirección">{detail.deliveryAddress ?? '—'}</Row>
+                      {detail.deliveryLocationName && <Row label="Referencia">{detail.deliveryLocationName}</Row>}
+                      {showReceived && (
+                        <Row label="Ubicación recibida">{hasCoords ? 'Sí' : 'No'}</Row>
+                      )}
+                      {st?.key === 'quoted' && detail.deliveryAmount > 0 && (
+                        <Row label="Costo envío">{formatMoney(detail.deliveryAmount, detail.currency)}</Row>
+                      )}
+                      {showDistance && <Row label="Distancia">{distanceLabel}</Row>}
+                      {mapsUrl ? (
                         <a
                           href={mapsUrl}
                           target="_blank"
@@ -180,11 +198,16 @@ export function OrderDetailPanel({
                         >
                           📍 Abrir en mapa
                         </a>
-                      ) : null;
-                    })()}
+                      ) : null}
+                      {st?.key === 'failed' && (
+                        <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                          Revisar manualmente
+                        </p>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Bloque: Productos */}
               <div>

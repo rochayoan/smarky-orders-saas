@@ -19,6 +19,9 @@ function raw(over: Partial<RawOrderRow> = {}): RawOrderRow {
     delivery_location_name: 'Casa',
     delivery_latitude: null,
     delivery_longitude: null,
+    delivery_pricing: null,
+    delivery_quote_status: null,
+    delivery_distance_meters: null,
     created_at: '2026-08-06T15:00:00.000Z',
     updated_at: '2026-08-06T15:05:00.000Z',
     confirmed_at: null,
@@ -111,5 +114,68 @@ describe('order-view — método de pago (6D.1)', () => {
     expect(toOrderDetail(raw({ payment_method: 'qr' }), []).paymentMethod).toBe('qr');
     expect(toOrderDetail(raw({ payment_method: 'cash' }), []).paymentMethod).toBe('cash');
     expect(toOrderDetail(raw({ payment_method: null }), []).paymentMethod).toBeNull();
+  });
+});
+
+describe('order-view — estado de envío dinámico (6D.2D)', () => {
+  const dynamic = (over: Partial<RawOrderRow> = {}) =>
+    raw({ delivery_type: 'delivery', delivery_pricing: 'dynamic', status: 'awaiting_location', ...over });
+
+  it('lista: dynamic pending sin GPS → deliveryState "Esperando ubicación"', () => {
+    const item = toOrderListItem(dynamic({ delivery_quote_status: 'pending' }), 1);
+    expect(item.deliveryState?.key).toBe('awaiting_location');
+    expect(item.deliveryState?.label).toBe('Esperando ubicación');
+  });
+
+  it('lista: dynamic quoted → deliveryState "Envío cotizado"', () => {
+    const item = toOrderListItem(
+      dynamic({ status: 'confirmed', delivery_quote_status: 'quoted', delivery_latitude: -17.7, delivery_longitude: -63.1 }),
+      1,
+    );
+    expect(item.deliveryState?.key).toBe('quoted');
+  });
+
+  it('pickup → deliveryState null (sin chip)', () => {
+    expect(toOrderListItem(raw({ delivery_type: 'pickup' }), 1).deliveryState).toBeNull();
+    expect(toOrderDetail(raw({ delivery_type: 'pickup' }), []).deliveryState).toBeNull();
+  });
+
+  it('legacy delivery (pricing NULL) → deliveryState null', () => {
+    expect(toOrderListItem(raw({ delivery_type: 'delivery', delivery_pricing: null }), 1).deliveryState).toBeNull();
+    expect(toOrderDetail(raw({ delivery_type: 'delivery', delivery_pricing: null }), []).deliveryState).toBeNull();
+  });
+
+  it('isLocationPending: dynamic CON GPS → false (el chip comunica el estado)', () => {
+    expect(
+      isLocationPending(
+        dynamic({ delivery_quote_status: 'pending', delivery_latitude: -17.7, delivery_longitude: -63.1 }),
+      ),
+    ).toBe(false);
+  });
+
+  it('isLocationPending: dynamic SIN GPS → true', () => {
+    expect(isLocationPending(dynamic({ delivery_quote_status: 'pending' }))).toBe(true);
+  });
+
+  it('isLocationPending: legacy conserva el comportamiento anterior', () => {
+    // awaiting_location legacy → true aunque no sea dynamic.
+    expect(isLocationPending(raw({ delivery_type: 'delivery', delivery_pricing: null, status: 'awaiting_location' }))).toBe(true);
+    // legacy con coords y confirmado → false.
+    expect(
+      isLocationPending(raw({ delivery_type: 'delivery', delivery_pricing: null, status: 'confirmed', delivery_latitude: -17.7, delivery_longitude: -63.1 })),
+    ).toBe(false);
+  });
+
+  it('toOrderDetail incluye deliveryDistanceMeters y deliveryState (regresión ORD-000027)', () => {
+    const detail = toOrderDetail(
+      dynamic({ status: 'confirmed', delivery_quote_status: 'quoted', delivery_distance_meters: 1627, delivery_amount: 10, delivery_latitude: -17.7, delivery_longitude: -63.1 }),
+      [],
+    );
+    expect(detail.deliveryState?.key).toBe('quoted');
+    expect(detail.deliveryDistanceMeters).toBe(1627);
+  });
+
+  it('detalle: distancia solo en delivery (pickup no la expone)', () => {
+    expect(toOrderDetail(raw({ delivery_type: 'pickup', delivery_distance_meters: 999 }), []).deliveryDistanceMeters).toBeNull();
   });
 });

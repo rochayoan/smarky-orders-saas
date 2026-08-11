@@ -5,7 +5,14 @@
  * (UUID), claim_token, wamid, external_message_id, payloads, secretos, detalles
  * internos de recuperación ni errores técnicos. Solo datos operativos.
  */
-import type { OrderStatus, DeliveryType, PaymentMethod } from '@/types';
+import type {
+  OrderStatus,
+  DeliveryType,
+  PaymentMethod,
+  DeliveryPricing,
+  DeliveryQuoteStatus,
+} from '@/types';
+import { deliveryQuoteView, type DeliveryStateView } from './delivery-state';
 
 /** Fila cruda mínima de `orders` (más `id` solo para joins server-side). */
 export interface RawOrderRow {
@@ -26,6 +33,12 @@ export interface RawOrderRow {
   delivery_location_name: string | null;
   delivery_latitude: number | null;
   delivery_longitude: number | null;
+  /** Modo de tarificación (6D.2B). `'dynamic'` → envío cotizado con Mapbox; `null` → legacy/pickup. */
+  delivery_pricing: DeliveryPricing | null;
+  /** Estado de la cotización dinámica (6D.2B). `null` → no aplica (legacy/pickup). */
+  delivery_quote_status: DeliveryQuoteStatus | null;
+  /** Distancia de ruta real en metros (6D.2A). `null` hasta que se cotiza. */
+  delivery_distance_meters: number | null;
   created_at: string;
   updated_at: string;
   confirmed_at: string | null;
@@ -60,6 +73,8 @@ export interface OrderListItem {
   locationPending: boolean;
   manualReview: boolean;
   notificationIssue: boolean;
+  /** Estado de envío dinámico para el chip (6D.2D). `null` en pickup/legacy. */
+  deliveryState: DeliveryStateView | null;
 }
 
 export interface OrderDetailItem {
@@ -96,13 +111,33 @@ export interface OrderDetail {
   locationPending: boolean;
   manualReview: boolean;
   notificationIssue: boolean;
+  /** Estado de envío dinámico (6D.2D). `null` en pickup/legacy. */
+  deliveryState: DeliveryStateView | null;
+  /** Distancia de ruta en metros (6D.2D), solo delivery. `null` si no aplica/aún. */
+  deliveryDistanceMeters: number | null;
 }
 
 /** ¿Falta la ubicación de un pedido de delivery? (dato operativo, no técnico) */
 export function isLocationPending(row: RawOrderRow): boolean {
   if (row.delivery_type !== 'delivery') return false;
+  const noCoords = row.delivery_latitude === null || row.delivery_longitude === null;
+  // 6D.2D: en delivery DINÁMICO, "ubicación pendiente" solo si aún NO hay GPS. Con
+  // coordenadas guardadas el estado real lo comunica el chip de cotización
+  // (quoting/failed/out_of_coverage/quoted), no este flag genérico.
+  if (row.delivery_pricing === 'dynamic') return noCoords;
+  // Legacy (`delivery_pricing` NULL): comportamiento previo INTACTO.
   if (row.status === 'awaiting_location') return true;
-  return row.delivery_latitude === null || row.delivery_longitude === null;
+  return noCoords;
+}
+
+/** Deriva el estado de envío dinámico para las vistas (6D.2D). `null` si no aplica. */
+function deliveryStateOf(row: RawOrderRow): DeliveryStateView | null {
+  return deliveryQuoteView({
+    deliveryType: row.delivery_type,
+    deliveryPricing: row.delivery_pricing,
+    deliveryQuoteStatus: row.delivery_quote_status,
+    hasCoordinates: row.delivery_latitude !== null && row.delivery_longitude !== null,
+  });
 }
 
 const NO_FLAGS: OrderNotificationFlags = { manualReview: false, notificationIssue: false };
@@ -125,6 +160,7 @@ export function toOrderListItem(
     locationPending: isLocationPending(row),
     manualReview: flags.manualReview,
     notificationIssue: flags.notificationIssue,
+    deliveryState: deliveryStateOf(row),
   };
 }
 
@@ -161,6 +197,9 @@ export function toOrderDetail(
     locationPending: isLocationPending(row),
     manualReview: flags.manualReview,
     notificationIssue: flags.notificationIssue,
+    deliveryState: deliveryStateOf(row),
+    deliveryDistanceMeters:
+      row.delivery_type === 'delivery' ? row.delivery_distance_meters : null,
   };
 }
 
