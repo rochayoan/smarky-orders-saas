@@ -13,13 +13,13 @@ import type { DeliveryType, OrderStatus, PaymentMethod } from '@/types';
  * tocar la base de datos.
  *
  * Este módulo NO escribe en `orders` ni en `order_items`. Toda la escritura
- * ocurre dentro de `public.create_order_web_v2`, que es la única responsable de:
+ * ocurre dentro de `public.create_order_web_v3`, que es la única responsable de:
  * leer el teléfono desde `menu_sessions`, validar productos activos, leer los
- * precios reales, calcular subtotal y total, crear el pedido y sus líneas,
- * y resolver idempotencia y concurrencia.
+ * precios reales, calcular subtotal y total, derivar delivery_pricing, crear el
+ * pedido y sus líneas, y resolver idempotencia y concurrencia.
  */
 
-/** Fila que devuelve `public.create_order_web_v2` como jsonb. */
+/** Fila que devuelve `public.create_order_web_v3` como jsonb. */
 export interface CreateOrderWebRow {
   order_id: string;
   order_number: string;
@@ -86,7 +86,7 @@ export interface WebCheckoutDeps {
    * Solo devuelve el id: el teléfono nunca sale del repositorio hacia la ruta.
    */
   findSessionIdByTokenHash(tokenHash: string): Promise<string | null>;
-  /** Invoca `public.create_order_web_v2` con el cliente `service_role`. */
+  /** Invoca `public.create_order_web_v3` con el cliente `service_role`. */
   callCreateOrderWeb(params: CreateOrderWebParams): Promise<CreateOrderWebOutcome>;
 
   /**

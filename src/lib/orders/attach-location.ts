@@ -1,4 +1,4 @@
-import type { OrderStatus } from '@/types';
+import type { DeliveryPricing, OrderStatus } from '@/types';
 import { normalizePhone } from '@/lib/phone';
 
 /**
@@ -17,6 +17,12 @@ import { normalizePhone } from '@/lib/phone';
  *  - No se requiere guardar el message.id de la respuesta de ubicación: la
  *    idempotencia de evento ya la cubre `webhook_events.event_id`, y la
  *    comparación de coordenadas cubre reintentos con una idempotency key nueva.
+ *
+ * 6D.2C — delivery DINÁMICO: `delivery_pricing='dynamic'` NO confirma al recibir
+ * la ubicación. Guarda el GPS y CONSERVA `status='awaiting_location'` (la
+ * cotización con Mapbox decide después). Legacy (`delivery_pricing IS NULL`)
+ * mantiene EXACTAMENTE el comportamiento anterior: GPS + awaiting_location →
+ * confirmed. La rama la elige `delivery_pricing`, no el tipo de pedido.
  */
 
 export interface LocationOrderRow {
@@ -28,6 +34,8 @@ export interface LocationOrderRow {
   delivery_latitude: number | null;
   delivery_longitude: number | null;
   confirmed_at: string | null;
+  /** Modo de tarificación (6D.2B). `'dynamic'` → NO confirmar al adjuntar GPS. */
+  delivery_pricing: DeliveryPricing | null;
 }
 
 export interface AttachLocationStore {
@@ -49,6 +57,23 @@ export interface AttachLocationStore {
     address: string | null;
     name: string | null;
     confirmedAt: string;
+  }): Promise<LocationOrderRow | null>;
+  /**
+   * 6D.2C — variante DINÁMICA: guarda el GPS SIN tocar `status` ni
+   * `confirmed_at`. Atómico: UPDATE … SET delivery_latitude/longitude/address/
+   * name WHERE id=? AND location_request_message_id=? AND
+   * status='awaiting_location' AND delivery_latitude IS NULL AND
+   * delivery_longitude IS NULL. Devuelve la fila actualizada (que sigue en
+   * `awaiting_location`) o `null` si perdió la carrera. NO confirma: la
+   * cotización lo hará después vía `apply_delivery_quote`.
+   */
+  attachIfPendingDynamic(input: {
+    orderId: string;
+    contextId: string;
+    latitude: number;
+    longitude: number;
+    address: string | null;
+    name: string | null;
   }): Promise<LocationOrderRow | null>;
 }
 
@@ -115,20 +140,31 @@ export async function attachLocation(
     return { result: 'invalid_status' };
   }
 
-  // Coalesce: si el pedido ya tenía `confirmed_at` (p. ej. lo fijó la confirmación
-  // del Flow al pasar a awaiting_location), se conserva; si era NULL (camino web),
-  // se sella con el instante de esta confirmación por ubicación. Nunca se sobrescribe.
-  const confirmedAt = order.confirmed_at ?? new Date().toISOString();
-
-  const updated = await store.attachIfPending({
-    orderId: order.id,
-    contextId: input.contextId,
-    latitude: input.latitude,
-    longitude: input.longitude,
-    address: input.address ?? null,
-    name: input.name ?? null,
-    confirmedAt,
-  });
+  // 6D.2C: delivery dinámico guarda el GPS pero NO confirma; el pedido sigue
+  // `awaiting_location` hasta que la cotización lo confirme.
+  const updated =
+    order.delivery_pricing === 'dynamic'
+      ? await store.attachIfPendingDynamic({
+          orderId: order.id,
+          contextId: input.contextId,
+          latitude: input.latitude,
+          longitude: input.longitude,
+          address: input.address ?? null,
+          name: input.name ?? null,
+        })
+      : // Legacy: GPS + confirmación en el mismo UPDATE atómico. Coalesce: si el
+        // pedido ya tenía `confirmed_at` (lo fijó el Flow al pasar a
+        // awaiting_location) se conserva; si era NULL (camino web) se sella
+        // ahora. Nunca se sobrescribe.
+        await store.attachIfPending({
+          orderId: order.id,
+          contextId: input.contextId,
+          latitude: input.latitude,
+          longitude: input.longitude,
+          address: input.address ?? null,
+          name: input.name ?? null,
+          confirmedAt: order.confirmed_at ?? new Date().toISOString(),
+        });
 
   if (updated) return { result: 'attached', order: toView(updated) };
 

@@ -94,6 +94,34 @@ export function buildConfirmationText(input: ConfirmationTextInput): Confirmatio
 }
 
 /**
+ * Confirmación de un delivery DINÁMICO ya cotizado (Fase 6D.2C).
+ *
+ * Se envía SOLO después de que `apply_delivery_quote` dejó el pedido `quoted`,
+ * así que ya hay montos reales: comida (subtotal), delivery (cotizado) y total.
+ * NO muestra kilómetros, tarifa por km, fórmula ni nada de Mapbox: el cliente
+ * solo ve dinero. No lista ítems (el resumen del carrito ya se mostró en el
+ * checkout web); este mensaje es el cierre con el costo final del envío.
+ */
+export interface DynamicDeliveryConfirmationInput {
+  order_number: string;
+  subtotal_amount: number;
+  delivery_amount: number;
+  total_amount: number;
+}
+
+export function buildDynamicDeliveryConfirmationText(
+  input: DynamicDeliveryConfirmationInput,
+): string {
+  return [
+    `📦 Pedido ${input.order_number}`,
+    '',
+    `Comida: ${formatBs(input.subtotal_amount)}`,
+    `Delivery: ${formatBs(input.delivery_amount)}`,
+    `Total: ${formatBs(input.total_amount)}`,
+  ].join('\n');
+}
+
+/**
  * Caption de la confirmación cuando el pago es por QR (Fase 6D.1). Reutiliza el
  * texto de confirmación completo (que YA incluye el número de pedido, clave para
  * reconciliar) y añade una indicación simple para pagar escaneando el QR. La

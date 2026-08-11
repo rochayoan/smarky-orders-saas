@@ -8,6 +8,7 @@ import {
   type ConfirmOrder,
   type EnsureLocationRequest,
   type InsertProcessingInput,
+  type QuoteDynamicDelivery,
   type SendMenuCta,
   type SendMenuCtaInput,
   type WebhookEventStatus,
@@ -1201,5 +1202,79 @@ describe('handleKapsoWebhook — reconciliación outbound', () => {
     const { store: outbound, calls } = fakeOutbound({});
     await callOutbound(store, outbound, raw, headers(raw, { event: 'whatsapp.message.failed' }));
     expect(calls.markSent).toEqual([]);
+  });
+});
+
+// ── 6D.2C: disparo de la cotización dinámica tras adjuntar la ubicación ───────
+
+describe('handleKapsoWebhook — cotización dinámica (6D.2C)', () => {
+  /** Resultado de attach que deja el pedido esperando (delivery dinámico). */
+  const ATTACHED_AWAITING: AttachLocationResult = {
+    result: 'attached',
+    order: { id: 'ord-uuid', order_number: 'ORD-000002', status: 'awaiting_location' },
+  };
+  const ALREADY_AWAITING: AttachLocationResult = {
+    result: 'already_attached',
+    order: { id: 'ord-uuid', order_number: 'ORD-000002', status: 'awaiting_location' },
+  };
+
+  function fakeQuote() {
+    const calls: string[] = [];
+    const fn: QuoteDynamicDelivery = async (orderId) => {
+      calls.push(orderId);
+      return { result: 'quoted' };
+    };
+    return { fn, calls };
+  }
+
+  function callQuote(attachResult: AttachLocationResult, quote: QuoteDynamicDelivery) {
+    const raw = messageBody(locationMessage());
+    return handleKapsoWebhook({
+      rawBody: raw,
+      headers: headers(raw),
+      secret: SECRET,
+      store: new FakeStore(),
+      confirmOrder: NOOP_CONFIRM,
+      ensureLocationRequest: NOOP_ENSURE,
+      attachOrderLocation: async () => attachResult,
+      sendMenuCta: NEVER_SEND_CTA,
+      quoteDynamicDelivery: quote,
+    });
+  }
+
+  it('attached + awaiting_location → cotiza (delivery dinámico)', async () => {
+    const quote = fakeQuote();
+    const res = await callQuote(ATTACHED_AWAITING, quote.fn);
+    expect(res.outcome).toBe('processed');
+    expect(quote.calls).toEqual(['ord-uuid']);
+  });
+
+  it('already_attached + awaiting_location → re-cotiza (reenvío con quote failed)', async () => {
+    const quote = fakeQuote();
+    await callQuote(ALREADY_AWAITING, quote.fn);
+    expect(quote.calls).toEqual(['ord-uuid']);
+  });
+
+  it('attached + confirmed (legacy) → NO cotiza', async () => {
+    const quote = fakeQuote();
+    // ATTACHED_RESULT deja status 'confirmed' (legacy).
+    await callQuote(ATTACHED_RESULT, quote.fn);
+    expect(quote.calls).toEqual([]);
+  });
+
+  it('sin dep de cotización el webhook sigue funcionando (comportamiento previo)', async () => {
+    const raw = messageBody(locationMessage());
+    const res = await handleKapsoWebhook({
+      rawBody: raw,
+      headers: headers(raw),
+      secret: SECRET,
+      store: new FakeStore(),
+      confirmOrder: NOOP_CONFIRM,
+      ensureLocationRequest: NOOP_ENSURE,
+      attachOrderLocation: async () => ATTACHED_AWAITING,
+      sendMenuCta: NEVER_SEND_CTA,
+      // sin quoteDynamicDelivery
+    });
+    expect(res.outcome).toBe('processed');
   });
 });

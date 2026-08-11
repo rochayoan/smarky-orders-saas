@@ -171,7 +171,7 @@ export function ensureLocationRequestForOrder(orderId: string): Promise<EnsureLo
 // ── Asociación de ubicación entrante (Fase 3.3B) ─────────────────────────
 
 const LOCATION_ATTACH_COLUMNS =
-  'id, order_number, status, customer_phone, location_request_message_id, delivery_latitude, delivery_longitude, confirmed_at';
+  'id, order_number, status, customer_phone, location_request_message_id, delivery_latitude, delivery_longitude, confirmed_at, delivery_pricing';
 
 function toLocationAttachRow(row: Record<string, unknown>): LocationAttachRow {
   return {
@@ -184,6 +184,7 @@ function toLocationAttachRow(row: Record<string, unknown>): LocationAttachRow {
     delivery_latitude: (row.delivery_latitude as number | null) ?? null,
     delivery_longitude: (row.delivery_longitude as number | null) ?? null,
     confirmed_at: (row.confirmed_at as string | null) ?? null,
+    delivery_pricing: (row.delivery_pricing as LocationAttachRow['delivery_pricing']) ?? null,
   };
 }
 
@@ -224,6 +225,31 @@ export function createSupabaseLocationAttachStore(
         .select(LOCATION_ATTACH_COLUMNS);
 
       if (error) throw new Error(`orders.attachIfPending: ${error.message}`);
+      const rows = (data ?? []) as Record<string, unknown>[];
+      return rows.length > 0 ? toLocationAttachRow(rows[0]) : null;
+    },
+
+    async attachIfPendingDynamic(input): Promise<LocationAttachRow | null> {
+      // 6D.2C: guarda el GPS SIN tocar `status` ni `confirmed_at`. La condición
+      // `delivery_latitude IS NULL` sigue siendo el claim implícito de una sola
+      // escritura; el pedido permanece `awaiting_location` para que la cotización
+      // lo confirme después.
+      const { data, error } = await supabase
+        .from('orders')
+        .update({
+          delivery_latitude: input.latitude,
+          delivery_longitude: input.longitude,
+          delivery_address: input.address,
+          delivery_location_name: input.name,
+        })
+        .eq('id', input.orderId)
+        .eq('location_request_message_id', input.contextId)
+        .eq('status', 'awaiting_location')
+        .is('delivery_latitude', null)
+        .is('delivery_longitude', null)
+        .select(LOCATION_ATTACH_COLUMNS);
+
+      if (error) throw new Error(`orders.attachIfPendingDynamic: ${error.message}`);
       const rows = (data ?? []) as Record<string, unknown>[];
       return rows.length > 0 ? toLocationAttachRow(rows[0]) : null;
     },

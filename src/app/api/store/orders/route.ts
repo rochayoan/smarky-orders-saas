@@ -28,7 +28,7 @@ export const maxDuration = 60;
  *
  * La ruta solo cablea dependencias. La lógica vive en
  * `@/lib/orders/web-checkout` (testeable sin base de datos) y la escritura
- * completa ocurre dentro de la RPC `public.create_order_web_v2`, que corre en
+ * completa ocurre dentro de la RPC `public.create_order_web_v3`, que corre en
  * una sola transacción. Aquí no hay ningún INSERT ni UPDATE directo.
  */
 function buildDeps(): WebCheckoutDeps {
@@ -45,10 +45,11 @@ function buildDeps(): WebCheckoutDeps {
     },
 
     async callCreateOrderWeb(params: CreateOrderWebParams): Promise<CreateOrderWebOutcome> {
-      // 6D.1 — se llama create_order_web_v2 (7 args, con p_payment_method). La
-      // legacy create_order_web (6 args) sigue existiendo para el rollout sin
-      // downtime; este código nunca la invoca.
-      const { data, error } = await supabase.rpc('create_order_web_v2', params);
+      // 6D.2C — se llama create_order_web_v3 (misma firma de 7 args que v2). El
+      // servidor deriva delivery_pricing='dynamic' para delivery; el cliente NO
+      // lo envía. v2 y la legacy create_order_web siguen existiendo (rollout sin
+      // downtime), pero este código ya no las invoca.
+      const { data, error } = await supabase.rpc('create_order_web_v3', params);
 
       // `error.code` es el SQLSTATE que lanzó la RPC (P1001/P1002/P1003/22023).
       if (error) return { data: null, errorCode: error.code ?? null };

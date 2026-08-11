@@ -33,6 +33,8 @@ function order(overrides: Partial<LoadedOrder> = {}): LoadedOrder {
     delivery_amount: 0,
     total_amount: 90,
     payment_method: 'cash',
+    delivery_pricing: null,
+    delivery_quote_status: null,
     phone_number_id: PNID,
     location_request_message_id: null,
     items: [{ product_name_snapshot: 'La Fija', quantity: 2, subtotal: 80 }],
@@ -748,5 +750,133 @@ describe('resultado seguro', () => {
       expect(serialized).not.toContain(secret);
     }
     expect(Object.keys(res).sort()).toEqual(['confirmation', 'locationRequest', 'ok', 'orderId']);
+  });
+});
+
+// ── 6D.2C: delivery dinámico — orden invertido y confirmación diferida ───────
+
+/** Pedido dinámico esperando cotización (pending o failed). */
+function dynamicPending(over: Partial<LoadedOrder> = {}): LoadedOrder {
+  return order({
+    delivery_type: 'delivery',
+    status: 'awaiting_location',
+    delivery_pricing: 'dynamic',
+    delivery_quote_status: 'pending',
+    subtotal_amount: 90,
+    delivery_amount: 0,
+    total_amount: 90,
+    ...over,
+  });
+}
+
+/** Pedido dinámico ya cotizado (confirmado, con solicitud de ubicación ya enviada). */
+function dynamicQuoted(over: Partial<LoadedOrder> = {}): LoadedOrder {
+  return order({
+    delivery_type: 'delivery',
+    status: 'confirmed',
+    delivery_pricing: 'dynamic',
+    delivery_quote_status: 'quoted',
+    subtotal_amount: 90,
+    delivery_amount: 16,
+    total_amount: 106,
+    location_request_message_id: 'wamid.LOC1',
+    ...over,
+  });
+}
+
+describe('dispatch dinámico — pending/failed: location sí, confirmation NO', () => {
+  it('pending: envía SOLO location_request; confirmation queda blocked_by_quote', async () => {
+    const h = harness({ loaded: dynamicPending() });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.locationRequest).toBe('sent');
+    expect(res.confirmation).toBe('blocked_by_quote');
+    expect(h.claimed).toEqual(['location_request']); // nunca reclama confirmation
+    expect(h.log).toContain('sendLocationRequest');
+    expect(h.log).not.toContain('sendText');
+    expect(h.log).not.toContain('sendImage');
+  });
+
+  it('failed: mismo comportamiento (location sí, confirmation diferida)', async () => {
+    const h = harness({ loaded: dynamicPending({ delivery_quote_status: 'failed' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.locationRequest).toBe('sent');
+    expect(res.confirmation).toBe('blocked_by_quote');
+    expect(h.claimed).toEqual(['location_request']);
+  });
+});
+
+describe('dispatch dinámico — quoted: confirmation sí, sin reenviar ubicación', () => {
+  it('cash: envía la confirmación con Comida/Delivery/Total y NO reenvía ubicación', async () => {
+    const h = harness({ loaded: dynamicQuoted({ payment_method: 'cash' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('sent');
+    expect(res.locationRequest).toBe('already_sent');
+    expect(h.claimed).toEqual(['confirmation']);
+    expect(h.log).not.toContain('sendLocationRequest');
+
+    const text = h.sentTexts[0];
+    expect(text).toContain('Comida: Bs. 90');
+    expect(text).toContain('Delivery: Bs. 16');
+    expect(text).toContain('Total: Bs. 106');
+    // Nada de kilómetros ni fórmula.
+    expect(text).not.toMatch(/km|kil[oó]metro|Mapbox|tarifa/i);
+  });
+
+  it('qr: envía imagen del QR con caption Comida/Delivery/Total + indicación de pago', async () => {
+    const h = harness({ loaded: dynamicQuoted({ payment_method: 'qr' }) });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('sent');
+    expect(h.log).toContain('sendImage');
+    const { caption } = h.sentImages[0];
+    expect(caption).toContain('Comida: Bs. 90');
+    expect(caption).toContain('Delivery: Bs. 16');
+    expect(caption).toContain('Total: Bs. 106');
+    expect(caption).toContain('Escanea este QR');
+  });
+});
+
+describe('dispatch dinámico — out_of_coverage: nada que enviar', () => {
+  it('confirmation bloqueada y ubicación no aplica', async () => {
+    const h = harness({
+      loaded: dynamicPending({ delivery_quote_status: 'out_of_coverage' }),
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.confirmation).toBe('blocked_by_quote');
+    expect(res.locationRequest).toBe('not_applicable');
+    expect(h.claimed).toEqual([]); // no reclama nada
+    expect(h.log).not.toContain('sendText');
+    expect(h.log).not.toContain('sendImage');
+    expect(h.log).not.toContain('sendLocationRequest');
+  });
+});
+
+describe('dispatchSingleNotification dinámico (worker tras la cotización)', () => {
+  it('confirmation de un dinámico quoted se envía con el copy dinámico', async () => {
+    const h = harness({ loaded: dynamicQuoted({ payment_method: 'cash' }) });
+    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation');
+
+    expect(r).toEqual({ notificationType: 'confirmation', outcome: 'sent', sendAttempted: true });
+    expect(h.sentTexts[0]).toContain('Total: Bs. 106');
+  });
+
+  it('confirmation bloqueada por la RPC (quote_not_applied) → sin envío ni intento', async () => {
+    const h = harness({
+      loaded: dynamicPending(),
+      claims: { confirmation: { claimed: false, reason: 'quote_not_applied' } },
+    });
+    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation');
+
+    expect(r).toEqual({
+      notificationType: 'confirmation',
+      outcome: 'blocked_by_quote',
+      sendAttempted: false,
+    });
+    expect(h.log).not.toContain('sendText');
+    expect(h.log).not.toContain('sendImage');
   });
 });

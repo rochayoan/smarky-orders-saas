@@ -10,6 +10,7 @@ import {
 } from '@/lib/orders/service';
 import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
+import { quoteDynamicDeliveryForOrder } from '@/lib/delivery/quote-service';
 import {
   handleKapsoWebhook,
   type InsertProcessingInput,
@@ -20,6 +21,10 @@ import {
 // Requiere APIs de Node (crypto, service_role) — no Edge. Siempre dinámico.
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+// 6D.2C: al recibir la ubicación de un delivery dinámico se consulta Mapbox
+// (con un reintento) y se envía la confirmación de forma síncrona; se amplía el
+// presupuesto de la invocación como en la ruta de checkout.
+export const maxDuration = 60;
 
 /** Código Postgres de violación de unicidad. */
 const UNIQUE_VIOLATION = '23505';
@@ -119,6 +124,8 @@ export async function POST(request: Request): Promise<Response> {
       ensureLocationRequest: ensureLocationRequestForOrder,
       attachOrderLocation: attachLocationForOrder,
       sendMenuCta: sendMenuCtaMessage,
+      // Fase 6D.2C: cotización de delivery dinámico tras guardar el GPS.
+      quoteDynamicDelivery: quoteDynamicDeliveryForOrder,
       // Fase 5.2D.5C: reconciliación de eventos salientes de Kapso.
       outbound: createSupabaseOutboundStore(supabase),
     });

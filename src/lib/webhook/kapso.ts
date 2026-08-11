@@ -74,6 +74,15 @@ export interface SendMenuCtaInput {
 export type SendMenuCta = (input: SendMenuCtaInput) => Promise<KapsoSendResult>;
 
 /**
+ * Cotización de delivery dinámico inyectada (Fase 6D.2C). La implementación real
+ * (server-only) consulta Mapbox, calcula la tarifa y aplica la cotización o marca
+ * failed / out_of_coverage. NUNCA lanza: devuelve un resultado tipado que aquí se
+ * ignora (el webhook ya respondió por la ubicación). Solo se invoca para pedidos
+ * que siguen `awaiting_location` tras adjuntar el GPS (delivery dinámico).
+ */
+export type QuoteDynamicDelivery = (orderId: string) => Promise<unknown>;
+
+/**
  * Fallo real al enviar la solicitud de ubicación: el caller marca el evento
  * `failed` (reintentable) y responde 500. El mensaje solo lleva el código de
  * error tipado (nunca teléfono, API keys ni bodies).
@@ -141,6 +150,12 @@ export interface HandleKapsoWebhookParams {
   ensureLocationRequest: EnsureLocationRequest;
   attachOrderLocation: AttachOrderLocation;
   sendMenuCta: SendMenuCta;
+  /**
+   * Cotización de delivery dinámico (Fase 6D.2C). Opcional: sin ella el webhook
+   * solo guarda el GPS (comportamiento previo) y no cotiza. La cotización real es
+   * server-only y nunca lanza.
+   */
+  quoteDynamicDelivery?: QuoteDynamicDelivery;
   /**
    * Store de reconciliación outbound (Fase 5.2D.5C). Opcional: si no se inyecta,
    * los eventos salientes de Kapso se ignoran con 200 (comportamiento previo),
@@ -250,6 +265,7 @@ async function processMessage(
     ensureLocationRequest: EnsureLocationRequest;
     attachOrderLocation: AttachOrderLocation;
     sendMenuCta: SendMenuCta;
+    quoteDynamicDelivery?: QuoteDynamicDelivery;
   },
 ): Promise<Record<string, unknown>> {
   const { message, conversationPhone, from } = ctx;
@@ -310,6 +326,20 @@ async function processMessage(
     if (attach.result === 'concurrent_update') {
       // Fallo transitorio: el evento queda failed y puede reclamarse de nuevo.
       throw new LocationAttachRetryError();
+    }
+
+    // 6D.2C: si tras adjuntar el pedido sigue `awaiting_location`, es un delivery
+    // dinámico (legacy pasa a `confirmed`). Se cotiza con Mapbox. La cotización
+    // nunca lanza y su resultado no altera la respuesta de la ubicación: un
+    // reenvío de GPS con quote='failed' vuelve a cotizar (el orquestador decide
+    // por el estado del pedido, no por "primera vez"). quoted/out_of_coverage no
+    // recotizan.
+    if (
+      (attach.result === 'attached' || attach.result === 'already_attached') &&
+      attach.order.status === 'awaiting_location' &&
+      deps.quoteDynamicDelivery
+    ) {
+      await deps.quoteDynamicDelivery(attach.order.id);
     }
 
     return locationBody(attach);
@@ -477,6 +507,7 @@ export async function handleKapsoWebhook(
         ensureLocationRequest,
         attachOrderLocation,
         sendMenuCta,
+        quoteDynamicDelivery: params.quoteDynamicDelivery,
       });
     } else {
       const outboundResult = await processOutboundEvent(outboundParsed!, params.outbound!);

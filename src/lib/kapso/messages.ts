@@ -94,6 +94,17 @@ export function buildTextPayload(toDigits: string, text: string) {
 export const PAYMENT_QR_URL = 'https://la-fija-orders.vercel.app/payment/qr.png';
 
 /**
+ * Texto para el cliente cuando su ubicación queda FUERA de la zona de delivery
+ * (> 18 km de ruta real, Fase 6D.2C). Copy corto y neutro; sin kilómetros, sin
+ * tarifa, sin detalles de Mapbox. Se envía como texto directo best-effort (NO
+ * crea fila en order_notifications) y una sola vez, únicamente cuando
+ * `mark_delivery_quote_result` confirma la transición real a out_of_coverage.
+ */
+export const OUT_OF_COVERAGE_TEXT =
+  'Lo sentimos 😔 tu ubicación está fuera de nuestra zona de delivery. ' +
+  'Escríbenos y coordinamos una alternativa para tu pedido.';
+
+/**
  * Payload de un mensaje de imagen por enlace (formato Kapso/WhatsApp Cloud).
  *
  * `imageUrl` debe ser una URL pública https. `caption` viaja verbatim como pie

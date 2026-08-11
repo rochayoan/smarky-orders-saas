@@ -1,6 +1,18 @@
-import type { DeliveryType, OrderStatus, PaymentMethod } from '@/types';
+import type {
+  DeliveryPricing,
+  DeliveryQuoteStatus,
+  DeliveryType,
+  OrderStatus,
+  PaymentMethod,
+} from '@/types';
 import { PAYMENT_QR_URL } from '@/lib/kapso/messages';
-import { buildConfirmationText, buildQrPaymentCaption, type NotifyItem } from './notify-text';
+import {
+  buildConfirmationText,
+  buildDynamicDeliveryConfirmationText,
+  buildQrPaymentCaption,
+  type ConfirmationTextResult,
+  type NotifyItem,
+} from './notify-text';
 import { classifySendFailure } from './retry-policy';
 import { isAmbiguousError, type RecoveryStatus } from './recovery-state';
 
@@ -35,6 +47,8 @@ export type ClaimDenialReason =
   | 'requires_reconciliation'
   | 'not_scheduled'
   | 'confirmation_not_sent'
+  /** 6D.2C: confirmación de delivery dinámico aún sin cotización aplicada. */
+  | 'quote_not_applied'
   | 'max_attempts_reached'
   | 'terminal'
   | 'manual_review_required'
@@ -57,6 +71,14 @@ export interface LoadedOrder {
    * del WhatsApp Flow) → confirmación de texto, exactamente como antes.
    */
   payment_method: PaymentMethod | null;
+  /**
+   * Modo de tarificación (6D.2C). `'dynamic'` invierte el orden confirmation ↔
+   * location y difiere la confirmación hasta que la cotización esté aplicada.
+   * `null` (legacy / pickup / Flow) conserva el comportamiento actual exacto.
+   */
+  delivery_pricing: DeliveryPricing | null;
+  /** Estado de la cotización dinámica (6D.2C). `'quoted'` habilita la confirmación. */
+  delivery_quote_status: DeliveryQuoteStatus | null;
   /** Proviene de menu_sessions vía orders.menu_session_id. */
   phone_number_id: string;
   location_request_message_id: string | null;
@@ -140,6 +162,8 @@ type SharedOutcome =
   | 'max_attempts_reached'
   /** Hay trabajo, pero sin programación explícita: nadie lo tomará solo. */
   | 'not_scheduled'
+  /** 6D.2C: confirmación de delivery dinámico diferida hasta aplicar la cotización. */
+  | 'blocked_by_quote'
   /** Sin fila de notificación. */
   | 'not_initialized'
   /** Rechazo que este código no conoce: nunca se envía. */
@@ -216,6 +240,9 @@ function outcomeFromDeniedClaim(claim: Extract<ClaimResult, { claimed: false }>)
       return 'not_scheduled';
     case 'confirmation_not_sent':
       return 'blocked_by_confirmation' as SharedOutcome;
+    case 'quote_not_applied':
+      // 6D.2C: la confirmación dinámica espera la cotización. No es un fallo.
+      return 'blocked_by_quote';
     case 'max_attempts_reached':
       return 'max_attempts_reached';
     case 'terminal':
@@ -449,6 +476,74 @@ async function loadDispatchableOrder(
   return { ok: true, order };
 }
 
+/** ¿El pedido es un delivery de tarificación dinámica (6D.2C)? */
+function isDynamicDelivery(order: LoadedOrder): boolean {
+  return order.delivery_type === 'delivery' && order.delivery_pricing === 'dynamic';
+}
+
+/**
+ * Elige el texto de confirmación según el pedido. Un delivery dinámico YA
+ * cotizado usa el copy con montos reales (Comida/Delivery/Total, sin kilómetros
+ * ni fórmula); todo lo demás conserva el texto de siempre (incluye ítems).
+ */
+function buildConfirmationForOrder(order: LoadedOrder): ConfirmationTextResult {
+  if (isDynamicDelivery(order)) {
+    return {
+      ok: true,
+      text: buildDynamicDeliveryConfirmationText({
+        order_number: order.order_number,
+        subtotal_amount: order.subtotal_amount,
+        delivery_amount: order.delivery_amount,
+        total_amount: order.total_amount,
+      }),
+    };
+  }
+  return buildConfirmationText({
+    order_number: order.order_number,
+    delivery_type: order.delivery_type,
+    subtotal_amount: order.subtotal_amount,
+    total_amount: order.total_amount,
+    items: order.items,
+  });
+}
+
+/**
+ * Despacho de un delivery DINÁMICO (6D.2C) — orden INVERTIDO respecto a legacy:
+ *
+ *   awaiting_location + pending/failed → SOLO location_request; la confirmación
+ *                                        queda `blocked_by_quote` (defensa TS,
+ *                                        además del gate SQL de 0011).
+ *   confirmed + quoted                 → SOLO confirmation; la ubicación ya se
+ *                                        envió al crear el pedido (already_sent).
+ *   out_of_coverage / otro             → nada: confirmación bloqueada.
+ */
+async function dispatchDynamic(
+  store: NotificationStore,
+  sender: NotificationSender,
+  order: LoadedOrder,
+): Promise<DispatchResult> {
+  const quote = order.delivery_quote_status;
+
+  if (order.status === 'confirmed' && quote === 'quoted') {
+    const built = buildConfirmationForOrder(order);
+    if (!built.ok) {
+      return makeResult(order.id, 'not_initialized', 'not_applicable', 'missing_items');
+    }
+    const confirmation = (await processConfirmation(store, sender, order, built.text)).outcome;
+    // La solicitud de ubicación ya salió al crear el pedido: no se reenvía.
+    return makeResult(order.id, confirmation, 'already_sent');
+  }
+
+  if (order.status === 'awaiting_location' && (quote === 'pending' || quote === 'failed')) {
+    // location-first: la confirmación está diferida hasta la cotización.
+    const locationRequest = (await processLocationRequest(store, sender, order)).outcome;
+    return makeResult(order.id, 'blocked_by_quote', locationRequest);
+  }
+
+  // out_of_coverage u otro estado no despachable: nada que enviar aquí.
+  return makeResult(order.id, 'blocked_by_quote', 'not_applicable');
+}
+
 async function dispatch(
   store: NotificationStore,
   sender: NotificationSender,
@@ -459,13 +554,13 @@ async function dispatch(
     if (!loaded.ok) return makeResult(orderId, 'not_initialized', 'not_applicable', loaded.reason);
     const order = loaded.order;
 
-    const built = buildConfirmationText({
-      order_number: order.order_number,
-      delivery_type: order.delivery_type,
-      subtotal_amount: order.subtotal_amount,
-      total_amount: order.total_amount,
-      items: order.items,
-    });
+    // 6D.2C: delivery dinámico invierte el orden y difiere la confirmación.
+    if (isDynamicDelivery(order)) {
+      return dispatchDynamic(store, sender, order);
+    }
+
+    // Legacy / pickup: comportamiento EXACTO al anterior.
+    const built = buildConfirmationForOrder(order);
     if (!built.ok) {
       return makeResult(orderId, 'not_initialized', 'not_applicable', 'missing_items');
     }
@@ -530,13 +625,7 @@ export async function dispatchSingleNotification(
     const order = loaded.order;
 
     if (notificationType === 'confirmation') {
-      const built = buildConfirmationText({
-        order_number: order.order_number,
-        delivery_type: order.delivery_type,
-        subtotal_amount: order.subtotal_amount,
-        total_amount: order.total_amount,
-        items: order.items,
-      });
+      const built = buildConfirmationForOrder(order);
       if (!built.ok) {
         return { notificationType, outcome: 'not_initialized', sendAttempted: false };
       }

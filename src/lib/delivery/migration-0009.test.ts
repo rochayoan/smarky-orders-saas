@@ -125,10 +125,10 @@ describe('0009 — grants (solo service_role)', () => {
   }
 });
 
-describe('runtime AÚN llama create_order_web_v2 (v3 no activado)', () => {
-  it('la ruta de checkout sigue apuntando a v2, no a v3', () => {
-    expect(routeSource).toContain("create_order_web_v2");
-    expect(routeSource).not.toContain('create_order_web_v3');
+describe('runtime activa create_order_web_v3 (6D.2C)', () => {
+  it('la ruta de checkout llama v3 y ya NO llama v2', () => {
+    expect(routeSource).toContain('create_order_web_v3');
+    expect(routeSource).not.toContain("rpc('create_order_web_v2'");
   });
 });
 

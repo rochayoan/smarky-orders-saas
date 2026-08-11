@@ -74,6 +74,7 @@ export class NotificationPersistenceError extends Error {
 export const ORDER_SELECT =
   'id, order_number, customer_phone, customer_name, delivery_type, status, ' +
   'subtotal_amount, delivery_amount, total_amount, payment_method, menu_session_id, ' +
+  'delivery_pricing, delivery_quote_status, ' +
   'location_request_message_id, ' +
   'menu_session:menu_sessions!orders_menu_session_id_fk ( phone_number_id ), ' +
   'items:order_items ( product_name_snapshot, quantity, subtotal )';
@@ -178,6 +179,14 @@ export function createSupabaseNotificationStore(supabase: SupabaseClient): Notif
         payment_method:
           row.payment_method === 'cash' || row.payment_method === 'qr'
             ? row.payment_method
+            : null,
+        delivery_pricing: row.delivery_pricing === 'dynamic' ? 'dynamic' : null,
+        delivery_quote_status:
+          row.delivery_quote_status === 'pending' ||
+          row.delivery_quote_status === 'quoted' ||
+          row.delivery_quote_status === 'failed' ||
+          row.delivery_quote_status === 'out_of_coverage'
+            ? row.delivery_quote_status
             : null,
         phone_number_id: phoneNumberId,
         location_request_message_id: (row.location_request_message_id as string | null) ?? null,

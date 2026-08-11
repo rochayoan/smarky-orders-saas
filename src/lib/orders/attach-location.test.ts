@@ -19,6 +19,7 @@ function row(overrides: Partial<LocationOrderRow> = {}): LocationOrderRow {
     delivery_latitude: null,
     delivery_longitude: null,
     confirmed_at: null,
+    delivery_pricing: null,
     ...overrides,
   };
 }
@@ -82,6 +83,34 @@ class FakeAttachStore implements AttachLocationStore {
         status: 'confirmed',
         // Espeja el UPDATE atómico real: SET …, confirmed_at = input.confirmedAt.
         confirmed_at: input.confirmedAt,
+      };
+      return { ...this.row };
+    }
+    return null;
+  }
+
+  /** 6D.2C: guarda GPS SIN confirmar (status permanece awaiting_location). */
+  async attachIfPendingDynamic(input: {
+    orderId: string;
+    contextId: string;
+    latitude: number;
+    longitude: number;
+    address: string | null;
+    name: string | null;
+  }): Promise<LocationOrderRow | null> {
+    this.attachCalls += 1;
+    if (this.loseRace) return null;
+    if (
+      this.row &&
+      this.row.status === 'awaiting_location' &&
+      this.row.delivery_latitude === null &&
+      this.row.delivery_longitude === null
+    ) {
+      this.row = {
+        ...this.row,
+        delivery_latitude: input.latitude,
+        delivery_longitude: input.longitude,
+        // NO toca status ni confirmed_at: sigue awaiting_location.
       };
       return { ...this.row };
     }
@@ -260,5 +289,47 @@ describe('attachLocation — consistencia de confirmed_at (Fase 5.2D.5A.1)', () 
     expect(res).toEqual({ result: 'invalid_status' });
     expect(store.attachCalls).toBe(0);
     expect(store.row?.confirmed_at).toBeNull();
+  });
+});
+
+describe('attachLocation — delivery DINÁMICO (6D.2C): GPS sin confirmar', () => {
+  it('dynamic: guarda coordenadas pero MANTIENE awaiting_location (no confirma)', async () => {
+    const store = new FakeAttachStore(row({ delivery_pricing: 'dynamic' }));
+    const res = await attachLocation(store, input());
+
+    expect(res.result).toBe('attached');
+    if (res.result === 'attached') {
+      expect(res.order.status).toBe('awaiting_location');
+    }
+    expect(store.row?.delivery_latitude).toBe(-17.7833);
+    expect(store.row?.delivery_longitude).toBe(-63.1821);
+    // Clave: NO confirma ni sella confirmed_at (lo hará la cotización).
+    expect(store.row?.status).toBe('awaiting_location');
+    expect(store.row?.confirmed_at).toBeNull();
+  });
+
+  it('dynamic con quote failed: reenvío con MISMAS coords → already_attached (sigue awaiting_location)', async () => {
+    // GPS ya guardado; el pedido dinámico sigue esperando (quote failed).
+    const store = new FakeAttachStore(
+      row({
+        delivery_pricing: 'dynamic',
+        status: 'awaiting_location',
+        delivery_latitude: -17.7833,
+        delivery_longitude: -63.1821,
+      }),
+    );
+    const res = await attachLocation(store, input());
+    expect(res.result).toBe('already_attached');
+    if (res.result === 'already_attached') {
+      expect(res.order.status).toBe('awaiting_location');
+    }
+    expect(store.attachCalls).toBe(0); // no reescribe el GPS
+  });
+
+  it('legacy (pricing null) conserva el comportamiento: GPS + confirmed', async () => {
+    const store = new FakeAttachStore(row({ delivery_pricing: null }));
+    const res = await attachLocation(store, input());
+    expect(res.result).toBe('attached');
+    expect(store.row?.status).toBe('confirmed');
   });
 });
