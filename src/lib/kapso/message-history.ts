@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { normalizePhone } from '@/lib/phone';
+import { classifyOutboundType, type OutboundMessageType } from './outbound-classify';
 
 /**
  * Lectura del historial de mensajes de Kapso — módulo puro (sin `server-only`).
@@ -196,7 +197,9 @@ export type KapsoMessageHistory = ReturnType<typeof createKapsoMessageHistory>;
 
 // ── Normalización de mensajes salientes ────────────────────────────────────
 
-export type OutboundMessageType = 'confirmation' | 'location_request' | 'unknown';
+// El tipo y la clasificación viven en el módulo compartido (paridad con el
+// webhook). Se re-exporta para no romper importadores existentes.
+export type { OutboundMessageType } from './outbound-classify';
 
 /**
  * Forma mínima con la que trabaja la reconciliación. NO debe registrarse
@@ -310,19 +313,15 @@ export function normalizeOutboundMessage(raw: unknown): NormalizedOutboundMessag
   // El número de pedido es el token de emparejamiento; se extrae del cuerpo/caption.
   const orderNumber = extractOrderNumber(bodyText);
 
-  let type: OutboundMessageType = 'unknown';
-  if (msg.type === 'text' && str(text?.body)) {
-    type = 'confirmation';
-  } else if (interactiveType === 'location_request_message') {
-    type = 'location_request';
-  } else if (msg.type === 'image' && orderNumber !== null) {
-    // 6D.1: confirmación enviada como IMAGEN del QR. NO es un "image =
-    // confirmation" ciego: se exige que la caption lleve un número de pedido
-    // (ORD-XXXXXX); sin él, la imagen queda 'unknown'. El matcher, además,
-    // valida destinatario + número + ventana temporal. Otras imágenes futuras
-    // (sin order_number en la caption) NO se clasifican como confirmación.
-    type = 'confirmation';
-  }
+  // 6D.2C: clasificación DETERMINISTA compartida con el webhook. Distingue
+  // order_received (texto de recepción) de confirmation (texto/imagen con montos
+  // o «¡Recibí…» legacy), evitando la colisión "todo texto → confirmation".
+  const type: OutboundMessageType = classifyOutboundType({
+    messageKind: str(msg.type),
+    interactiveType,
+    bodyText,
+    orderNumber,
+  });
 
   // El timestamp puede llegar como Unix (segundos o ms) o como ISO.
   const timestampMs = parseKapsoTimestamp(msg.timestamp ?? msg.created_at);

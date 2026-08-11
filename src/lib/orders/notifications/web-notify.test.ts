@@ -42,7 +42,11 @@ function order(overrides: Partial<LoadedOrder> = {}): LoadedOrder {
   };
 }
 
+const ORDER_RECEIVED_NOTIF = 'aaaaaaaa-0000-4000-8000-000000000003';
+const ORDER_RECEIVED_TOKEN = 'bbbbbbbb-0000-4000-8000-000000000003';
+
 const CLAIM_OK: Record<NotificationType, ClaimResult> = {
+  order_received: { claimed: true, notificationId: ORDER_RECEIVED_NOTIF, claimToken: ORDER_RECEIVED_TOKEN },
   confirmation: { claimed: true, notificationId: CONFIRM_NOTIF, claimToken: CONFIRM_TOKEN },
   location_request: { claimed: true, notificationId: LOCATION_NOTIF, claimToken: LOCATION_TOKEN },
 };
@@ -98,6 +102,12 @@ function harness(options: {
       claimed.push(type);
       if (options.claimThrows) throw new Error('boom');
       return options.claims?.[type] ?? CLAIM_OK[type];
+    },
+    async markOrderReceivedSent(notificationId, claimToken, wamid) {
+      log.push('markOrderReceivedSent');
+      markConfirmationCalls.push({ notificationId, claimToken, value: wamid });
+      if (options.markConfirmationSentThrows) throw new Error('boom-markSent');
+      return options.markConfirmationSent ?? true;
     },
     async markConfirmationSent(notificationId, claimToken, wamid) {
       log.push('markConfirmationSent');
@@ -784,26 +794,43 @@ function dynamicQuoted(over: Partial<LoadedOrder> = {}): LoadedOrder {
   });
 }
 
-describe('dispatch dinámico — pending/failed: location sí, confirmation NO', () => {
-  it('pending: envía SOLO location_request; confirmation queda blocked_by_quote', async () => {
+describe('dispatch dinámico — pending/failed: order_received → location, confirmation NO', () => {
+  it('pending: envía order_received y LUEGO location_request; confirmation blocked_by_quote', async () => {
     const h = harness({ loaded: dynamicPending() });
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
+    expect(res.orderReceived).toBe('sent');
     expect(res.locationRequest).toBe('sent');
     expect(res.confirmation).toBe('blocked_by_quote');
-    expect(h.claimed).toEqual(['location_request']); // nunca reclama confirmation
-    expect(h.log).toContain('sendLocationRequest');
-    expect(h.log).not.toContain('sendText');
+    // Orden estricto: recepción (texto) antes que la solicitud de ubicación.
+    expect(h.claimed).toEqual(['order_received', 'location_request']);
+    expect(h.log.indexOf('sendText')).toBeLessThan(h.log.indexOf('sendLocationRequest'));
     expect(h.log).not.toContain('sendImage');
+    // El texto de recepción, no una confirmación.
+    expect(h.sentTexts[0]).toContain('Recibimos tu pedido');
   });
 
-  it('failed: mismo comportamiento (location sí, confirmation diferida)', async () => {
+  it('failed: mismo comportamiento (order_received → location, confirmation diferida)', async () => {
     const h = harness({ loaded: dynamicPending({ delivery_quote_status: 'failed' }) });
     const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
 
+    expect(res.orderReceived).toBe('sent');
     expect(res.locationRequest).toBe('sent');
     expect(res.confirmation).toBe('blocked_by_quote');
-    expect(h.claimed).toEqual(['location_request']);
+    expect(h.claimed).toEqual(['order_received', 'location_request']);
+  });
+
+  it('order_received bloqueada (no sent) → location NO se adelanta', async () => {
+    const h = harness({
+      loaded: dynamicPending(),
+      claims: { order_received: { claimed: false, reason: 'in_flight', status: 'sending' } },
+    });
+    const res = await dispatchExisting(h.store, h.sender, ORDER_ID);
+
+    expect(res.locationRequest).toBe('blocked_by_order_received');
+    expect(res.confirmation).toBe('blocked_by_quote');
+    expect(h.claimed).toEqual(['order_received']); // no reclama location
+    expect(h.log).not.toContain('sendLocationRequest');
   });
 });
 

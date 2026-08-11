@@ -9,6 +9,7 @@ import { PAYMENT_QR_URL } from '@/lib/kapso/messages';
 import {
   buildConfirmationText,
   buildDynamicDeliveryConfirmationText,
+  buildOrderReceivedText,
   buildQrPaymentCaption,
   type ConfirmationTextResult,
   type NotifyItem,
@@ -28,7 +29,7 @@ import { isAmbiguousError, type RecoveryStatus } from './recovery-state';
  * store o del sender se traduce a un resultado tipado y seguro.
  */
 
-export type NotificationType = 'confirmation' | 'location_request';
+export type NotificationType = 'order_received' | 'confirmation' | 'location_request';
 
 /**
  * Estados persistidos. Se reexporta el tipo canónico de `recovery-state` para
@@ -47,6 +48,8 @@ export type ClaimDenialReason =
   | 'requires_reconciliation'
   | 'not_scheduled'
   | 'confirmation_not_sent'
+  /** 6D.2C: la ubicación dinámica espera a que order_received esté enviado. */
+  | 'order_received_not_sent'
   /** 6D.2C: confirmación de delivery dinámico aún sin cotización aplicada. */
   | 'quote_not_applied'
   | 'max_attempts_reached'
@@ -101,6 +104,8 @@ export interface NotificationStore {
   initialize(orderId: string): Promise<void>;
   loadOrder(orderId: string): Promise<LoadedOrder | null>;
   claim(orderId: string, notificationType: NotificationType): Promise<ClaimResult>;
+  /** Cierra order_received (texto simple, 6D.2C). Misma RPC de cierre que confirmation. */
+  markOrderReceivedSent(notificationId: string, claimToken: string, wamid: string): Promise<boolean>;
   markConfirmationSent(notificationId: string, claimToken: string, wamid: string): Promise<boolean>;
   markLocationSent(notificationId: string, claimToken: string, wamid: string): Promise<boolean>;
   markFailed(notificationId: string, claimToken: string, errorCode: string): Promise<boolean>;
@@ -171,18 +176,25 @@ type SharedOutcome =
 
 export type ConfirmationOutcome = SharedOutcome;
 
+/** 6D.2C: outcome del mensaje de recepción (order_received). */
+export type OrderReceivedOutcome = SharedOutcome | 'not_applicable';
+
 export type LocationOutcome =
   | SharedOutcome
   /** Pickup: la ubicación no aplica. */
   | 'not_applicable'
-  /** Delivery cuya confirmación aún no está enviada. */
-  | 'blocked_by_confirmation';
+  /** Delivery legacy cuya confirmación aún no está enviada. */
+  | 'blocked_by_confirmation'
+  /** 6D.2C: delivery dinámico cuya recepción (order_received) aún no está enviada. */
+  | 'blocked_by_order_received';
 
 export type DispatchReason = 'invalid_order' | 'missing_items' | 'persistence_error';
 
 export interface DispatchResult {
   ok: boolean;
   orderId: string;
+  /** 6D.2C: presente solo en el flujo dinámico (3 mensajes). Ausente en legacy/pickup. */
+  orderReceived?: OrderReceivedOutcome;
   confirmation: ConfirmationOutcome;
   locationRequest: LocationOutcome;
   /** Presente solo cuando el dispatch no pudo procesarse (carga o infra). */
@@ -240,6 +252,9 @@ function outcomeFromDeniedClaim(claim: Extract<ClaimResult, { claimed: false }>)
       return 'not_scheduled';
     case 'confirmation_not_sent':
       return 'blocked_by_confirmation' as SharedOutcome;
+    case 'order_received_not_sent':
+      // 6D.2C: la ubicación dinámica espera a que order_received esté enviado.
+      return 'blocked_by_order_received' as SharedOutcome;
     case 'quote_not_applied':
       // 6D.2C: la confirmación dinámica espera la cotización. No es un fallo.
       return 'blocked_by_quote';
@@ -259,8 +274,11 @@ function confirmationFromDeniedClaim(
   claim: Extract<ClaimResult, { claimed: false }>,
 ): ConfirmationOutcome {
   const outcome = outcomeFromDeniedClaim(claim);
-  // La confirmación no depende de nadie: ese motivo no le aplica.
-  return outcome === ('blocked_by_confirmation' as SharedOutcome) ? 'unknown' : outcome;
+  // Motivos que pertenecen a la ubicación, no a la confirmación: se neutralizan.
+  return outcome === ('blocked_by_confirmation' as SharedOutcome) ||
+    outcome === ('blocked_by_order_received' as SharedOutcome)
+    ? 'unknown'
+    : outcome;
 }
 
 function locationFromDeniedClaim(claim: Extract<ClaimResult, { claimed: false }>): LocationOutcome {
@@ -420,6 +438,39 @@ async function processLocationRequest(
   return { outcome: marked ? 'sent' : 'unknown', sendAttempted: true };
 }
 
+/** Un claim denegado de order_received: no depende de nadie, se reporta tal cual. */
+function orderReceivedFromDeniedClaim(
+  claim: Extract<ClaimResult, { claimed: false }>,
+): OrderReceivedOutcome {
+  return outcomeFromDeniedClaim(claim) as OrderReceivedOutcome;
+}
+
+/**
+ * Procesa el mensaje de RECEPCIÓN (order_received, 6D.2C) — texto simple. Es el
+ * PRIMER mensaje del flujo dinámico; su cierre usa la misma RPC de "sent" que la
+ * confirmación (texto sin doble escritura). No depende de ninguna otra notificación.
+ */
+async function processOrderReceived(
+  store: NotificationStore,
+  sender: NotificationSender,
+  order: LoadedOrder,
+): Promise<OneNotificationResult<OrderReceivedOutcome>> {
+  const claim = await store.claim(order.id, 'order_received');
+  if (!claim.claimed) return { outcome: orderReceivedFromDeniedClaim(claim), sendAttempted: false };
+
+  const text = buildOrderReceivedText(order.order_number);
+  const sent = await safeSend(() => sender.sendText(order.customer_phone, text, order.phone_number_id));
+  if (!sent.ok) {
+    await safeMarkFailed(store, claim.notificationId, claim.claimToken, sent.error);
+    return { outcome: outcomeFromSendFailure(sent.error), sendAttempted: true };
+  }
+
+  const marked = await safeMarkSent(() =>
+    store.markOrderReceivedSent(claim.notificationId, claim.claimToken, sent.wamid),
+  );
+  return { outcome: marked ? 'sent' : 'unknown', sendAttempted: true };
+}
+
 /**
  * Carga el pedido, valida y procesa confirmación (+ ubicación en delivery).
  * Envuelto en un único try/catch: cualquier error se reporta como
@@ -507,15 +558,48 @@ function buildConfirmationForOrder(order: LoadedOrder): ConfirmationTextResult {
   });
 }
 
+/** ¿Es un outcome "benigno" (sin fallo) para computar `ok` en el flujo dinámico? */
+function isBenignDynamicOutcome(outcome: string): boolean {
+  return (
+    outcome === 'sent' ||
+    outcome === 'already_sent' ||
+    outcome === 'not_applicable' ||
+    outcome === 'blocked_by_quote' ||
+    outcome === 'blocked_by_order_received'
+  );
+}
+
+/** Resultado del flujo dinámico (3 mensajes). `ok` = ningún fallo en las fases. */
+function makeDynamicResult(
+  orderId: string,
+  orderReceived: OrderReceivedOutcome,
+  locationRequest: LocationOutcome,
+  confirmation: ConfirmationOutcome,
+  reason?: DispatchReason,
+): DispatchResult {
+  const ok =
+    !reason &&
+    isBenignDynamicOutcome(orderReceived) &&
+    isBenignDynamicOutcome(locationRequest) &&
+    isBenignDynamicOutcome(confirmation);
+  return reason
+    ? { ok, orderId, orderReceived, confirmation, locationRequest, reason }
+    : { ok, orderId, orderReceived, confirmation, locationRequest };
+}
+
 /**
- * Despacho de un delivery DINÁMICO (6D.2C) — orden INVERTIDO respecto a legacy:
+ * Despacho de un delivery DINÁMICO (6D.2C) — TRES fases en orden estricto:
  *
- *   awaiting_location + pending/failed → SOLO location_request; la confirmación
- *                                        queda `blocked_by_quote` (defensa TS,
- *                                        además del gate SQL de 0011).
- *   confirmed + quoted                 → SOLO confirmation; la ubicación ya se
- *                                        envió al crear el pedido (already_sent).
- *   out_of_coverage / otro             → nada: confirmación bloqueada.
+ *   awaiting_location + pending/failed:
+ *     1. order_received; si NO queda enviado → la ubicación queda
+ *        `blocked_by_order_received` y la confirmación `blocked_by_quote`.
+ *     2. location_request (solo tras order_received sent).
+ *   confirmed + quoted:
+ *     3. confirmation (order_received y ubicación ya salieron: already_sent).
+ *   out_of_coverage / otro: nada (confirmación bloqueada).
+ *
+ * Defensa en profundidad: el orden también lo impone el gate SQL (claim), que es
+ * la barrera final ante concurrencia/recovery.
  */
 async function dispatchDynamic(
   store: NotificationStore,
@@ -524,24 +608,29 @@ async function dispatchDynamic(
 ): Promise<DispatchResult> {
   const quote = order.delivery_quote_status;
 
+  // Fase 3: cotizado → confirmación final.
   if (order.status === 'confirmed' && quote === 'quoted') {
     const built = buildConfirmationForOrder(order);
     if (!built.ok) {
-      return makeResult(order.id, 'not_initialized', 'not_applicable', 'missing_items');
+      return makeDynamicResult(order.id, 'already_sent', 'already_sent', 'not_initialized', 'missing_items');
     }
     const confirmation = (await processConfirmation(store, sender, order, built.text)).outcome;
-    // La solicitud de ubicación ya salió al crear el pedido: no se reenvía.
-    return makeResult(order.id, confirmation, 'already_sent');
+    return makeDynamicResult(order.id, 'already_sent', 'already_sent', confirmation);
   }
 
+  // Fases 1 y 2: esperando ubicación, aún sin cotizar.
   if (order.status === 'awaiting_location' && (quote === 'pending' || quote === 'failed')) {
-    // location-first: la confirmación está diferida hasta la cotización.
+    const orderReceived = (await processOrderReceived(store, sender, order)).outcome;
+    if (orderReceived !== 'sent' && orderReceived !== 'already_sent') {
+      // La ubicación NO se adelanta a la recepción; la confirmación espera la quote.
+      return makeDynamicResult(order.id, orderReceived, 'blocked_by_order_received', 'blocked_by_quote');
+    }
     const locationRequest = (await processLocationRequest(store, sender, order)).outcome;
-    return makeResult(order.id, 'blocked_by_quote', locationRequest);
+    return makeDynamicResult(order.id, orderReceived, locationRequest, 'blocked_by_quote');
   }
 
   // out_of_coverage u otro estado no despachable: nada que enviar aquí.
-  return makeResult(order.id, 'blocked_by_quote', 'not_applicable');
+  return makeDynamicResult(order.id, 'already_sent', 'not_applicable', 'blocked_by_quote');
 }
 
 async function dispatch(
@@ -623,6 +712,13 @@ export async function dispatchSingleNotification(
       return { notificationType, outcome: 'not_initialized', sendAttempted: false };
     }
     const order = loaded.order;
+
+    if (notificationType === 'order_received') {
+      // 6D.2C: texto de recepción (solo delivery dinámico). El gate SQL ya impide
+      // reclamarlo en pickup/legacy (no existe la fila).
+      const r = await processOrderReceived(store, sender, order);
+      return { notificationType, outcome: r.outcome, sendAttempted: r.sendAttempted };
+    }
 
     if (notificationType === 'confirmation') {
       const built = buildConfirmationForOrder(order);

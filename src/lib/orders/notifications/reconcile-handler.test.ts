@@ -97,6 +97,7 @@ describe('handleNotificationReconcile — resultados', () => {
       orderNumber: 'ORD-000009',
       normalizedRecipient: RECIPIENT,
       phoneNumberId: 'pnid-1',
+      orderReceived: null,
       confirmation: { notificationType: 'confirmation', status: 'sent', lastAttemptAt: null },
       locationRequest: { notificationType: 'location_request', status: 'sent', lastAttemptAt: null },
     };
@@ -111,13 +112,14 @@ describe('handleNotificationReconcile — resultados', () => {
       orderNumber: 'ORD-000009',
       normalizedRecipient: RECIPIENT,
       phoneNumberId: 'pnid-1',
+      orderReceived: null,
       confirmation: { notificationType: 'confirmation', status: 'sent', lastAttemptAt: null },
       locationRequest: null,
     };
     const res = await handleNotificationReconcile(request({ order_id: ORDER_ID }), baseDeps(ctx));
     const body = await res.json();
     expect(Object.keys(body).sort()).toEqual(
-      ['confirmation', 'location_request', 'ok', 'order_id', 'reason'].sort(),
+      ['confirmation', 'location_request', 'ok', 'order_id', 'order_received', 'reason'].sort(),
     );
     const serialized = JSON.stringify(body);
     expect(serialized).not.toContain(RECIPIENT);

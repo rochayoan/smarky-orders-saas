@@ -33,7 +33,7 @@ export const RECOVERY_STATUSES: readonly RecoveryStatus[] = [
   'failed',
 ] as const;
 
-export type NotificationType = 'confirmation' | 'location_request';
+export type NotificationType = 'order_received' | 'confirmation' | 'location_request';
 
 /** Origen de la certeza al cerrar como enviada. */
 export type ReconciliationSource = 'webhook' | 'history' | 'send_response' | 'manual';

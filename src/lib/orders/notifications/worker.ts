@@ -321,41 +321,65 @@ export async function runWorkerTick(
       pushCapped(results, { notification_type: 'unknown', action: 'skipped', outcome: 'unknown_state' });
     }
 
+    const orderReceivedRow = rowOf(states, 'order_received');
     const confirmationRow = rowOf(states, 'confirmation');
     const locationRow = rowOf(states, 'location_request');
-    // La decisión de procesar la ubicación se toma con el estado de la
-    // confirmación AL INICIO: si la confirmación se marca 'sent' en este mismo
-    // tick, la ubicación queda para un tick posterior (no se fuerza).
-    const confirmationSentAtStart = confirmationRow?.status === 'sent';
 
-    if (confirmationRow) {
+    /** Procesa una fila aislando su fallo; actualiza presupuesto y contadores. */
+    const runRow = async (type: NotificationType, row: NotificationStateRow) => {
       try {
-        const r = await processNotification(deps, log, orderId, 'confirmation', confirmationRow, gates(), deps.now());
+        const r = await processNotification(deps, log, orderId, type, row, gates(), deps.now());
         applyResult(results, budget, r);
         historyReads += r.historyReads;
         networkSendAttempts += r.sends;
         budgetExhausted = budgetExhausted || r.budgetHit;
       } catch {
-        log('worker_error', { stage: 'confirmation' });
-        pushCapped(results, { notification_type: 'confirmation', action: 'skipped', outcome: 'error' });
+        log('worker_error', { stage: type });
+        pushCapped(results, { notification_type: type, action: 'skipped', outcome: 'error' });
       }
-    }
+    };
 
-    if (locationRow) {
-      if (!confirmationSentAtStart) {
-        // La ubicación no se envía ni se reconcilia si la confirmación no estaba
-        // enviada al inicio del tick (además del guard DB-side).
-        pushCapped(results, { notification_type: 'location_request', action: 'skipped', outcome: 'blocked_by_confirmation' });
-      } else {
-        try {
-          const r = await processNotification(deps, log, orderId, 'location_request', locationRow, gates(), deps.now());
-          applyResult(results, budget, r);
-          historyReads += r.historyReads;
-          networkSendAttempts += r.sends;
-          budgetExhausted = budgetExhausted || r.budgetHit;
-        } catch {
-          log('worker_error', { stage: 'location_request' });
-          pushCapped(results, { notification_type: 'location_request', action: 'skipped', outcome: 'error' });
+    if (orderReceivedRow) {
+      // 6D.2C — delivery DINÁMICO: order_received → location_request → confirmation.
+      // La decisión de la ubicación usa el estado de order_received AL INICIO del
+      // tick (además del guard DB-side); la confirmación la gatea la RPC (quoted).
+      const orderReceivedSentAtStart = orderReceivedRow.status === 'sent';
+
+      await runRow('order_received', orderReceivedRow);
+
+      if (locationRow) {
+        if (!orderReceivedSentAtStart) {
+          pushCapped(results, {
+            notification_type: 'location_request',
+            action: 'skipped',
+            outcome: 'blocked_by_order_received',
+          });
+        } else {
+          await runRow('location_request', locationRow);
+        }
+      }
+
+      if (confirmationRow) {
+        // El claim (0013) rechaza la confirmación hasta que el pedido esté quoted.
+        await runRow('confirmation', confirmationRow);
+      }
+    } else {
+      // LEGACY / pickup: confirmation → location_request (comportamiento actual).
+      const confirmationSentAtStart = confirmationRow?.status === 'sent';
+
+      if (confirmationRow) {
+        await runRow('confirmation', confirmationRow);
+      }
+
+      if (locationRow) {
+        if (!confirmationSentAtStart) {
+          pushCapped(results, {
+            notification_type: 'location_request',
+            action: 'skipped',
+            outcome: 'blocked_by_confirmation',
+          });
+        } else {
+          await runRow('location_request', locationRow);
         }
       }
     }

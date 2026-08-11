@@ -119,7 +119,10 @@ export async function handleNotificationRetry(
     // la ubicación si la confirmación no aplica).
     if (!plan.willDispatch) {
       const reason =
-        plan.confirmation.reason ?? plan.locationRequest?.reason ?? 'unknown';
+        plan.orderReceived?.reason ??
+        plan.confirmation.reason ??
+        plan.locationRequest?.reason ??
+        'unknown';
       return respond(orderId, reason, null);
     }
 

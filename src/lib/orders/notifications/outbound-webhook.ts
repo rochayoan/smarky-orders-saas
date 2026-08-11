@@ -104,6 +104,7 @@ function ignored(
 
 /** El tipo de mensaje saliente debe mapear a un tipo de notificación conocido. */
 function notificationTypeOf(event: OutboundEvent): NotificationType | null {
+  if (event.messageType === 'order_received') return 'order_received';
   if (event.messageType === 'confirmation') return 'confirmation';
   if (event.messageType === 'location_request') return 'location_request';
   return null;

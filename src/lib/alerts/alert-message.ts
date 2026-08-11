@@ -6,7 +6,7 @@
  * coordenadas, wamid, external_message_id, claim_token, order_id, payloads ni SQL.
  */
 
-export type AlertNotificationType = 'confirmation' | 'location_request';
+export type AlertNotificationType = 'order_received' | 'confirmation' | 'location_request';
 export type AlertReviewKind = 'manual_review' | 'terminal';
 
 export interface AlertMessageInput {
@@ -23,6 +23,7 @@ export interface AlertMessageInput {
 export const MAX_ALERT_TEXT_LENGTH = 600;
 
 const TYPE_LABEL: Record<string, string> = {
+  order_received: 'Recepción de pedido',
   confirmation: 'Confirmación',
   location_request: 'Solicitud de ubicación',
 };

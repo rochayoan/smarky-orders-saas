@@ -48,11 +48,13 @@ export type ReconciliationResult =
   | { result: 'ambiguous'; count: number }
   | { result: 'provider_failed'; externalMessageId: string };
 
-/** El tipo de notificación debe corresponder al tipo del mensaje saliente. */
+/**
+ * El tipo de notificación debe corresponder al tipo del mensaje saliente. Con el
+ * clasificador determinista (6D.2C) la equivalencia es directa e incluye
+ * order_received, que ya NO colisiona con confirmation.
+ */
 function typeMatches(candidate: NormalizedOutboundMessage, type: NotificationType): boolean {
-  return type === 'confirmation'
-    ? candidate.type === 'confirmation'
-    : candidate.type === 'location_request';
+  return candidate.type === type;
 }
 
 /**

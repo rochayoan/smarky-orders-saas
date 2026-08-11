@@ -1082,7 +1082,7 @@ describe('handleKapsoWebhook — reconciliación outbound', () => {
         id: 'wamid.OUT1',
         type: 'text',
         to: OUT_RECIPIENT,
-        text: { body: 'Pedido ORD-000009 confirmado' },
+        text: { body: '📦 ¡Recibí tu pedido ORD-000009!' },
         timestamp: '2026-07-22T18:00:30.000Z',
         ...overrides,
       },

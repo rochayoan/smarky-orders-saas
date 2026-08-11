@@ -28,6 +28,7 @@ function ctx(overrides: Partial<ReconcileContext> = {}): ReconcileContext {
     orderNumber: 'ORD-000009',
     normalizedRecipient: RECIPIENT,
     phoneNumberId: 'pnid-1',
+    orderReceived: null,
     confirmation: row(),
     locationRequest: null,
     ...overrides,
@@ -43,7 +44,11 @@ function outboundMsg(type: NotificationType, status: string, id = 'wamid.X') {
     kapso: { direction: 'outbound', status },
   };
   if (type === 'confirmation') {
-    return { ...base, type: 'text', text: { body: 'Pedido ORD-000009 confirmado' } };
+    // Copy canónico reconocible por el clasificador (marca legacy «¡Recibí…»).
+    return { ...base, type: 'text', text: { body: '📦 ¡Recibí tu pedido ORD-000009!' } };
+  }
+  if (type === 'order_received') {
+    return { ...base, type: 'text', text: { body: '📦 Recibimos tu pedido ORD-000009.' } };
   }
   return {
     ...base,

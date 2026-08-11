@@ -203,6 +203,22 @@ export function createSupabaseNotificationStore(supabase: SupabaseClient): Notif
       return parseClaim(data);
     },
 
+    async markOrderReceivedSent(
+      notificationId: string,
+      claimToken: string,
+      wamid: string,
+    ): Promise<boolean> {
+      // 6D.2C: order_received cierra con la MISMA RPC que confirmation (texto sin
+      // doble escritura). En 0013 esa RPC acepta también 'order_received'.
+      const { data, error } = await supabase.rpc('mark_order_notification_sent', {
+        p_notification_id: notificationId,
+        p_claim_token: claimToken,
+        p_external_message_id: wamid,
+      });
+      if (error) throw new NotificationPersistenceError();
+      return parseBoolean(data);
+    },
+
     async markConfirmationSent(
       notificationId: string,
       claimToken: string,
@@ -274,7 +290,8 @@ export async function loadNotificationStates(
 
     // Una fila existente que no sabemos interpretar NO se descarta en silencio:
     // se cuenta, para que el endpoint no la confunda con "pedido sin filas".
-    const knownType = type === 'confirmation' || type === 'location_request';
+    const knownType =
+      type === 'order_received' || type === 'confirmation' || type === 'location_request';
     const knownStatus =
       typeof status === 'string' && (RECOVERY_STATUSES as readonly string[]).includes(status);
 
@@ -695,6 +712,7 @@ export async function loadReconcileContext(
     orderNumber: String(order.order_number ?? ''),
     normalizedRecipient: normalizePhone(String(order.customer_phone ?? '')),
     phoneNumberId,
+    orderReceived: toRow('order_received'),
     confirmation: toRow('confirmation'),
     locationRequest: toRow('location_request'),
   };

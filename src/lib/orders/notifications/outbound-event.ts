@@ -1,9 +1,6 @@
 import { normalizePhone } from '@/lib/phone';
-import {
-  extractOrderNumber,
-  parseKapsoTimestamp,
-  type OutboundMessageType,
-} from '@/lib/kapso/message-history';
+import { extractOrderNumber, parseKapsoTimestamp } from '@/lib/kapso/message-history';
+import { classifyOutboundType, type OutboundMessageType } from '@/lib/kapso/outbound-classify';
 
 /**
  * Parser puro de los eventos SALIENTES de Kapso (Fase 5.2D.5A).
@@ -110,16 +107,26 @@ export function parseOutboundEvent(
   const kapso = record(msg.kapso);
   const interactive = record(msg.interactive);
   const text = record(msg.text);
+  const image = record(msg.image);
   const typeData = record(kapso?.message_type_data);
 
+  // Incluye la caption de la imagen (QR): mismo cuerpo que mira el historial.
   const bodyText =
-    str(text?.body) ?? str(record(interactive?.body)?.text) ?? str(kapso?.content);
+    str(text?.body) ??
+    str(record(interactive?.body)?.text) ??
+    str(image?.caption) ??
+    str(kapso?.content);
 
   const interactiveType = str(interactive?.type) ?? str(typeData?.interactive_type);
+  const orderNumber = extractOrderNumber(bodyText);
 
-  let messageType: OutboundMessageType = 'unknown';
-  if (msg.type === 'text' && str(text?.body)) messageType = 'confirmation';
-  else if (interactiveType === 'location_request_message') messageType = 'location_request';
+  // 6D.2C: MISMA clasificación determinista que el historial (paridad).
+  const messageType: OutboundMessageType = classifyOutboundType({
+    messageKind: str(msg.type),
+    interactiveType,
+    bodyText,
+    orderNumber,
+  });
 
   const errorSource = record(msg.error) ?? record(root?.error);
   const errorsArray = Array.isArray(msg.errors) ? record(msg.errors[0]) : null;
@@ -144,7 +151,7 @@ export function parseOutboundEvent(
         str(root?.conversation_id),
       eventStatus: statusFromEventName(eventName),
       messageType,
-      orderNumber: extractOrderNumber(bodyText),
+      orderNumber,
       providerErrorCode:
         sanitizeProviderErrorCode(errorSource?.code) ??
         sanitizeProviderErrorCode(errorsArray?.code),

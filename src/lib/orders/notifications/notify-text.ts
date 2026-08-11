@@ -1,5 +1,12 @@
 import type { DeliveryType } from '@/types';
 import { formatBs } from '@/lib/orders/calculate';
+import {
+  CONFIRMATION_DELIVERY_LABEL,
+  CONFIRMATION_FOOD_LABEL,
+  CONFIRMATION_TOTAL_LABEL,
+  DYNAMIC_CONFIRMATION_PREFIX,
+  ORDER_RECEIVED_PREFIX,
+} from '@/lib/kapso/outbound-classify';
 
 /**
  * Construcción de los textos de confirmación del checkout web — módulo puro.
@@ -94,6 +101,22 @@ export function buildConfirmationText(input: ConfirmationTextInput): Confirmatio
 }
 
 /**
+ * Mensaje de RECEPCIÓN del pedido (Fase 6D.2C) — el PRIMERO del flujo dinámico.
+ *
+ * Se envía antes de la solicitud de ubicación y NO significa que el pedido esté
+ * confirmado (sigue `awaiting_location`). NO lleva QR, ni delivery, ni total: aún
+ * no se conoce el costo del envío. El prefijo `ORDER_RECEIVED_PREFIX` es la marca
+ * canónica que el clasificador usa para distinguirlo de la confirmación final.
+ */
+export function buildOrderReceivedText(orderNumber: string): string {
+  return [
+    `${ORDER_RECEIVED_PREFIX}${orderNumber}.`,
+    '',
+    'Ahora necesitamos tu ubicación para calcular el costo de delivery.',
+  ].join('\n');
+}
+
+/**
  * Confirmación de un delivery DINÁMICO ya cotizado (Fase 6D.2C).
  *
  * Se envía SOLO después de que `apply_delivery_quote` dejó el pedido `quoted`,
@@ -113,11 +136,11 @@ export function buildDynamicDeliveryConfirmationText(
   input: DynamicDeliveryConfirmationInput,
 ): string {
   return [
-    `📦 Pedido ${input.order_number}`,
+    `${DYNAMIC_CONFIRMATION_PREFIX}${input.order_number}`,
     '',
-    `Comida: ${formatBs(input.subtotal_amount)}`,
-    `Delivery: ${formatBs(input.delivery_amount)}`,
-    `Total: ${formatBs(input.total_amount)}`,
+    `${CONFIRMATION_FOOD_LABEL} ${formatBs(input.subtotal_amount)}`,
+    `${CONFIRMATION_DELIVERY_LABEL} ${formatBs(input.delivery_amount)}`,
+    `${CONFIRMATION_TOTAL_LABEL} ${formatBs(input.total_amount)}`,
   ].join('\n');
 }
 

@@ -56,6 +56,8 @@ export interface ReconcileContext {
   normalizedRecipient: string;
   /** phone_number_id del negocio (de menu_sessions). */
   phoneNumberId: string;
+  /** 6D.2C: recepción del pedido (solo delivery dinámico; `null` en legacy/pickup). */
+  orderReceived: ReconcileRow | null;
   confirmation: ReconcileRow | null;
   locationRequest: ReconcileRow | null;
 }
@@ -121,6 +123,8 @@ export interface ReconcileDeps {
 
 export interface OrderReconcileResult {
   ok: boolean;
+  /** 6D.2C: solo en delivery dinámico; `not_applicable` en legacy/pickup. */
+  orderReceived: ReconcileOutcome;
   confirmation: ReconcileOutcome;
   locationRequest: ReconcileOutcome;
   reason: string | null;
@@ -232,10 +236,17 @@ async function reconcileClaimed(
   }
 }
 
+/** ¿La fase previa quedó cubierta (enviada o coincidida) para habilitar la siguiente? */
+function phaseReady(outcome: ReconcileOutcome, rowStatus: RecoveryStatus | undefined): boolean {
+  return outcome === 'matched' || outcome === 'already_sent' || rowStatus === 'sent';
+}
+
 /**
- * Reconcilia un pedido completo. Respeta el orden confirmation → location_request
- * y la dependencia DB-side (la ubicación no se reconcilia si la confirmación no
- * quedó enviada).
+ * Reconcilia un pedido completo. Respeta el orden por flujo:
+ *  - dinámico (6D.2C): order_received → location_request → confirmation. La
+ *    ubicación solo se reconcilia si order_received quedó enviado; la confirmación
+ *    depende del gate DB (quoted).
+ *  - legacy: confirmation → location_request (dependencia DB-side actual).
  */
 export async function reconcileOrder(
   orderId: string,
@@ -245,22 +256,44 @@ export async function reconcileOrder(
   const ctx = await deps.loadContext(orderId);
 
   // Sin contexto o sin ninguna notificación: no se inicializa nada.
-  if (ctx === null || (ctx.confirmation === null && ctx.locationRequest === null)) {
+  if (
+    ctx === null ||
+    (ctx.orderReceived === null && ctx.confirmation === null && ctx.locationRequest === null)
+  ) {
     return {
       ok: false,
+      orderReceived: 'not_applicable',
       confirmation: 'not_applicable',
       locationRequest: 'not_applicable',
       reason: 'not_found',
     };
   }
 
-  const confirmation = (await runType(orderId, ctx, ctx.confirmation, 'confirmation', deps, now)).outcome;
+  // Delivery dinámico: la presencia de la fila order_received lo identifica.
+  if (ctx.orderReceived !== null) {
+    const orderReceived = (await runType(orderId, ctx, ctx.orderReceived, 'order_received', deps, now)).outcome;
+    const receivedReady = phaseReady(orderReceived, ctx.orderReceived?.status);
 
-  // La ubicación solo procede si la confirmación quedó enviada o coincidió.
-  const confirmationReady =
-    confirmation === 'matched' ||
-    confirmation === 'already_sent' ||
-    ctx.confirmation?.status === 'sent';
+    let locationRequest: ReconcileOutcome = 'not_applicable';
+    if (ctx.locationRequest !== null) {
+      locationRequest = receivedReady
+        ? (await runType(orderId, ctx, ctx.locationRequest, 'location_request', deps, now)).outcome
+        : 'not_applicable';
+    }
+
+    // La confirmación la gatea la RPC de claim (quoted); si no procede, el claim
+    // se rechaza sin consultar historial.
+    let confirmation: ReconcileOutcome = 'not_applicable';
+    if (ctx.confirmation !== null) {
+      confirmation = (await runType(orderId, ctx, ctx.confirmation, 'confirmation', deps, now)).outcome;
+    }
+
+    return { ok: true, orderReceived, confirmation, locationRequest, reason: null };
+  }
+
+  // Legacy: confirmation → location_request.
+  const confirmation = (await runType(orderId, ctx, ctx.confirmation, 'confirmation', deps, now)).outcome;
+  const confirmationReady = phaseReady(confirmation, ctx.confirmation?.status);
 
   let locationRequest: ReconcileOutcome = 'not_applicable';
   if (ctx.locationRequest !== null) {
@@ -269,7 +302,7 @@ export async function reconcileOrder(
       : 'not_applicable';
   }
 
-  return { ok: true, confirmation, locationRequest, reason: null };
+  return { ok: true, orderReceived: 'not_applicable', confirmation, locationRequest, reason: null };
 }
 
 /** Resultado de reconciliar UNA notificación. `historyRead` = hubo un GET. */
@@ -329,6 +362,11 @@ export async function reconcileNotification(
   const now = deps.now ? deps.now() : Date.now();
   const ctx = await deps.loadContext(orderId);
   if (ctx === null) return { outcome: 'not_applicable', historyRead: false };
-  const row = type === 'confirmation' ? ctx.confirmation : ctx.locationRequest;
+  const row =
+    type === 'order_received'
+      ? ctx.orderReceived
+      : type === 'confirmation'
+        ? ctx.confirmation
+        : ctx.locationRequest;
   return runType(orderId, ctx, row, type, deps, now);
 }

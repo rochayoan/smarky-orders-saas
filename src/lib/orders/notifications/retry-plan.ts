@@ -236,6 +236,8 @@ export function planNotificationRetry(
  * de ubicación queda bloqueada (misma dependencia que impone 0005 DB-side).
  */
 export interface OrderRetryPlan {
+  /** 6D.2C: `null` salvo en delivery dinámico (mensaje de recepción). */
+  orderReceived: RetryPlan | null;
   confirmation: RetryPlan;
   /** `null` cuando el pedido no tiene fila de ubicación (pickup). */
   locationRequest: RetryPlan | null;
@@ -258,6 +260,7 @@ export function planOrderRetry(
   if (result.unknownStateCount > 0) {
     const rejected = reject('unknown_state');
     return {
+      orderReceived: null,
       confirmation: rejected,
       locationRequest: null,
       willDispatch: false,
@@ -266,13 +269,17 @@ export function planOrderRetry(
   }
 
   const rows = result.rows;
+  const orderReceivedRow = rows.find((r) => r.notificationType === 'order_received') ?? null;
   const confirmationRow = rows.find((r) => r.notificationType === 'confirmation') ?? null;
   const locationRow = rows.find((r) => r.notificationType === 'location_request') ?? null;
 
+  const orderReceived = orderReceivedRow === null ? null : planNotificationRetry(orderReceivedRow, now);
   const confirmation = planNotificationRetry(confirmationRow, now);
   const locationRequest = locationRow === null ? null : planNotificationRetry(locationRow, now);
 
+  // Orden de programación: recepción → confirmación → ubicación.
   const toSchedule: NotificationType[] = [];
+  if (orderReceived?.action === 'schedule_then_dispatch') toSchedule.push('order_received');
   if (confirmation.action === 'schedule_then_dispatch') toSchedule.push('confirmation');
   if (locationRequest?.action === 'schedule_then_dispatch') toSchedule.push('location_request');
 
@@ -280,9 +287,10 @@ export function planOrderRetry(
     plan?.action === 'dispatch' || plan?.action === 'schedule_then_dispatch';
 
   return {
+    orderReceived,
     confirmation,
     locationRequest,
-    willDispatch: dispatches(confirmation) || dispatches(locationRequest),
+    willDispatch: dispatches(orderReceived) || dispatches(confirmation) || dispatches(locationRequest),
     toSchedule,
   };
 }

@@ -66,6 +66,7 @@ export async function handleNotificationReconcile(
     const body = {
       ok: result.ok,
       order_id: orderId,
+      order_received: result.orderReceived,
       confirmation: result.confirmation,
       location_request: result.locationRequest,
       reason: result.reason,

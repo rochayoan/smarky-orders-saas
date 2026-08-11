@@ -849,3 +849,42 @@ describe('worker — sin envíos ocultos ni valores hardcodeados', () => {
     expect('GET' in route).toBe(false);
   });
 });
+
+// ── 6D.2C: worker DINÁMICO — order_received → location_request → confirmation ──
+
+describe('runWorkerTick — delivery dinámico (3 fases)', () => {
+  it('order_received pendiente: se envía primero; location queda bloqueada', async () => {
+    const { deps, calls } = harness({
+      orders: ['o1'],
+      states: {
+        o1: states([
+          row({ notificationType: 'order_received', status: 'pending' }),
+          row({ notificationType: 'location_request', status: 'pending' }),
+          row({ notificationType: 'confirmation', status: 'pending' }),
+        ]),
+      },
+    });
+    const res = await runWorkerTick(deps);
+
+    // Solo se envía order_received (1 POST/tick); la ubicación no se adelanta.
+    expect(calls.send).toEqual([['o1', 'order_received']]);
+    const loc = res.results.find((r) => r.notification_type === 'location_request');
+    expect(loc?.outcome).toBe('blocked_by_order_received');
+  });
+
+  it('order_received ya enviado: la ubicación sí se procesa', async () => {
+    const { deps, calls } = harness({
+      orders: ['o1'],
+      states: {
+        o1: states([
+          row({ notificationType: 'order_received', status: 'sent' }),
+          row({ notificationType: 'location_request', status: 'pending' }),
+        ]),
+      },
+    });
+    await runWorkerTick(deps);
+
+    // order_received 'sent' no reenvía; la ubicación es el único POST.
+    expect(calls.send).toEqual([['o1', 'location_request']]);
+  });
+});
