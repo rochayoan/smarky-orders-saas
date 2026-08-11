@@ -1,5 +1,5 @@
 -- ============================================================================
--- 0011_dynamic_delivery_notifications.sql — Fase 6D.2C
+-- 0012_dynamic_delivery_notifications.sql — Fase 6D.2C
 --
 -- DOMINIO: gates de notificación / recovery para el delivery DINÁMICO.
 --
@@ -28,7 +28,7 @@
 -- mark_notification_sent_by_webhook, el CHECK de order_notifications ni la lista
 -- de notification_type. NO amplía notification_type. NO backfill.
 --
--- Aplicar manualmente tras 0001..0010. Atómica: begin; ... commit;.
+-- Aplicar manualmente tras 0001..0011. Atómica: begin; ... commit;.
 -- ============================================================================
 
 begin;
