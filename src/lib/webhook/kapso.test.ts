@@ -877,6 +877,26 @@ describe('handleKapsoWebhook — CTA "Ver menú" (Fase 5.2A)', () => {
     expect(res.outcome).toBe('processed');
   });
 
+  it('6D.2E: una intención natural del cliente envía el CTA', async () => {
+    for (const variant of ['quiero pedir', 'menú', 'ver productos', 'quiero hacer un pedido', 'qué tienen']) {
+      const store = new FakeStore();
+      const sender = fakeSendCta();
+      const res = await callTrigger(store, sender, variant);
+      expect(res.body, variant).toMatchObject({ handled: 'menu_cta', result: 'sent' });
+      expect(sender.calls, variant).toHaveLength(1);
+    }
+  });
+
+  it('6D.2E: una negación NO envía el CTA (sigue el flujo anterior)', async () => {
+    for (const variant of ['no quiero pedir', 'ya no quiero pedir']) {
+      const store = new FakeStore();
+      const sender = fakeSendCta();
+      const res = await callTrigger(store, sender, variant);
+      expect(sender.calls, variant).toHaveLength(0);
+      expect(res.body, variant).toEqual({ ok: true, handled: 'ignored', result: 'ignored' });
+    }
+  });
+
   it('la palabra junto a otro texto NO envía el CTA', async () => {
     for (const variant of ['hola TESTMENU9842', 'TESTMENU9842 hola']) {
       const store = new FakeStore();

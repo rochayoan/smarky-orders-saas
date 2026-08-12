@@ -41,6 +41,14 @@ function fakeSupabase(result: { data: unknown; error: { message: string } | null
           query.filters.push({ op: 'gt', column, value });
           return builder;
         },
+        order(column: string, opts: unknown) {
+          query.filters.push({ op: 'order', column, value: opts });
+          return builder;
+        },
+        limit(n: number) {
+          query.filters.push({ op: 'limit', column: '', value: n });
+          return builder;
+        },
         async maybeSingle() {
           query.terminator = 'maybeSingle';
           return result;
@@ -53,6 +61,31 @@ function fakeSupabase(result: { data: unknown; error: { message: string } | null
 
   return { client: client as unknown as SupabaseClient, queries };
 }
+
+describe('createMenuSessionRepository.findValidByPhone (6D.2E)', () => {
+  it('consulta por teléfono, exige vigencia y toma la más reciente', async () => {
+    const row = { id: SESSION_ID, source_message_id: 'wamid.OLD', token_hash: TOKEN_HASH };
+    const { client, queries } = fakeSupabase({ data: row, error: null });
+    const repo = createMenuSessionRepository(client);
+
+    const result = await repo.findValidByPhone('59170000000');
+
+    expect(result).toEqual(row);
+    const q = queries[0];
+    expect(q.table).toBe('menu_sessions');
+    expect(q.filters).toContainEqual({ op: 'eq', column: 'customer_phone', value: '59170000000' });
+    expect(q.filters.some((f) => f.op === 'gt' && f.column === 'expires_at')).toBe(true);
+    expect(q.filters).toContainEqual({ op: 'order', column: 'expires_at', value: { ascending: false } });
+    expect(q.filters).toContainEqual({ op: 'limit', column: '', value: 1 });
+    expect(q.terminator).toBe('maybeSingle');
+  });
+
+  it('sin sesión vigente devuelve null', async () => {
+    const { client } = fakeSupabase({ data: null, error: null });
+    const repo = createMenuSessionRepository(client);
+    expect(await repo.findValidByPhone('59170000000')).toBeNull();
+  });
+});
 
 describe('createMenuSessionRepository.findValidIdByHash', () => {
   it('sesión válida devuelve solamente el id', async () => {

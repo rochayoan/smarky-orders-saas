@@ -2,7 +2,8 @@ import { verifyHmacSha256 } from '@/lib/security/compare';
 import { normalizePhone } from '@/lib/phone';
 import { extractMessageContext, isBatchedPayload, parseNfmReply } from '@/lib/flow/nfm';
 import { parseLocationMessage } from '@/lib/flow/location-message';
-import { isMenuTriggerMessage } from './menu-trigger';
+import { isMenuTriggerMessage, isOutboundMessage, extractTextBody } from './menu-trigger';
+import { isMenuIntent } from './menu-intent';
 import { isOutboundEventName, parseOutboundEvent } from '@/lib/orders/notifications/outbound-event';
 import {
   processOutboundEvent,
@@ -271,9 +272,12 @@ async function processMessage(
   const { message, conversationPhone, from } = ctx;
   const { confirmOrder, ensureLocationRequest, attachOrderLocation } = deps;
 
-  // Palabra clave del menú (Fase 5.2A): caso especial que se consume aquí y no
-  // continúa hacia nfm_reply, ubicación ni creación de pedidos.
-  if (isMenuTriggerMessage(message)) {
+  // Acceso al menú: se consume aquí y no continúa hacia nfm_reply, ubicación ni
+  // creación de pedidos. Activa por (a) intención natural del cliente
+  // (`isMenuIntent`, Fase 6D.2E) o (b) el trigger QA interno `TESTMENU9842`. La
+  // negación y el filtrado de salientes ya viven en cada detector.
+  const menuIntentBody = isOutboundMessage(message) ? null : extractTextBody(message);
+  if (isMenuTriggerMessage(message) || (menuIntentBody !== null && isMenuIntent(menuIntentBody))) {
     // Destinatario = remitente del mensaje (`message.from`); el teléfono de la
     // conversación queda como respaldo si el mensaje no lo trae.
     const toDigits = normalizePhone(from ?? conversationPhone ?? '');

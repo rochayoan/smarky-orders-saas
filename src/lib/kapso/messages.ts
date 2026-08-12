@@ -141,6 +141,14 @@ export const MENU_CTA_BODY_TEXT =
 export const MENU_CTA_BUTTON_TEXT = 'Ver menú';
 
 /**
+ * Imagen de portada del CTA del menú (Fase 6D.2E). Asset local versionado y
+ * público (mismo patrón que `PAYMENT_QR_URL`). DEBE ser JPEG/PNG: WhatsApp Cloud
+ * NO admite WebP en mensajes tipo imagen (solo stickers). Fuente única: si cambia
+ * el dominio del deployment, cambiar aquí.
+ */
+export const MENU_COVER_URL = 'https://la-fija-orders.vercel.app/menu/menu-cover.jpeg';
+
+/**
  * URL de la tienda. Es una constante y NO se deriva de `APP_BASE_URL` a
  * propósito: WhatsApp exige una URL pública https, y en local `APP_BASE_URL`
  * vale `http://localhost:3000`, que abriría un enlace roto en el teléfono.
@@ -149,12 +157,19 @@ export const MENU_CTA_BUTTON_TEXT = 'Ver menú';
 export const MENU_URL = 'https://la-fija-orders.vercel.app/menu';
 
 /**
- * Payload del mensaje interactivo CTA URL, equivalente al que enviaba el nodo
- * *Send Interactive* del Workflow temporal `TEST_MENU_LA_FIJA`.
+ * Payload del mensaje interactivo CTA URL con el botón "Ver menú".
  *
  * Fase 5.2B: `url` puede ser dinámico (con sesión) o el valor constante.
+ * Fase 6D.2E (Opción A): incluye un `header` de imagen (portada del menú) en el
+ * MISMO mensaje interactivo — un solo envío, atómico. `coverImageUrl` es
+ * inyectable (default `MENU_COVER_URL`); el `session_token` viaja SOLO en `url`,
+ * nunca en el body ni en el header.
  */
-export function buildMenuCtaPayload(toDigits: string, url: string = MENU_URL) {
+export function buildMenuCtaPayload(
+  toDigits: string,
+  url: string = MENU_URL,
+  coverImageUrl: string = MENU_COVER_URL,
+) {
   return {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
@@ -162,6 +177,12 @@ export function buildMenuCtaPayload(toDigits: string, url: string = MENU_URL) {
     type: 'interactive',
     interactive: {
       type: 'cta_url',
+      header: {
+        type: 'image',
+        image: {
+          link: coverImageUrl,
+        },
+      },
       body: {
         text: MENU_CTA_BODY_TEXT,
       },

@@ -3,40 +3,77 @@ import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { getServerEnv } from '@/lib/env/env';
 import { createMenuSessionRepository } from './session-repository';
 import { generateMenuSessionToken, hashMenuSessionToken } from './session-token';
+import type { MenuSession } from '@/types';
 
 /**
  * Servicio de sesiones de menú (server-only).
  *
  * Orquesta:
  * 1. Resolución del phone_number_id efectivo (evento → env → error si ninguno)
- * 2. Generación reproducible del token: HMAC(MENU_SESSION_SECRET, source_message_id)
- * 3. Hashing del token (SHA-256) para persistencia segura
- * 4. INSERT con validación de integridad (conflicto = error si datos distintos)
- * 5. Renovación de expires_at si sesión actual está vencida
- * 6. Construcción de URL con token opaco
+ * 2. REUTILIZACIÓN (6D.2E): si el teléfono ya tiene una sesión vigente, se
+ *    regenera su token de forma reproducible y se reenvía — sin crear otra fila.
+ * 3. Si no hay vigente: token HMAC(secret, source_message_id) + INSERT idempotente
+ *    (getOrCreate) que además renueva expires_at si la fila existente venció.
+ * 4. Construcción de la URL con el token opaco (el token viaja SOLO en la URL).
  *
- * Idempotencia: mismo source_message_id + mismos datos → reutiliza sesión existente.
- * Reintento tardío: renueva expires_at, mantiene token_hash intacto.
- * Inconsistencia: error si source_message_id existe con datos diferentes.
+ * La lógica se expone con dependencias INYECTABLES para poder probarse sin tocar
+ * Supabase ni el entorno; el wiring real vive en `defaultDeps()`.
  */
 
-export async function createMenuSessionWithUrl(params: {
+export interface CreateMenuSessionParams {
   source_message_id: string;
   customer_phone: string;
   phone_number_id_from_event: string | null;
-}): Promise<{ session_url: string; effective_phone_number_id: string }> {
+}
+
+export interface CreateMenuSessionResult {
+  session_url: string;
+  effective_phone_number_id: string;
+}
+
+export interface MenuSessionServiceDeps {
+  appBaseUrl: string;
+  secret: string;
+  /** phone_number_id del entorno (`KAPSO_PHONE_NUMBER_ID`), fallback del evento. */
+  envPhoneNumberId: string | null;
+  findValidByPhone(customerPhone: string): Promise<MenuSession | null>;
+  getOrCreate(input: {
+    source_message_id: string;
+    token_hash: string;
+    customer_phone: string;
+    phone_number_id: string;
+  }): Promise<MenuSession>;
+}
+
+/** Wiring real: lee env + Supabase. Solo se evalúa cuando no se inyectan deps. */
+function defaultDeps(): MenuSessionServiceDeps {
   const env = getServerEnv();
-  const appBaseUrl = env.APP_BASE_URL ?? 'https://la-fija-orders.vercel.app';
   const secret = env.MENU_SESSION_SECRET;
+  if (!secret) throw new Error('MENU_SESSION_SECRET not configured');
 
-  if (!secret) {
-    throw new Error('MENU_SESSION_SECRET not configured');
-  }
+  const repo = createMenuSessionRepository(getSupabaseAdmin());
+  return {
+    appBaseUrl: env.APP_BASE_URL ?? 'https://la-fija-orders.vercel.app',
+    secret,
+    envPhoneNumberId: env.KAPSO_PHONE_NUMBER_ID ?? null,
+    findValidByPhone: (phone) => repo.findValidByPhone(phone),
+    getOrCreate: (input) => repo.getOrCreate(input),
+  };
+}
 
-  // 1. Resolver phone_number_id efectivo: evento → env → error
-  const effectivePhoneNumberId =
-    params.phone_number_id_from_event || env.KAPSO_PHONE_NUMBER_ID;
+/** Construye la URL `/menu?session=TOKEN` (token opaco = seguro en la URL). */
+function buildSessionUrl(appBaseUrl: string, token: string): string {
+  const url = new URL(`${appBaseUrl}/menu`);
+  url.searchParams.set('session', token);
+  return url.toString();
+}
 
+export async function createMenuSessionWithUrl(
+  params: CreateMenuSessionParams,
+  deps: MenuSessionServiceDeps = defaultDeps(),
+): Promise<CreateMenuSessionResult> {
+  // 1. Resolver phone_number_id efectivo: evento → env → error.
+  const effectivePhoneNumberId = params.phone_number_id_from_event || deps.envPhoneNumberId;
   if (!effectivePhoneNumberId) {
     throw new Error(
       'createMenuSessionWithUrl: no phone_number_id available ' +
@@ -44,23 +81,33 @@ export async function createMenuSessionWithUrl(params: {
     );
   }
 
-  // 2. Generar token reproducible: HMAC(secret, source_message_id).
-  // Reintento = mismo message_id → mismo token (idempotencia garantizada).
-  const token = generateMenuSessionToken(params.source_message_id, secret);
-  const tokenHash = hashMenuSessionToken(token);
+  // 2. Reutilizar una sesión vigente del mismo teléfono (6D.2E): regenera el
+  //    token de forma reproducible desde su source_message_id. Se valida que el
+  //    token regenerado hashee al token_hash guardado; si no, se ignora y se crea
+  //    una nueva (nunca se confía en una fila incoherente).
+  const existing = await deps.findValidByPhone(params.customer_phone);
+  if (existing) {
+    const reusedToken = generateMenuSessionToken(existing.source_message_id, deps.secret);
+    if (hashMenuSessionToken(reusedToken) === existing.token_hash) {
+      return {
+        session_url: buildSessionUrl(deps.appBaseUrl, reusedToken),
+        effective_phone_number_id: existing.phone_number_id,
+      };
+    }
+  }
 
-  // 3. INSERT con validación: si conflicto UNIQUE, valida datos y renueva si vencida.
-  const repo = createMenuSessionRepository(getSupabaseAdmin());
-  await repo.getOrCreate({
+  // 3. Sin sesión vigente reutilizable: token reproducible + INSERT idempotente.
+  const token = generateMenuSessionToken(params.source_message_id, deps.secret);
+  const tokenHash = hashMenuSessionToken(token);
+  await deps.getOrCreate({
     source_message_id: params.source_message_id,
     token_hash: tokenHash,
     customer_phone: params.customer_phone,
     phone_number_id: effectivePhoneNumberId,
   });
 
-  // 4. Construir la URL final (token opaco = seguro de enviar en la URL).
-  const url = new URL(`${appBaseUrl}/menu`);
-  url.searchParams.set('session', token);
-
-  return { session_url: url.toString(), effective_phone_number_id: effectivePhoneNumberId };
+  return {
+    session_url: buildSessionUrl(deps.appBaseUrl, token),
+    effective_phone_number_id: effectivePhoneNumberId,
+  };
 }

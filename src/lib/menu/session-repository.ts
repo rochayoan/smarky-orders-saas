@@ -151,6 +151,29 @@ export function createMenuSessionRepository(supabase: SupabaseClient) {
     },
 
     /**
+     * Busca la sesión VIGENTE (no vencida) más reciente de un teléfono (6D.2E).
+     *
+     * Sirve para reutilizar una sesión aún válida en vez de crear una nueva por
+     * cada solicitud de menú del mismo cliente (evita llenar la tabla). Ordena por
+     * `expires_at` desc para elegir de forma determinista la de mayor vigencia.
+     * Devuelve la fila completa (incluye `source_message_id`, con el que se puede
+     * regenerar el token de forma reproducible). `null` si no hay ninguna vigente.
+     */
+    async findValidByPhone(customerPhone: string): Promise<MenuSession | null> {
+      const { data, error } = await supabase
+        .from('menu_sessions')
+        .select()
+        .eq('customer_phone', customerPhone)
+        .gt('expires_at', new Date().toISOString())
+        .order('expires_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (error) throw new Error('session.findValidByPhone: lookup failed');
+      return (data as MenuSession) ?? null;
+    },
+
+    /**
      * Busca una sesión por source_message_id (independientemente de expiración).
      *
      * Útil para validar que el token existe y para renovar si está vencida.

@@ -6,6 +6,7 @@ import {
   MENU_CTA_BODY_TEXT,
   MENU_CTA_BUTTON_TEXT,
   MENU_URL,
+  MENU_COVER_URL,
 } from './messages';
 
 const WEB_LOCATION_REQUEST_BODY_TEXT = buildWebLocationRequestBodyText('ORD-000042');
@@ -170,6 +171,7 @@ describe('createKapsoTransport.sendMenuCtaUrl (Fase 5.2A)', () => {
       type: 'interactive',
       interactive: {
         type: 'cta_url',
+        header: { type: 'image', image: { link: MENU_COVER_URL } },
         body: { text: MENU_CTA_BODY_TEXT },
         action: {
           name: 'cta_url',
@@ -183,6 +185,28 @@ describe('createKapsoTransport.sendMenuCtaUrl (Fase 5.2A)', () => {
     expect(MENU_CTA_BODY_TEXT).toBe('🍔 Mira nuestro menú, elige tus productos y arma tu pedido.');
     expect(MENU_CTA_BUTTON_TEXT).toBe('Ver menú');
     expect(MENU_URL).toBe('https://la-fija-orders.vercel.app/menu');
+    expect(MENU_COVER_URL).toBe('https://la-fija-orders.vercel.app/menu/menu-cover.jpeg');
+  });
+
+  it('6D.2E: header image + el session_token viaja SOLO en la URL (no en body/header)', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { messages: [{ id: 'wamid.CTA_TOK' }] }, captured),
+    });
+
+    const menuUrl = 'https://la-fija-orders.vercel.app/menu?session=TOKEN_SECRETO_123';
+    await client.sendMenuCtaUrl('59170000001', { menuUrl });
+
+    const interactive = (captured[0].body as { interactive: Record<string, unknown> }).interactive;
+    // Opción A: un solo cta_url con header de imagen.
+    expect(interactive.type).toBe('cta_url');
+    expect(interactive.header).toEqual({ type: 'image', image: { link: MENU_COVER_URL } });
+    // El token está en la URL del botón…
+    expect(JSON.stringify(interactive.action)).toContain('TOKEN_SECRETO_123');
+    // …pero NUNCA en el body ni en el header.
+    expect(JSON.stringify(interactive.body)).not.toContain('TOKEN_SECRETO_123');
+    expect(JSON.stringify(interactive.header)).not.toContain('TOKEN_SECRETO_123');
   });
 
   it('usa el phone_number_id indicado en la ruta (no el del entorno)', async () => {
