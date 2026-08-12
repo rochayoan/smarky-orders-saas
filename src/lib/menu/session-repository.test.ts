@@ -87,6 +87,25 @@ describe('createMenuSessionRepository.findValidByPhone (6D.2E)', () => {
   });
 });
 
+describe('createMenuSessionRepository.sessionHasOrder (6D.2E.final)', () => {
+  it('consulta orders por menu_session_id y devuelve true si existe', async () => {
+    const { client, queries } = fakeSupabase({ data: { id: 'order-1' }, error: null });
+    const repo = createMenuSessionRepository(client);
+
+    expect(await repo.sessionHasOrder(SESSION_ID)).toBe(true);
+    const q = queries[0];
+    expect(q.table).toBe('orders');
+    expect(q.columns).toBe('id');
+    expect(q.filters).toContainEqual({ op: 'eq', column: 'menu_session_id', value: SESSION_ID });
+  });
+
+  it('devuelve false cuando la sesión no tiene pedido', async () => {
+    const { client } = fakeSupabase({ data: null, error: null });
+    const repo = createMenuSessionRepository(client);
+    expect(await repo.sessionHasOrder(SESSION_ID)).toBe(false);
+  });
+});
+
 describe('createMenuSessionRepository.findValidIdByHash', () => {
   it('sesión válida devuelve solamente el id', async () => {
     const { client } = fakeSupabase({ data: { id: SESSION_ID }, error: null });

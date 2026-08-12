@@ -81,10 +81,40 @@ describe('isMenuIntent — negaciones (evaluadas antes que la intención)', () =
     it(`"${t}" → false`, () => expect(isMenuIntent(t)).toBe(false));
   }
 
-  it('la palabra "no" a nivel de token, no substring (numero/mano no niegan)', () => {
-    // Estas no son intención de menú, pero confirman que \bno\b no matchea dentro
-    // de otras palabras (no habría negación espuria si el resto fuera intención).
+  it('la palabra "no" dentro de otra intención no bloquea (numero)', () => {
     expect(normalizeIntentText('numero')).toBe('numero');
     expect(isMenuIntent('quiero pedir el numero 2')).toBe(true);
+  });
+});
+
+describe('isMenuIntent — necesidad de menú con negación de ACCESO → true (6D.2E.final)', () => {
+  const needs = [
+    'no encuentro el menú',
+    'no encuentro la carta',
+    'no veo el menú',
+    'no veo la carta',
+    'no me aparece el menú',
+    'no me sale el menú',
+    'no puedo ver el menú',
+    'no puedo abrir la carta',
+  ];
+  for (const t of needs) {
+    it(`"${t}" → true (el cliente necesita el menú)`, () => expect(isMenuIntent(t)).toBe(true));
+  }
+
+  it('declinar un pedido sigue en false (no se confunde con necesidad de acceso)', () => {
+    for (const t of [
+      'no quiero pedir',
+      'no quiero ordenar',
+      'ya no quiero comprar',
+      'todavía no quiero hacer un pedido',
+    ]) {
+      expect(isMenuIntent(t), t).toBe(false);
+    }
+  });
+
+  it('"no" con acceso frustrado pero SIN sustantivo de menú → false', () => {
+    expect(isMenuIntent('no encuentro nada')).toBe(false);
+    expect(isMenuIntent('no veo bien')).toBe(false);
   });
 });

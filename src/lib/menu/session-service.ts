@@ -37,6 +37,8 @@ export interface MenuSessionServiceDeps {
   /** phone_number_id del entorno (`KAPSO_PHONE_NUMBER_ID`), fallback del evento. */
   envPhoneNumberId: string | null;
   findValidByPhone(customerPhone: string): Promise<MenuSession | null>;
+  /** ¿La sesión ya fue consumida por un pedido? Si sí, NO se reutiliza (6D.2E.final). */
+  sessionHasOrder(menuSessionId: string): Promise<boolean>;
   getOrCreate(input: {
     source_message_id: string;
     token_hash: string;
@@ -57,6 +59,7 @@ function defaultDeps(): MenuSessionServiceDeps {
     secret,
     envPhoneNumberId: env.KAPSO_PHONE_NUMBER_ID ?? null,
     findValidByPhone: (phone) => repo.findValidByPhone(phone),
+    sessionHasOrder: (id) => repo.sessionHasOrder(id),
     getOrCreate: (input) => repo.getOrCreate(input),
   };
 }
@@ -82,13 +85,16 @@ export async function createMenuSessionWithUrl(
   }
 
   // 2. Reutilizar una sesión vigente del mismo teléfono (6D.2E): regenera el
-  //    token de forma reproducible desde su source_message_id. Se valida que el
-  //    token regenerado hashee al token_hash guardado; si no, se ignora y se crea
-  //    una nueva (nunca se confía en una fila incoherente).
+  //    token de forma reproducible desde su source_message_id. Condiciones:
+  //    - el token regenerado hashea al token_hash guardado (coherencia), y
+  //    - la sesión NO fue consumida por un pedido (6D.2E.final): una sesión con
+  //      pedido es single-use (UNIQUE + P1003), reutilizarla impediría el segundo
+  //      pedido. En ese caso se cae a crear una sesión nueva.
   const existing = await deps.findValidByPhone(params.customer_phone);
   if (existing) {
     const reusedToken = generateMenuSessionToken(existing.source_message_id, deps.secret);
-    if (hashMenuSessionToken(reusedToken) === existing.token_hash) {
+    const tokenCoherent = hashMenuSessionToken(reusedToken) === existing.token_hash;
+    if (tokenCoherent && !(await deps.sessionHasOrder(existing.id))) {
       return {
         session_url: buildSessionUrl(deps.appBaseUrl, reusedToken),
         effective_phone_number_id: existing.phone_number_id,

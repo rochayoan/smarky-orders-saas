@@ -174,6 +174,27 @@ export function createMenuSessionRepository(supabase: SupabaseClient) {
     },
 
     /**
+     * ¿La sesión ya fue CONSUMIDA por un pedido? (6D.2E.final)
+     *
+     * `orders.menu_session_id` es UNIQUE (0003) y `create_order_web_*` bloquea con
+     * P1003 un segundo carrito distinto sobre la misma sesión: una sesión es
+     * efectivamente single-use. Por eso NO debe reutilizarse una sesión que ya
+     * tiene pedido — el cliente no podría crear el segundo pedido. Proyecta solo
+     * `id` (sin datos del pedido) y devuelve un booleano.
+     */
+    async sessionHasOrder(menuSessionId: string): Promise<boolean> {
+      const { data, error } = await supabase
+        .from('orders')
+        .select('id')
+        .eq('menu_session_id', menuSessionId)
+        .limit(1)
+        .maybeSingle();
+
+      if (error) throw new Error('session.sessionHasOrder: lookup failed');
+      return data != null;
+    },
+
+    /**
      * Busca una sesión por source_message_id (independientemente de expiración).
      *
      * Útil para validar que el token existe y para renovar si está vencida.

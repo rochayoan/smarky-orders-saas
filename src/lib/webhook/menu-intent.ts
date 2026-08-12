@@ -50,17 +50,27 @@ const PREFIX_PHRASES: readonly string[] = [
 ];
 
 /**
- * Negación explícita a nivel de PALABRA (nunca `includes("no")` ingenuo, que
- * daría falsos negativos con "numero", "mano", etc.). Cubre "no quiero pedir",
- * "ya no quiero pedir", "todavía/aún no quiero pedir", "no quiero ordenar", …
+ * "No puedo acceder al menú" SÍ es necesidad del menú (6D.2E.final): frases con
+ * negación pero que expresan que el cliente NO logra ver/abrir la carta. Debe
+ * distinguirse de rechazar un pedido ("no quiero pedir"). Requiere un verbo de
+ * acceso frustrado + un sustantivo de menú.
  */
-const NEGATION = /\bno\b/;
+const NEEDS_MENU =
+  /\b(no encuentro|no veo|no me aparece|no me sale|no puedo ver|no puedo abrir|no carga|no me carga|no abre)\b.*\b(menu|carta|productos)\b/;
 
 /**
- * `true` solo si el texto expresa intención de ver/pedir del menú.
+ * `true` solo si el texto expresa intención/necesidad de ver o pedir del menú.
  *
- * Orden: (1) negación → false; (2) frase exacta o comienzo de frase controlada.
- * Cualquier otra cosa ("hola", "gracias", "precio", "comentario") → false.
+ * Orden:
+ *   1. "No puedo ver el menú" (negación de ACCESO) → true.
+ *   2. Frase exacta o comienzo de frase controlada de intención → true.
+ *   3. Todo lo demás → false.
+ *
+ * Las negaciones de INTENCIÓN de pedir ("no quiero pedir", "ya no quiero
+ * ordenar", "todavía no quiero hacer un pedido") caen a false SIN necesidad de
+ * un guard global: empiezan por "no/ya no/todavía…", así que nunca coinciden con
+ * las frases de intención (ancladas al COMIENZO) ni con las exactas. Evitar un
+ * bloqueo global por el token "no" es justo lo que permite (1).
  */
 export function isMenuIntent(text: string | null | undefined): boolean {
   if (typeof text !== 'string') return false;
@@ -68,10 +78,10 @@ export function isMenuIntent(text: string | null | undefined): boolean {
   const norm = normalizeIntentText(text);
   if (norm === '') return false;
 
-  // 1. Negación primero: una negación explícita nunca abre el menú.
-  if (NEGATION.test(norm)) return false;
+  // 1. Necesidad de menú expresada con negación de acceso ("no veo la carta").
+  if (NEEDS_MENU.test(norm)) return true;
 
-  // 2. Intención positiva por frase/keyword controlada.
+  // 2. Intención positiva por frase/keyword controlada (anclada al comienzo).
   if (EXACT_PHRASES.has(norm)) return true;
   return PREFIX_PHRASES.some((p) => norm === p || norm.startsWith(`${p} `));
 }

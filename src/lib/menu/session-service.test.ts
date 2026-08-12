@@ -35,6 +35,9 @@ function deps(over: Partial<MenuSessionServiceDeps> = {}): {
       async findValidByPhone() {
         return null;
       },
+      async sessionHasOrder() {
+        return false;
+      },
       async getOrCreate(input) {
         getOrCreateCalls.push(input);
         return session({ ...input } as Partial<MenuSession>);
@@ -66,6 +69,41 @@ describe('createMenuSessionWithUrl — reutilización (6D.2E)', () => {
     expect(token).toBe(generateMenuSessionToken('wamid.OLD', SECRET));
     // Usa el phone_number_id persistido de la sesión reutilizada.
     expect(res.effective_phone_number_id).toBe('pnid-stored');
+  });
+
+  it('repeat-order: una sesión YA consumida (con pedido) NO se reutiliza → crea nueva', async () => {
+    const consumed = session({ source_message_id: 'wamid.S1' });
+    const { deps: d, getOrCreateCalls } = deps({
+      async findValidByPhone() { return consumed; },
+      async sessionHasOrder() { return true; }, // S1 ya generó order A
+    });
+
+    const res = await createMenuSessionWithUrl(
+      { source_message_id: 'wamid.S2', customer_phone: '59170000000', phone_number_id_from_event: 'pnid-evento' },
+      d,
+    );
+
+    // No reutiliza S1 (impediría order B): crea una nueva sesión S2.
+    expect(getOrCreateCalls).toHaveLength(1);
+    expect((getOrCreateCalls[0] as { source_message_id: string }).source_message_id).toBe('wamid.S2');
+    // El token entregado corresponde a la NUEVA sesión (S2), no a S1.
+    const token = tokenFromUrl(res.session_url);
+    expect(token).toBe(generateMenuSessionToken('wamid.S2', SECRET));
+    expect(token).not.toBe(generateMenuSessionToken('wamid.S1', SECRET));
+  });
+
+  it('reutiliza solo si la sesión vigente NO está consumida', async () => {
+    const fresh = session({ source_message_id: 'wamid.OLD' });
+    const { deps: d, getOrCreateCalls } = deps({
+      async findValidByPhone() { return fresh; },
+      async sessionHasOrder() { return false; }, // aún sin pedido
+    });
+    const res = await createMenuSessionWithUrl(
+      { source_message_id: 'wamid.NEW', customer_phone: '59170000000', phone_number_id_from_event: null },
+      d,
+    );
+    expect(getOrCreateCalls).toHaveLength(0);
+    expect(tokenFromUrl(res.session_url)).toBe(generateMenuSessionToken('wamid.OLD', SECRET));
   });
 
   it('si el token regenerado NO hashea al guardado, no confía: crea una nueva', async () => {
