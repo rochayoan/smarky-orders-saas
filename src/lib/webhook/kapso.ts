@@ -9,6 +9,10 @@ import {
   processOutboundEvent,
   type OutboundReconciliationStore,
 } from '@/lib/orders/notifications/outbound-webhook';
+import { log } from '@/lib/log';
+import { parseKapsoProvenance } from '@/lib/kapso/channel/provenance';
+import type { ProvenanceMessage } from '@/lib/kapso/channel/provenance';
+import type { AgentChannelPort, HumanTakeoverResult } from '@/lib/agent/core/types';
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
 import type { EnsureLocationResult } from '@/lib/orders/location';
 import type { AttachLocationInput, AttachLocationResult } from '@/lib/orders/attach-location';
@@ -163,6 +167,13 @@ export interface HandleKapsoWebhookParams {
    * de modo que el resto del webhook sigue funcionando sin cambios.
    */
   outbound?: OutboundReconciliationStore;
+  /**
+   * Agent Core: persistencia de historial y human takeover (Fase 6D.2F.2B).
+   * Opcional: sin él, el webhook conserva EXACTAMENTE el comportamiento previo
+   * (ni se persiste historial ni se pausa nada). Es el interruptor de apagado.
+   * NO implica OpenAI: en esta fase el agente no responde.
+   */
+  agentChannel?: AgentChannelPort;
 }
 
 const DUPLICATE: WebhookResult = {
@@ -405,6 +416,75 @@ async function processMessage(
 }
 
 /**
+ * Cuerpo de respuesta del human takeover. Sin teléfono, sin wamid y sin el
+ * contenido del mensaje: solo el desenlace de cada paso idempotente.
+ */
+function takeoverBody(result: HumanTakeoverResult): Record<string, unknown> {
+  if (result.result === 'rejected') {
+    return { ok: false, handled: 'human_takeover', result: 'invalid', reason: result.reason };
+  }
+  return {
+    ok: true,
+    handled: 'human_takeover',
+    result: result.pause, // 'paused' | 'already_paused'
+    message: result.message, // 'inserted' | 'duplicate'
+    control_event: result.controlEvent, // 'inserted' | 'duplicate'
+  };
+}
+
+/** Desenlace saneado del registro de historial entrante. */
+type InboundHistoryOutcome = 'persisted' | 'duplicate' | 'rejected';
+
+/**
+ * Fallo REAL al persistir el historial entrante del cliente: el evento queda
+ * `failed` (reintentable) y se responde 500, igual que `LocationRequestError`.
+ */
+export class AgentHistoryPersistError extends Error {
+  constructor(cause: string) {
+    super(`agent_history_persist_failed:${cause}`);
+    this.name = 'AgentHistoryPersistError';
+  }
+}
+
+/**
+ * Persiste el entrante del cliente ANTES de cualquier efecto determinístico, y
+ * PROPAGA si falla (fail-before-side-effect).
+ *
+ * Por qué propagar y no tragarse el error: el requisito del Agent Foundation es
+ * que TODO mensaje real del cliente quede en el historial. Continuar tras un
+ * fallo procesaría el mensaje y lo perdería para siempre, porque nadie vuelve a
+ * pasar por aquí. Se prefiere no procesarlo y reintentar.
+ *
+ * Por qué es seguro propagar aquí: en este punto lo único escrito es la fila de
+ * `webhook_events` — que es justamente el mecanismo de reintento — y no se ha
+ * confirmado ningún pedido, ni enviado el CTA del menú, ni adjuntado GPS, ni
+ * cotizado delivery: todo eso vive dentro de `processMessage`, que aún no ha
+ * corrido. No se inventa ningún reintento nuevo: el error viaja al `catch` de
+ * siempre → `markFailed` → 500 → Kapso reentrega → `claimFailedForRetry`.
+ *
+ * Por qué la reejecución no duplica: el UNIQUE parcial sobre
+ * `agent_messages.provider_message_id` (0014) convierte el reintento en
+ * `duplicate`, y `processMessage` ya era idempotente de antes.
+ *
+ * `rejected` (sin teléfono resoluble) NO propaga: es determinista y reintentarlo
+ * no lo arreglaría nunca; se responde y se sigue, como el resto de rechazos
+ * deterministas del webhook.
+ */
+async function persistInbound(
+  channel: AgentChannelPort,
+  message: ProvenanceMessage,
+): Promise<InboundHistoryOutcome> {
+  try {
+    const persisted = await channel.persistCustomerInbound(message);
+    return persisted.result === 'rejected' ? 'rejected' : persisted.result;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'unknown';
+    log.error('agent_history_persist_failed', { reason });
+    throw new AgentHistoryPersistError(reason);
+  }
+}
+
+/**
  * Valida y registra un webhook de Kapso; si es `nfm_reply`, confirma el pedido.
  */
 export async function handleKapsoWebhook(
@@ -450,8 +530,13 @@ export async function handleKapsoWebhook(
   // 4. Eventos que procesamos: whatsapp.message.received (entrante) y, si hay
   // store de reconciliación inyectado, los cuatro salientes (Fase 5.2D.5C). El
   // resto se ignora con 200. Sin `outbound`, los salientes también se ignoran.
+  // 6D.2F.2B: el human takeover viaja en `whatsapp.message.sent`, que ya es uno
+  // de los cuatro salientes. Se admite también cuando solo está inyectado el
+  // Agent Core, para que la pausa funcione aunque la reconciliación no esté.
   const isReceived = headers.event === KAPSO_SUPPORTED_EVENT;
-  const isOutbound = params.outbound != null && isOutboundEventName(headers.event);
+  const isOutbound =
+    isOutboundEventName(headers.event) &&
+    (params.outbound != null || params.agentChannel != null);
   if (!isReceived && !isOutbound) {
     return { status: 200, body: { ok: true, ignored: true }, outcome: 'ignored' };
   }
@@ -504,8 +589,34 @@ export async function handleKapsoWebhook(
 
   // 7. Procesamiento -> processed | failed.
   try {
+    // 6D.2F.2B — Procedencia ANTES de bifurcar entrante/saliente. Sin el Agent
+    // Core inyectado no se calcula siquiera: coste cero y comportamiento previo.
+    const provenance = params.agentChannel
+      ? parseKapsoProvenance(headers.event, payload)
+      : null;
+
+    // Human takeover: intercepta el saliente humano antes de que la ruta normal
+    // lo descarte como `no_order_number` (reconciliación) o `ignored`.
+    if (provenance?.kind === 'human_outbound') {
+      const takeover = await params.agentChannel!.handleHumanTakeover(provenance.message);
+      await store.markProcessed(rowId);
+      return {
+        status: 200,
+        body: takeoverBody(takeover),
+        outcome: 'processed',
+      };
+    }
+
     let body: Record<string, unknown>;
     if (isReceived) {
+      // Historial: se persiste ANTES de decidir nada y con independencia del
+      // estado de pausa (una conversación pausada sigue registrándose). Si falla,
+      // se propaga y `processMessage` NO llega a ejecutarse: ver `persistInbound`.
+      const history =
+        provenance?.kind === 'customer_inbound'
+          ? await persistInbound(params.agentChannel!, provenance.message)
+          : null;
+
       body = await processMessage(ctx!, {
         confirmOrder,
         ensureLocationRequest,
@@ -513,9 +624,18 @@ export async function handleKapsoWebhook(
         sendMenuCta,
         quoteDynamicDelivery: params.quoteDynamicDelivery,
       });
-    } else {
-      const outboundResult = await processOutboundEvent(outboundParsed!, params.outbound!);
+
+      // Solo aparece cuando el Agent Core está inyectado: sin él, los cuerpos de
+      // respuesta son byte a byte los de antes de 6D.2F.2B.
+      if (history !== null) body = { ...body, agent_history: history };
+    } else if (params.outbound) {
+      const outboundResult = await processOutboundEvent(outboundParsed!, params.outbound);
       body = outboundResult as unknown as Record<string, unknown>;
+    } else {
+      // Saliente admitido solo por el Agent Core y que no era humano
+      // (cloud_api o ciclo de vida): sin store de reconciliación no hay nada
+      // que hacer con él.
+      body = { ok: true, handled: 'ignored', result: 'ignored' };
     }
     await store.markProcessed(rowId);
     return { status: 200, body, outcome: 'processed' };

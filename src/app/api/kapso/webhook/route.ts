@@ -10,6 +10,7 @@ import {
 } from '@/lib/orders/service';
 import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
+import { createAgentChannel } from '@/lib/agent/service';
 import { quoteDynamicDeliveryForOrder } from '@/lib/delivery/quote-service';
 import {
   handleKapsoWebhook,
@@ -128,6 +129,10 @@ export async function POST(request: Request): Promise<Response> {
       quoteDynamicDelivery: quoteDynamicDeliveryForOrder,
       // Fase 5.2D.5C: reconciliación de eventos salientes de Kapso.
       outbound: createSupabaseOutboundStore(supabase),
+      // Fase 6D.2F.2B: historial del cliente + human takeover. NO responde: en
+      // esta fase el Agent Core solo persiste y pausa (sin OpenAI, sin tools).
+      // Requiere la migración 0014 aplicada.
+      agentChannel: createAgentChannel(),
     });
 
     // Logs estructurados sin secretos (nunca firma, secreto ni payload completo).
