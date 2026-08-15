@@ -261,6 +261,27 @@ function locationBody(
 }
 
 /**
+ * Cuerpo EXACTO que devuelve `processMessage` cuando ningún flujo determinístico
+ * se hizo cargo del mensaje: ni el trigger del menú, ni la intención de menú, ni
+ * una ubicación, ni un `nfm_reply`.
+ *
+ * Es la única puerta por la que puede entrar el Agent Core (Fase 6D.2F.3), y la
+ * comprobación se hace contra ESTA constante en vez de repetir las condiciones
+ * determinísticas en otro sitio. Duplicarlas abriría la puerta a que el agente y
+ * el pipeline discreparan sobre quién atiende un mensaje — y entonces
+ * TESTMENU9842 o una ubicación podrían acabar contestadas por el modelo.
+ */
+const DETERMINISTIC_DECLINED = { ok: true, handled: 'ignored', result: 'ignored' } as const;
+
+/** ¿El pipeline determinístico declinó este mensaje? */
+function deterministicDeclined(body: Record<string, unknown>): boolean {
+  return (
+    body.handled === DETERMINISTIC_DECLINED.handled &&
+    body.result === DETERMINISTIC_DECLINED.result
+  );
+}
+
+/**
  * Procesa el mensaje recibido. Devuelve el body a responder. Lanza solo ante
  * fallos reales (confirmador, envío de solicitud de ubicación o asociación de
  * ubicación) → el caller marca el evento `failed` (reintentable).
@@ -365,7 +386,7 @@ async function processMessage(
   if (!parsed.ok) {
     if (parsed.reason === 'not_nfm') {
       // Tipos de mensaje aún no soportados: procesados e ignorados.
-      return { ok: true, handled: 'ignored', result: 'ignored' };
+      return { ...DETERMINISTIC_DECLINED };
     }
     // missing / invalid_json / invalid_shape: payload inválido, no reintentar.
     return { ok: false, handled: 'nfm_reply', result: 'invalid', reason: parsed.reason };
@@ -481,6 +502,37 @@ async function persistInbound(
     const reason = error instanceof Error ? error.message : 'unknown';
     log.error('agent_history_persist_failed', { reason });
     throw new AgentHistoryPersistError(reason);
+  }
+}
+
+/**
+ * Ejecuta el turno del agente sin poder tumbar un resultado determinístico ya
+ * conseguido.
+ *
+ * La asimetría con `persistInbound` es DELIBERADA, y depende de dónde está cada
+ * uno en el pipeline:
+ *
+ *   · `persistInbound` corre ANTES de cualquier efecto. Si falla, propagar es
+ *     gratis y correcto: nada ocurrió todavía y el reintento recupera el
+ *     mensaje para el historial.
+ *   · el turno del agente corre DESPUÉS de que el pipeline haya resuelto el
+ *     mensaje. Devolver 500 marcaría como `failed` un evento que se atendió
+ *     bien, y el reintento tampoco arreglaría nada: el run ya está reclamado
+ *     por su WAMID, así que la segunda pasada se detendría en `duplicate` sin
+ *     llegar a responder. Se registra el fallo y se sigue.
+ */
+async function runAgentTurnSafely(
+  channel: AgentChannelPort,
+  message: ProvenanceMessage,
+): Promise<string> {
+  try {
+    const turn = await channel.runAgentTurn!(message);
+    return turn.result === 'skipped' ? `skipped:${turn.reason}` : turn.result;
+  } catch (error) {
+    log.error('agent_turn_failed', {
+      reason: error instanceof Error ? error.message : 'unknown',
+    });
+    return 'error';
   }
 }
 
@@ -628,6 +680,19 @@ export async function handleKapsoWebhook(
       // Solo aparece cuando el Agent Core está inyectado: sin él, los cuerpos de
       // respuesta son byte a byte los de antes de 6D.2F.2B.
       if (history !== null) body = { ...body, agent_history: history };
+
+      // 6D.2F.3 — El agente habla SOLO donde el pipeline determinístico declinó.
+      // Por construcción no puede interceptar TESTMENU9842, la intención de
+      // menú, una ubicación ni un `nfm_reply`: esos ya devolvieron su propio
+      // cuerpo y ni siquiera se llega aquí.
+      if (
+        provenance?.kind === 'customer_inbound' &&
+        params.agentChannel?.runAgentTurn &&
+        deterministicDeclined(body)
+      ) {
+        const turn = await runAgentTurnSafely(params.agentChannel, provenance.message);
+        body = { ...body, agent_turn: turn };
+      }
     } else if (params.outbound) {
       const outboundResult = await processOutboundEvent(outboundParsed!, params.outbound);
       body = outboundResult as unknown as Record<string, unknown>;

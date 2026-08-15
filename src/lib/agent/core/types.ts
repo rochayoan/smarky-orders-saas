@@ -1,4 +1,6 @@
 import type { ProvenanceContentType, ProvenanceMessage } from '@/lib/kapso/channel/provenance';
+import type { ContextMessage } from './context';
+import type { AgentEligibility } from './eligibility';
 import type {
   AgentControlAction,
   AgentControlSource,
@@ -6,6 +8,8 @@ import type {
   AgentMessageActor,
   AgentMessageDirection,
   AgentMessageRole,
+  AgentRunBarrier,
+  AgentRunStatus,
 } from '@/types';
 
 /**
@@ -138,6 +142,85 @@ export interface AgentStore {
   findPauseStateByPhone(customerPhone: string): Promise<AgentPauseState | null>;
 }
 
+// ── Ciclo de vida de `agent_runs` (Fase 6D.2F.3) ─────────────────────────────
+
+export interface ClaimAgentRunInput {
+  agentConversationId: string;
+  /** WAMID del entrante que dispara el turno. Es el UNIQUE de idempotencia. */
+  sourceMessageId: string;
+  sourceAgentMessageId: string | null;
+  model: string | null;
+}
+
+/**
+ * `exists` = otra ejecución ya reclamó este WAMID. Se devuelve su estado para
+ * que el core decida SIN llamar al modelo: reclamar es la barrera que impide
+ * pagar dos veces por el mismo mensaje.
+ */
+export type ClaimAgentRunResult =
+  | { result: 'claimed'; runId: string }
+  | { result: 'exists'; runId: string; status: AgentRunStatus };
+
+export interface FinishAgentRunInput {
+  runId: string;
+  status: Exclude<AgentRunStatus, 'processing' | 'sending'>;
+  completedAt: string;
+  /** Solo en `completed`: apunta al `agent_messages` de la respuesta. */
+  responseMessageId?: string | null;
+  /** Obligatorio en `failed` y `send_unknown`. Formato `[A-Za-z0-9._:-]{1,64}`. */
+  errorCode?: string | null;
+  /** Obligatorio en `skipped_paused`. */
+  skippedAtBarrier?: AgentRunBarrier | null;
+  model?: string | null;
+}
+
+/**
+ * Acceso a datos del CICLO DE EJECUCIÓN. Separado de `AgentStore` a propósito:
+ * persistir historial y controlar pausas son cosas que ocurren siempre,
+ * mientras que ejecutar un turno del agente solo ocurre para los mensajes
+ * elegibles. Mantenerlos aparte deja que el resto del sistema siga sin conocer
+ * nada de runs.
+ */
+export interface AgentRunStore {
+  /**
+   * Reclama el turno con `INSERT ... ON CONFLICT DO NOTHING` sobre el UNIQUE de
+   * `source_message_id`. Es atómico: sin ventana de carrera entre comprobar y
+   * escribir, que es donde se colaría una segunda llamada a OpenAI.
+   */
+  claimRun(input: ClaimAgentRunInput): Promise<ClaimAgentRunResult>;
+  /** `processing → sending`, justo antes del envío. */
+  markRunSending(runId: string): Promise<void>;
+  finishRun(input: FinishAgentRunInput): Promise<void>;
+  /**
+   * Ventana de historial para el modelo. Devuelve un subconjunto ESTRECHO de
+   * columnas: sin metadata, sin identificadores del proveedor, sin payload.
+   * Lo que no se lee no puede filtrarse al prompt.
+   */
+  loadRecentMessages(
+    agentConversationId: string,
+    sinceIso: string,
+    limit: number,
+  ): Promise<ContextMessage[]>;
+  /** `agent_messages.id` a partir del WAMID; sirve para enlazar el run. */
+  findMessageIdByProviderMessageId(providerMessageId: string): Promise<string | null>;
+  /** Avanza `first/last_ai_message_at` respetando la pareja que exige 0014. */
+  touchAiMessageAt(agentConversationId: string, timestamp: string): Promise<void>;
+}
+
+// ── Envío (puerto estrecho para no meter Kapso dentro del core) ──────────────
+
+export type AgentSendResult =
+  | { ok: true; wamid: string }
+  | { ok: false; error: string; status?: number };
+
+export interface AgentSendPort {
+  sendText(
+    customerPhone: string,
+    text: string,
+    phoneNumberId: string | null,
+  ): Promise<AgentSendResult>;
+}
+
 // ── Resultados saneados (nunca llevan teléfono ni contenido) ─────────────────
 
 export type TakeoverRejection = 'missing_phone' | 'missing_message_id';
@@ -177,4 +260,32 @@ export interface AgentChannelPort {
   handleHumanTakeover(message: ProvenanceMessage): Promise<HumanTakeoverResult>;
   /** Persiste un mensaje real entrante del cliente. Se ejecuta AUNQUE esté pausada. */
   persistCustomerInbound(message: ProvenanceMessage): Promise<PersistInboundResult>;
+  /**
+   * Turno del agente (Fase 6D.2F.3). OPCIONAL: sin él el webhook se comporta
+   * igual que en 6D.2F.2B — persiste historial y pausa, pero nadie responde.
+   * Es el segundo interruptor, independiente de `AI_ENABLED`.
+   *
+   * Solo se invoca cuando los flujos determinísticos YA declinaron el mensaje.
+   */
+  runAgentTurn?(message: ProvenanceMessage): Promise<AgentTurnResult>;
 }
+
+/** Desenlace saneado de un turno: sin teléfono, sin texto, sin prompt. */
+export type AgentTurnSkipReason =
+  | AgentEligibility
+  | 'paused'
+  | 'missing_phone'
+  | 'missing_message_id'
+  /** Esta fase es SOLO texto: audio, imagen, documento… no llegan al modelo. */
+  | 'unsupported_content'
+  | 'no_conversation';
+
+export type AgentTurnResult =
+  /** No se llamó al modelo. Salvo `paused`, tampoco se creó ningún run. */
+  | { result: 'skipped'; reason: AgentTurnSkipReason; runId?: string }
+  /** Ya había un run para este WAMID: no se vuelve a llamar al modelo. */
+  | { result: 'duplicate'; runId: string; status: AgentRunStatus }
+  | { result: 'replied'; runId: string }
+  | { result: 'failed'; runId: string; error: string }
+  /** El envío pudo haber salido. NUNCA se reintenta a ciegas. */
+  | { result: 'send_unknown'; runId: string; error: string };

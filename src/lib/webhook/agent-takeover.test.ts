@@ -17,6 +17,7 @@ import { handleHumanTakeover } from '@/lib/agent/control/takeover';
 import { persistCustomerInbound } from '@/lib/agent/memory/persist-inbound';
 import type {
   AgentChannelPort,
+  AgentTurnResult,
   AgentConversationRef,
   AgentPauseState,
   AgentStore,
@@ -383,6 +384,26 @@ beforeEach(() => {
   agent = new MemoryAgentStore();
   channel = testAgentChannel(agent);
 });
+
+/**
+ * Canal con turno de agente instrumentado (Fase 6D.2F.3). Registra cada
+ * invocación para poder afirmar que NO ocurre en las rutas determinísticas.
+ */
+function channelWithAgent(
+  turn: AgentTurnResult = { result: 'replied', runId: 'run-1' },
+  onCall?: () => void,
+) {
+  const calls: string[] = [];
+  const channel: AgentChannelPort = {
+    ...testAgentChannel(agent),
+    runAgentTurn: async (message) => {
+      calls.push(message.providerMessageId ?? 'sin-wamid');
+      onCall?.();
+      return turn;
+    },
+  };
+  return { channel, calls };
+}
 
 // ── Orden del pipeline ──────────────────────────────────────────────────────
 
@@ -933,5 +954,205 @@ describe('webhook + agent — O: los caminos determinísticos no cambian', () =>
 
     expect(res.body).toMatchObject({ handled: 'ignored', result: 'ignored' });
     expect(agent.messages[0]).toMatchObject({ contentType: 'sticker', content: null });
+  });
+});
+
+// ── Agent Core: dónde puede y dónde NO puede hablar (Fase 6D.2F.3) ──────────
+
+describe('webhook + agent core — el agente no toca las rutas determinísticas', () => {
+  const CTA_OK: SendMenuCta = async () =>
+    ({ ok: true, wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
+
+  it('TESTMENU9842 se atiende por la ruta determinística, con CERO agente', async () => {
+    const raw = inboundBody({ text: { body: MENU_TRIGGER_TEXT } });
+    const { channel: withAgent, calls } = channelWithAgent();
+
+    const res = await call(raw, headers(raw), {
+      store: events,
+      sendMenuCta: CTA_OK,
+      agentChannel: withAgent,
+    });
+
+    expect(res.body).toMatchObject({ handled: 'menu_cta', result: 'sent' });
+    expect(res.body).not.toHaveProperty('agent_turn');
+    expect(calls).toEqual([]); // el modelo ni se rozó
+  });
+
+  it('la intención natural de menú tampoco pasa por el agente', async () => {
+    // Frase real del detector (prefijo `quiero pedir`), no una inventada.
+    const raw = inboundBody({ id: 'wamid.IN_MENU', text: { body: 'quiero pedir dos hamburguesas' } });
+    const { channel: withAgent, calls } = channelWithAgent();
+
+    const res = await call(raw, headers(raw), {
+      store: events,
+      sendMenuCta: CTA_OK,
+      agentChannel: withAgent,
+    });
+
+    expect(res.body).toMatchObject({ handled: 'menu_cta' });
+    expect(calls).toEqual([]);
+  });
+
+  it('una ubicación va a su flujo determinístico, no al agente', async () => {
+    const raw = inboundBody({
+      type: 'location',
+      text: undefined,
+      context: { id: 'wamid.LOCATION_REQUEST_1' },
+      location: { latitude: -17.7833, longitude: -63.1821 },
+    });
+    const attachOrderLocation: AttachOrderLocation = async () => ({
+      result: 'attached',
+      order: { id: 'ord-uuid', order_number: 'ORD-000002', status: 'confirmed' },
+    });
+    const { channel: withAgent, calls } = channelWithAgent();
+
+    const res = await call(raw, headers(raw), {
+      store: events,
+      attachOrderLocation,
+      agentChannel: withAgent,
+    });
+
+    expect(res.body).toMatchObject({ handled: 'location', result: 'attached' });
+    expect(calls).toEqual([]);
+  });
+
+  it('un nfm_reply confirma el pedido sin que el agente opine', async () => {
+    const draftId = '9f1c8f2e-1a2b-4c3d-8e4f-5a6b7c8d9e0f';
+    const raw = inboundBody({
+      type: 'interactive',
+      text: undefined,
+      interactive: { type: 'nfm_reply', nfm_reply: { response_json: '{}' } },
+      kapso: {
+        direction: 'inbound',
+        origin: 'business_app',
+        status: 'received',
+        flow_response: { order_draft_id: draftId, flow_token: `order_${draftId}` },
+      },
+    });
+    const confirmOrder: ConfirmOrder = async () => ({
+      result: 'confirmed',
+      order: { id: 'ord-uuid', order_number: 'ORD-000001', status: 'confirmed' },
+    });
+    const { channel: withAgent, calls } = channelWithAgent();
+
+    const res = await call(raw, headers(raw), {
+      store: events,
+      confirmOrder,
+      agentChannel: withAgent,
+    });
+
+    expect(res.body).toMatchObject({ handled: 'nfm_reply', result: 'confirmed' });
+    expect(calls).toEqual([]);
+  });
+
+  it('el saliente humano dispara el takeover, jamás un turno de agente', async () => {
+    const raw = outboundBody();
+    const { channel: withAgent, calls } = channelWithAgent();
+
+    const res = await call(raw, headers(raw, { event: 'whatsapp.message.sent' }), {
+      store: events,
+      agentChannel: withAgent,
+    });
+
+    expect(res.body).toMatchObject({ handled: 'human_takeover' });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe('webhook + agent core — el hueco donde sí habla', () => {
+  it('un texto que nadie atiende llega al agente exactamente una vez', async () => {
+    const raw = inboundBody({ text: { body: 'hola, estan abiertos?' } });
+    const { channel: withAgent, calls } = channelWithAgent();
+
+    const res = await call(raw, headers(raw), { store: events, agentChannel: withAgent });
+
+    expect(res.outcome).toBe('processed');
+    expect(res.body).toMatchObject({
+      handled: 'ignored',
+      result: 'ignored',
+      agent_history: 'persisted',
+      agent_turn: 'replied',
+    });
+    expect(calls).toEqual(['wamid.IN_1']);
+  });
+
+  it('la frase del primer turno real de producción cae en el hueco (6D.2F.4)', async () => {
+    // Se comprueba AQUÍ y no a ojo: antes de escribir por WhatsApp hay que saber
+    // que la frase no la captura ninguna ruta determinística. `sendMenuCta` es
+    // NEVER_SEND_CTA, así que si el detector la tomara por intención de menú
+    // esta prueba reventaría en vez de pasar de largo.
+    const raw = inboundBody({ text: { body: '¿Quién eres y en qué puedes ayudarme?' } });
+    const { channel: withAgent, calls } = channelWithAgent();
+
+    const res = await call(raw, headers(raw), { store: events, agentChannel: withAgent });
+
+    expect(res.outcome).toBe('processed');
+    expect(res.body).toMatchObject({ handled: 'ignored', result: 'ignored' });
+    expect(calls).toEqual(['wamid.IN_1']);
+  });
+
+  it('el desenlace del turno viaja saneado en el cuerpo', async () => {
+    const raw = inboundBody({ text: { body: 'hola' } });
+    const { channel: withAgent } = channelWithAgent({
+      result: 'skipped',
+      reason: 'phone_not_allowed',
+    });
+
+    const res = await call(raw, headers(raw), { store: events, agentChannel: withAgent });
+
+    expect(res.body).toMatchObject({ agent_turn: 'skipped:phone_not_allowed' });
+    const dump = JSON.stringify(res.body);
+    expect(dump).not.toContain(CUSTOMER_DIGITS);
+    expect(dump).not.toContain('hola');
+  });
+
+  it('sin runAgentTurn cableado el cuerpo es el de 6D.2F.2B', async () => {
+    const raw = inboundBody({ text: { body: 'hola' } });
+
+    const res = await call(raw, headers(raw), { store: events, agentChannel: channel });
+
+    expect(res.body).toEqual({
+      ok: true,
+      handled: 'ignored',
+      result: 'ignored',
+      agent_history: 'persisted',
+    });
+    expect(res.body).not.toHaveProperty('agent_turn');
+  });
+
+  it('un fallo del turno NO tumba un webhook ya resuelto', async () => {
+    // Asimetría deliberada con persistInbound: aquí el mensaje ya se atendió y
+    // el run está reclamado, así que un 500 no arreglaría nada y marcaría como
+    // failed un evento correcto.
+    const raw = inboundBody({ text: { body: 'hola' } });
+    const roto: AgentChannelPort = {
+      ...testAgentChannel(agent),
+      runAgentTurn: async () => {
+        throw new Error('openai caido');
+      },
+    };
+
+    const res = await call(raw, headers(raw), { store: events, agentChannel: roto });
+
+    expect(res.status).toBe(200);
+    expect(res.outcome).toBe('processed');
+    expect(res.body).toMatchObject({ agent_turn: 'error' });
+    expect(events.statuses()).toEqual(['processed']);
+  });
+
+  it('el entrante se persiste ANTES del turno: el agente lo ve en su contexto', async () => {
+    const raw = inboundBody({ text: { body: 'hola' } });
+    let messagesAlLlamar = -1;
+    const { channel: withAgent } = channelWithAgent(
+      { result: 'replied', runId: 'run-1' },
+      () => {
+        messagesAlLlamar = agent.messages.length;
+      },
+    );
+
+    await call(raw, headers(raw), { store: events, agentChannel: withAgent });
+
+    expect(messagesAlLlamar).toBe(1);
+    expect(agent.messages[0]).toMatchObject({ actor: 'customer', direction: 'inbound' });
   });
 });

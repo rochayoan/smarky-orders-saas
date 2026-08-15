@@ -1,9 +1,14 @@
 import 'server-only';
 import type { PostgrestError, SupabaseClient } from '@supabase/supabase-js';
+import type { ContextMessage } from '@/lib/agent/core/context';
 import type {
   AgentConversationRef,
   AgentPauseState,
+  AgentRunStore,
   AgentStore,
+  ClaimAgentRunInput,
+  ClaimAgentRunResult,
+  FinishAgentRunInput,
   InsertAgentMessageInput,
   InsertControlEventInput,
   InsertControlEventResult,
@@ -14,7 +19,7 @@ import type {
   ResumeConversationResult,
   UpsertConversationInput,
 } from '@/lib/agent/core/types';
-import type { AgentConversationState } from '@/types';
+import type { AgentConversationState, AgentRunStatus } from '@/types';
 
 /**
  * Repositorio de las tablas `agent_*` sobre Supabase (server-only, Fase 6D.2F.2B).
@@ -39,7 +44,7 @@ function isUniqueViolation(error: PostgrestError | null): boolean {
   return (error as (PostgrestError & { code?: string }) | null)?.code === UNIQUE_VIOLATION;
 }
 
-export function createAgentStore(supabase: SupabaseClient): AgentStore {
+export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRunStore {
   /**
    * Semántica `greatest`/`least` sin escribir SQL: en vez de leer y recalcular
    * (que abriría una carrera entre dos mensajes simultáneos), se emiten UPDATE
@@ -214,6 +219,136 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore {
       if (isUniqueViolation(error)) return 'duplicate';
       if (error) throw new Error(`agent.insertControlEvent: ${error.message}`);
       return 'inserted';
+    },
+
+    // ── Ciclo de ejecución (AgentRunStore, Fase 6D.2F.3) ─────────────────────
+
+    async claimRun(input: ClaimAgentRunInput): Promise<ClaimAgentRunResult> {
+      // `ignoreDuplicates` = ON CONFLICT DO NOTHING sobre el UNIQUE de
+      // source_message_id: es ATÓMICO. Comprobar-y-luego-insertar dejaría una
+      // ventana por la que se colaría una segunda llamada a OpenAI.
+      const inserted = await supabase
+        .from('agent_runs')
+        .upsert(
+          {
+            agent_conversation_id: input.agentConversationId,
+            source_message_id: input.sourceMessageId,
+            source_agent_message_id: input.sourceAgentMessageId,
+            model: input.model,
+            status: 'processing',
+          },
+          { onConflict: 'source_message_id', ignoreDuplicates: true },
+        )
+        .select('id');
+
+      if (inserted.error) throw new Error(`agent.claimRun: ${inserted.error.message}`);
+      if ((inserted.data?.length ?? 0) > 0) {
+        return { result: 'claimed', runId: inserted.data![0].id as string };
+      }
+
+      // Cero filas = ya existía. Se devuelve su estado para que el core pare.
+      const existing = await supabase
+        .from('agent_runs')
+        .select('id, status')
+        .eq('source_message_id', input.sourceMessageId)
+        .single();
+
+      if (existing.error) throw new Error(`agent.claimRun(read): ${existing.error.message}`);
+      return {
+        result: 'exists',
+        runId: existing.data.id as string,
+        status: existing.data.status as AgentRunStatus,
+      };
+    },
+
+    async markRunSending(runId: string): Promise<void> {
+      // Guardado por `processing`: nadie puede empujar a `sending` un run que
+      // otra ejecución ya cerró.
+      const { error } = await supabase
+        .from('agent_runs')
+        .update({ status: 'sending' })
+        .eq('id', runId)
+        .eq('status', 'processing');
+      if (error) throw new Error(`agent.markRunSending: ${error.message}`);
+    },
+
+    async finishRun(input: FinishAgentRunInput): Promise<void> {
+      // Los CHECK de coherencia de 0014 exigen la combinación exacta por estado,
+      // así que se escriben TODAS las columnas implicadas en una sentencia.
+      const payload: Record<string, unknown> = {
+        status: input.status,
+        completed_at: input.completedAt,
+        response_message_id: input.responseMessageId ?? null,
+        error_code: input.errorCode ?? null,
+        skipped_at_barrier: input.skippedAtBarrier ?? null,
+      };
+      if (input.model !== undefined && input.model !== null) payload.model = input.model;
+
+      const { error } = await supabase.from('agent_runs').update(payload).eq('id', input.runId);
+      if (error) throw new Error(`agent.finishRun: ${error.message}`);
+    },
+
+    async loadRecentMessages(
+      agentConversationId: string,
+      sinceIso: string,
+      limit: number,
+    ): Promise<ContextMessage[]> {
+      // SELECT deliberadamente estrecho: sin metadata, sin provider ids, sin
+      // payload. La higiene del prompt se garantiza no leyendo, no filtrando.
+      // El orden desc + limit usa `ix_agent_messages_recent`; se invierte en
+      // memoria para entregar el contexto en orden cronológico.
+      const { data, error } = await supabase
+        .from('agent_messages')
+        .select('actor, role, content, message_timestamp')
+        .eq('agent_conversation_id', agentConversationId)
+        .gte('message_timestamp', sinceIso)
+        .order('message_timestamp', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(limit);
+
+      if (error) throw new Error(`agent.loadRecentMessages: ${error.message}`);
+
+      // El orden desc + limit se queda con los MÁS RECIENTES; el reverse los
+      // devuelve en orden cronológico, que es como debe leerlos el modelo.
+      return (data ?? [])
+        .map((row) => ({
+          actor: row.actor as ContextMessage['actor'],
+          role: row.role as ContextMessage['role'],
+          content: (row.content as string | null) ?? null,
+          messageTimestamp: row.message_timestamp as string,
+        }))
+        .reverse();
+    },
+
+    async findMessageIdByProviderMessageId(providerMessageId: string): Promise<string | null> {
+      const { data, error } = await supabase
+        .from('agent_messages')
+        .select('id')
+        .eq('provider_message_id', providerMessageId)
+        .maybeSingle();
+
+      if (error) throw new Error(`agent.findMessageId: ${error.message}`);
+      return (data?.id as string | undefined) ?? null;
+    },
+
+    async touchAiMessageAt(id: string, timestamp: string): Promise<void> {
+      // Mismo cuidado que con el cliente: el CHECK `ai_first_last_paired` exige
+      // que first y last sean ambos NULL o ambos no-NULL.
+      const init = await supabase
+        .from('agent_conversations')
+        .update({ first_ai_message_at: timestamp, last_ai_message_at: timestamp })
+        .eq('id', id)
+        .is('first_ai_message_at', null);
+      if (init.error) throw new Error(`agent.touchAi(init): ${init.error.message}`);
+
+      await advanceTimestamp(id, 'last_ai_message_at', timestamp);
+
+      const retreat = await supabase
+        .from('agent_conversations')
+        .update({ first_ai_message_at: timestamp })
+        .eq('id', id)
+        .gt('first_ai_message_at', timestamp);
+      if (retreat.error) throw new Error(`agent.touchAi(first): ${retreat.error.message}`);
     },
 
     async findPauseStateByPhone(customerPhone: string): Promise<AgentPauseState | null> {

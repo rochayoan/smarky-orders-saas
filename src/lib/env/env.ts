@@ -52,6 +52,22 @@ const serverEnvSchema = z.object({
    */
   DASHBOARD_PASSWORD: optionalString,
   DASHBOARD_SESSION_SECRET: optionalString,
+  /**
+   * Agent Core (Fase 6D.2F.3). Todas opcionales: si falta cualquiera, el agente
+   * no llama a OpenAI y el sistema se comporta exactamente como antes.
+   *
+   * AI_ENABLED es el interruptor general; solo la cadena 'true' lo enciende
+   * (cualquier otro valor, incluido vacío, deja el agente apagado).
+   * AI_TEST_PHONE limita el despliegue a UN teléfono por coincidencia exacta.
+   */
+  AI_ENABLED: optionalString,
+  AI_TEST_PHONE: optionalString,
+  OPENAI_API_KEY: optionalString,
+  OPENAI_MODEL: optionalString,
+  // Sin OPENAI_BASE_URL a propósito: el host de OpenAI es una constante del
+  // adaptador. Hacerlo configurable permitiría que una variable mal puesta
+  // enviara el Bearer de la clave a un host arbitrario, y no hay ningún
+  // requisito de proxy que lo justifique. En pruebas se inyecta `fetch`.
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
