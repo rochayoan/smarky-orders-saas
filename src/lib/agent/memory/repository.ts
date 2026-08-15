@@ -10,6 +10,8 @@ import type {
   InsertMessageResult,
   PauseConversationInput,
   PauseConversationResult,
+  ResumeConversationInput,
+  ResumeConversationResult,
   UpsertConversationInput,
 } from '@/lib/agent/core/types';
 import type { AgentConversationState } from '@/types';
@@ -156,6 +158,47 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore {
       return (data?.length ?? 0) > 0 ? 'paused' : 'already_paused';
     },
 
+    async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
+      // Guardado por `state='paused'`: contraparte exacta del guard de la pausa.
+      // Una reejecución no reescribe `resumed_at` ni falsea el momento en que se
+      // devolvió el control al agente.
+      //
+      // Los cinco campos de pausa se limpian en la MISMA sentencia porque el
+      // CHECK `agent_conversations_state_coherence` exige que un `active` los
+      // tenga todos a NULL: dejarlos para una segunda escritura abortaría.
+      const { data, error } = await supabase
+        .from('agent_conversations')
+        .update({
+          state: 'active',
+          paused_at: null,
+          pause_expires_at: null,
+          pause_reason: null,
+          pause_source: null,
+          resumed_at: input.resumedAt,
+        })
+        .eq('id', input.agentConversationId)
+        .eq('state', 'paused')
+        .select('id');
+
+      if (error) throw new Error(`agent.resumeConversation: ${error.message}`);
+      return (data?.length ?? 0) > 0 ? 'resumed' : 'already_active';
+    },
+
+    async hasResumeEvent(id: string, resumedAt: string): Promise<boolean> {
+      // `metadata->>'resumed_at'` identifica la operación: un resume no tiene
+      // WAMID sobre el que apoyar el UNIQUE parcial de 0014.
+      const { data, error } = await supabase
+        .from('agent_control_events')
+        .select('id')
+        .eq('agent_conversation_id', id)
+        .eq('action', 'resume')
+        .eq('metadata->>resumed_at', resumedAt)
+        .limit(1);
+
+      if (error) throw new Error(`agent.hasResumeEvent: ${error.message}`);
+      return (data?.length ?? 0) > 0;
+    },
+
     async insertControlEvent(input: InsertControlEventInput): Promise<InsertControlEventResult> {
       // INSERT plano, nunca upsert: 0014 no concede UPDATE sobre esta tabla.
       const { error } = await supabase.from('agent_control_events').insert({
@@ -176,7 +219,7 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore {
     async findPauseStateByPhone(customerPhone: string): Promise<AgentPauseState | null> {
       const { data, error } = await supabase
         .from('agent_conversations')
-        .select('id, state, paused_at, pause_expires_at, pause_reason, pause_source')
+        .select('id, state, paused_at, pause_expires_at, pause_reason, pause_source, resumed_at')
         .eq('customer_phone', customerPhone)
         .maybeSingle();
 
@@ -190,6 +233,7 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore {
         pauseExpiresAt: (data.pause_expires_at as string | null) ?? null,
         pauseReason: (data.pause_reason as string | null) ?? null,
         pauseSource: (data.pause_source as string | null) ?? null,
+        resumedAt: (data.resumed_at as string | null) ?? null,
       };
     },
   };

@@ -26,6 +26,8 @@ import type {
   InsertMessageResult,
   PauseConversationInput,
   PauseConversationResult,
+  ResumeConversationInput,
+  ResumeConversationResult,
   UpsertConversationInput,
 } from '@/lib/agent/core/types';
 import type { AgentConversationState } from '@/types';
@@ -121,6 +123,7 @@ class MemoryAgentStore implements AgentStore {
     pause_expires_at: string | null;
     pause_reason: string | null;
     pause_source: string | null;
+    resumed_at: string | null;
     first_customer_message_at: string | null;
     last_customer_message_at: string | null;
     last_human_message_at: string | null;
@@ -141,6 +144,7 @@ class MemoryAgentStore implements AgentStore {
         pause_expires_at: null,
         pause_reason: null,
         pause_source: null,
+        resumed_at: null,
         first_customer_message_at: null,
         last_customer_message_at: null,
         last_human_message_at: null,
@@ -182,6 +186,27 @@ class MemoryAgentStore implements AgentStore {
     return 'paused';
   }
 
+  async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
+    const row = this.conversations.find((c) => c.id === input.agentConversationId)!;
+    if (row.state !== 'paused') return 'already_active';
+    row.state = 'active';
+    row.paused_at = null;
+    row.pause_expires_at = null;
+    row.pause_reason = null;
+    row.pause_source = null;
+    row.resumed_at = input.resumedAt;
+    return 'resumed';
+  }
+
+  async hasResumeEvent(id: string, resumedAt: string): Promise<boolean> {
+    return this.controlEvents.some(
+      (e) =>
+        e.agentConversationId === id &&
+        e.action === 'resume' &&
+        (e.metadata as { resumed_at?: string } | null)?.resumed_at === resumedAt,
+    );
+  }
+
   async insertControlEvent(input: InsertControlEventInput): Promise<InsertControlEventResult> {
     const clash = this.controlEvents.some(
       (e) =>
@@ -205,6 +230,7 @@ class MemoryAgentStore implements AgentStore {
       pauseExpiresAt: row.pause_expires_at,
       pauseReason: row.pause_reason,
       pauseSource: row.pause_source,
+      resumedAt: row.resumed_at,
     };
   }
 }
@@ -239,7 +265,9 @@ function failOnce(store: MemoryAgentStore, step: keyof AgentStore): AgentStore {
     touchHumanMessageAt: (id, ts) =>
       guard('touchHumanMessageAt', () => store.touchHumanMessageAt(id, ts)),
     pauseConversation: (i) => guard('pauseConversation', () => store.pauseConversation(i)),
+    resumeConversation: (i) => guard('resumeConversation', () => store.resumeConversation(i)),
     insertControlEvent: (i) => guard('insertControlEvent', () => store.insertControlEvent(i)),
+    hasResumeEvent: (id, ts) => guard('hasResumeEvent', () => store.hasResumeEvent(id, ts)),
     findPauseStateByPhone: (p) => guard('findPauseStateByPhone', () => store.findPauseStateByPhone(p)),
   };
 }

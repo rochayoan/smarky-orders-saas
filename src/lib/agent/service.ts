@@ -2,8 +2,9 @@ import 'server-only';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { createAgentStore } from './memory/repository';
 import { handleHumanTakeover } from './control/takeover';
+import { resumeAgentConversation } from './control/resume';
 import { persistCustomerInbound } from './memory/persist-inbound';
-import type { AgentChannelPort } from './core/types';
+import type { AgentChannelPort, ResumeAgentResult } from './core/types';
 
 /**
  * Cableado real del Agent Core (server-only, Fase 6D.2F.2B).
@@ -26,4 +27,19 @@ export function createAgentChannel(): AgentChannelPort {
     handleHumanTakeover: (message) => handleHumanTakeover(message, store),
     persistCustomerInbound: (message) => persistCustomerInbound(message, store),
   };
+}
+
+/**
+ * Resume real de una conversación pausada (server-only).
+ *
+ * Vía LEGÍTIMA y auditable para devolver el control al agente: deja un
+ * `agent_control_events` con `action='resume'`. Sustituye al UPDATE manual en
+ * Supabase, que no dejaría rastro de quién ni cuándo.
+ *
+ * `customerPhone` debe llegar ya normalizado a dígitos.
+ */
+export function resumeAgentConversationByPhone(
+  customerPhone: string,
+): Promise<ResumeAgentResult> {
+  return resumeAgentConversation(customerPhone, createAgentStore(getSupabaseAdmin()));
 }

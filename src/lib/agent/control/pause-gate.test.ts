@@ -26,6 +26,7 @@ function state(over: Partial<AgentPauseState> = {}): AgentPauseState {
     pauseExpiresAt: null,
     pauseReason: null,
     pauseSource: null,
+    resumedAt: null,
     ...over,
   };
 }
