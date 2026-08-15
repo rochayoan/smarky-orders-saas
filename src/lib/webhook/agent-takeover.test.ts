@@ -1091,6 +1091,40 @@ describe('webhook + agent core — el hueco donde sí habla', () => {
     expect(calls).toEqual(['wamid.IN_1']);
   });
 
+  it('las frases naturales siguen llegando al agente: ninguna keyword nueva las intercepta', async () => {
+    // 6D.2F.4.1: endurecer los HECHOS no debe estrechar la COMPRENSIÓN. Estas
+    // son las frases reales del requisito; si alguien intentara "resolverlas"
+    // metiendo palabras clave en el pipeline determinístico, este test lo
+    // detectaría. `sendMenuCta` es NEVER_SEND_CTA: una interceptación revienta.
+    //
+    // Deja constancia además del reparto de hoy: "mandme la carta" y
+    // "mandamelo otra vez" NO los detecta `isMenuIntent` y caen en el agente.
+    const frases = [
+      'q tienen?',
+      'menu xfa',
+      'mandme la carta',
+      'cual ta mas rica?',
+      'quiero algo sin carne',
+      'no me llego',
+      'mandamelo otra vez',
+    ];
+
+    for (const [i, texto] of frases.entries()) {
+      events = new FakeStore();
+      agent = new MemoryAgentStore();
+      const raw = inboundBody({ id: `wamid.NL_${i}`, text: { body: texto } });
+      const { channel: withAgent, calls } = channelWithAgent();
+
+      const res = await call(raw, headers(raw, { idempotencyKey: `idem-nl-${i}` }), {
+        store: events,
+        agentChannel: withAgent,
+      });
+
+      expect(res.body, texto).toMatchObject({ handled: 'ignored', result: 'ignored' });
+      expect(calls, texto).toEqual([`wamid.NL_${i}`]);
+    }
+  });
+
   it('el desenlace del turno viaja saneado en el cuerpo', async () => {
     const raw = inboundBody({ text: { body: 'hola' } });
     const { channel: withAgent } = channelWithAgent({

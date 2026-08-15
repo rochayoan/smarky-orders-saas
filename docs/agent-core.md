@@ -15,7 +15,7 @@ exactamente como antes de la Fase 6D.2F.3.
 | `AI_ENABLED` | Interruptor general. **Solo la cadena exacta `true` enciende el agente.** Ausente, vacía, `TRUE`, `1` o cualquier otra cosa lo dejan apagado. | `true` (solo para `AI_TEST_PHONE`) |
 | `AI_TEST_PHONE` | Único teléfono atendido, por **coincidencia exacta** de dígitos normalizados. Sin prefijos, listas ni comodines. | `59162139119` |
 | `OPENAI_API_KEY` | Credencial del modelo. Sin ella, el agente queda apagado (`not_configured`) y **no se hace ninguna llamada externa**. | configurada |
-| `OPENAI_MODEL` | Modelo a usar. Por defecto `gpt-4o-mini`. | `gpt-5.6-terra` |
+| `OPENAI_MODEL` | Modelo a usar. Por defecto `gpt-4o-mini`. | `gpt-4.1-mini` |
 
 El valor por defecto se deja en `gpt-4o-mini` a propósito: si `OPENAI_MODEL`
 desapareciera del entorno, el `agent_runs.model` lo delataría en vez de fingir
@@ -48,6 +48,32 @@ sin enviar nada.
 (`supportsResponseTuning`, hoy la familia `gpt-5.x`). Cambiar `OPENAI_MODEL` a
 cualquier otro nombre no rompe el envío: los campos simplemente no se mandan.
 `gpt-5` a secas queda fuera porque no acepta `effort: 'none'`.
+
+**Hoy en producción no se envían**: el modelo es `gpt-4.1-mini`, que no
+pertenece a esa familia. Los frenos activos son `max_output_tokens` y el
+prompt. Funcionó como se diseñó — el primer turno real salió `completed` sin
+que nadie tuviera que acordarse de quitar los campos.
+
+## Qué puede afirmar el agente
+
+Las reglas grounded viven en `src/lib/agent/business/prompt.ts`, no aquí:
+
+> COMPRENDER = flexible · AFIRMAR = con respaldo · ACTUAR = solo el sistema
+
+El agente entiende faltas de ortografía, abreviaciones y referencias
+conversacionales, pero no afirma nada sobre productos, precios, ingredientes,
+disponibilidad ni recomendaciones sin una fuente que lo respalde. Los claims de
+**seguridad alimentaria** (gluten, celiaquía, alérgenos) son categoría aparte:
+no se afirman ni siquiera teniendo la lista de ingredientes, porque el contacto
+cruzado en cocina no está en ninguna lista.
+
+El historial sirve para entender el contexto, **no** como fuente de hechos: una
+afirmación previa del propio agente no se convierte en dato por estar escrita.
+Lo único que se reafirma en cada turno es el system prompt.
+
+El comportamiento semántico se mide con `docs/agent-eval-grounded.md` contra el
+modelo real. **No se ejecuta desde `npm test`**: un modelo falso no puede
+demostrar que el real no inventa.
 
 ## Fail-closed
 
