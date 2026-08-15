@@ -43,6 +43,19 @@ interface FakeConversation {
   last_human_message_at: string | null;
 }
 
+/**
+ * Serialización de un `timestamptz` tal como vuelve de Postgres vía PostgREST.
+ *
+ * ESTO ES EL CORAZÓN DE LA REGRESIÓN. El doble anterior devolvía exactamente la
+ * misma cadena que había recibido, así que era fiel a mi suposición y no a la
+ * base: por eso los tests pasaban mientras producción duplicaba el evento de
+ * auditoría en cada reintento. JavaScript escribe `…Z` y Postgres devuelve
+ * `…+00:00` — mismo instante, texto distinto.
+ */
+function asPostgrestTimestamp(iso: string | null): string | null {
+  return iso === null ? null : iso.replace(/Z$/, '+00:00');
+}
+
 /** CHECK `agent_conversations_state_coherence` de 0014. */
 function assertStateInvariant(row: FakeConversation): void {
   if (row.state === 'paused') {
@@ -180,14 +193,16 @@ class FakeAgentStore implements AgentStore {
     this.calls.push('findPauseStateByPhone');
     const row = this.conversations.find((c) => c.customer_phone === customerPhone);
     if (!row) return null;
+    // Las tres columnas timestamptz vuelven con la serialización de Postgres,
+    // no con la que escribió JavaScript.
     return {
       conversationId: row.id,
       state: row.state,
-      pausedAt: row.paused_at,
-      pauseExpiresAt: row.pause_expires_at,
+      pausedAt: asPostgrestTimestamp(row.paused_at),
+      pauseExpiresAt: asPostgrestTimestamp(row.pause_expires_at),
       pauseReason: row.pause_reason,
       pauseSource: row.pause_source,
-      resumedAt: row.resumed_at,
+      resumedAt: asPostgrestTimestamp(row.resumed_at),
     };
   }
 }
@@ -366,6 +381,119 @@ describe('resume — idempotencia', () => {
     // Y se registra con el resumed_at REAL guardado, no con el instante del reintento.
     expect(resumeEvents[0].metadata).toEqual({ resumed_at: '2026-08-14T09:30:00.000Z' });
     expect(store.conversations[0].resumed_at).toBe('2026-08-14T09:30:00.000Z');
+  });
+});
+
+// ── Regresión del bug de serialización (microfase 6D.2F.2D.1) ───────────────
+
+describe('resume — round-trip de timestamptz (bug real de producción)', () => {
+  it('el doble reproduce el round-trip: mismo instante, texto distinto', async () => {
+    // Sin esta premisa el resto del bloque no probaría nada. El fake ANTERIOR
+    // devolvía la cadena idéntica y por eso el bug llegó a producción.
+    await seedPaused();
+    await resumeAgentConversation(PHONE, store, clock());
+
+    const escrito = store.conversations[0].resumed_at!;
+    const leido = (await store.findPauseStateByPhone(PHONE))!.resumedAt!;
+
+    expect(leido).not.toBe(escrito); // texto distinto
+    expect(new Date(leido).getTime()).toBe(new Date(escrito).getTime()); // mismo instante
+    expect(escrito.endsWith('Z')).toBe(true);
+    expect(leido.endsWith('+00:00')).toBe(true);
+  });
+
+  it('A · el segundo request detecta el duplicado pese a la serialización distinta', async () => {
+    await seedPaused();
+    const now = clock();
+
+    const first = await resumeAgentConversation(PHONE, store, now);
+    const second = await resumeAgentConversation(PHONE, store, now);
+
+    expect(first).toMatchObject({ transition: 'resumed', controlEvent: 'inserted' });
+    // Esto era `inserted` antes del fix: el bug exacto que vimos en producción.
+    expect(second).toMatchObject({ transition: 'already_active', controlEvent: 'duplicate' });
+    expect(store.controlEvents.filter((e) => e.action === 'resume')).toHaveLength(1);
+  });
+
+  it('B · la clave guardada en metadata es siempre la forma canónica', async () => {
+    await seedPaused();
+    const now = clock();
+    await resumeAgentConversation(PHONE, store, now);
+    // Un reintento que pasa por la rama de relectura no debe escribir otra forma.
+    await resumeAgentConversation(PHONE, store, now);
+
+    const keys = store.controlEvents
+      .filter((e) => e.action === 'resume')
+      .map((e) => (e.metadata as { resumed_at: string }).resumed_at);
+
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toBe(new Date(keys[0]).toISOString()); // canónica
+    expect(keys[0]).toMatch(/Z$/);
+  });
+
+  it('C · el reintento no mueve resumed_at', async () => {
+    await seedPaused();
+    const now = clock();
+    await resumeAgentConversation(PHONE, store, now);
+    const resumedAt = store.conversations[0].resumed_at;
+
+    await resumeAgentConversation(PHONE, store, now);
+    await resumeAgentConversation(PHONE, store, now);
+
+    expect(store.conversations[0].resumed_at).toBe(resumedAt);
+  });
+
+  it('E · tras reparar un evento perdido, el siguiente reintento ya es duplicate', async () => {
+    await seedPaused();
+    const now = clock();
+    // Crash: transición hecha, evento nunca escrito.
+    await store.resumeConversation({
+      agentConversationId: 'conv-1',
+      resumedAt: '2026-08-14T09:30:00.000Z',
+    });
+
+    const repair = await resumeAgentConversation(PHONE, store, now);
+    const afterRepair = await resumeAgentConversation(PHONE, store, now);
+
+    expect(repair).toMatchObject({ controlEvent: 'inserted' });
+    expect(afterRepair).toMatchObject({ controlEvent: 'duplicate' });
+    expect(store.controlEvents.filter((e) => e.action === 'resume')).toHaveLength(1);
+  });
+
+  it('H · un ciclo NUEVO no se deduplica contra el anterior', async () => {
+    const now = clock();
+    await seedPaused();
+    await resumeAgentConversation(PHONE, store, now);
+    const primerResume = store.conversations[0].resumed_at;
+
+    // Segundo takeover real y segundo resume: es otra operación, no un reintento.
+    await handleHumanTakeover(humanMessage({ providerMessageId: 'wamid.HUMAN_2' }), store);
+    await resumeAgentConversation(PHONE, store, now);
+
+    const resumeEvents = store.controlEvents.filter((e) => e.action === 'resume');
+    expect(resumeEvents).toHaveLength(2);
+    expect(store.conversations[0].resumed_at).not.toBe(primerResume);
+    expect(store.controlEvents.map((e) => e.action)).toEqual([
+      'pause',
+      'resume',
+      'pause',
+      'resume',
+    ]);
+  });
+
+  it('F/G · ni los mensajes ni el evento de pausa se ven afectados por los reintentos', async () => {
+    await seedPaused();
+    const now = clock();
+    const mensajes = [...store.messages];
+    const pausa = store.controlEvents.find((e) => e.action === 'pause');
+
+    await resumeAgentConversation(PHONE, store, now);
+    await resumeAgentConversation(PHONE, store, now);
+    await resumeAgentConversation(PHONE, store, now);
+
+    expect(store.messages).toEqual(mensajes);
+    expect(store.controlEvents.find((e) => e.action === 'pause')).toEqual(pausa);
+    expect(store.controlEvents.filter((e) => e.action === 'pause')).toHaveLength(1);
   });
 });
 

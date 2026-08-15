@@ -35,11 +35,18 @@ import {
  *     por paso, igual que en el takeover: nunca se abandona la secuencia por
  *     haber encontrado un paso ya hecho.
  *
- * Límite conocido y aceptado: dos ejecuciones EXACTAMENTE simultáneas podrían
- * comprobar a la vez y escribir dos eventos idénticos. No hay índice al que
- * agarrarse sin una migración nueva, y el intercambio es deliberado: duplicar
- * una fila de auditoría es mucho menos grave que perderla. El estado de la
- * conversación nunca es ambiguo, porque esa transición sí es atómica.
+ * Toda comparación de esa clave se hace en forma CANÓNICA (`toISOString()`).
+ * Ver el comentario de `effectiveResumedAt`: no hacerlo fue un bug real de
+ * producción, porque `metadata` guarda texto y la columna vuelve de Postgres
+ * con otra serialización del mismo instante.
+ *
+ * Límite conocido y aceptado, DISTINTO de aquel bug: dos ejecuciones
+ * EXACTAMENTE simultáneas podrían comprobar a la vez y escribir dos eventos
+ * idénticos. Aquello fallaba siempre en cualquier reintento secuencial; esto
+ * requiere una carrera real. No hay índice al que agarrarse sin una migración
+ * nueva, y el intercambio es deliberado: duplicar una fila de auditoría es
+ * mucho menos grave que perderla. El estado de la conversación nunca es
+ * ambiguo, porque esa transición sí es atómica.
  */
 export async function resumeAgentConversation(
   customerPhone: string,
@@ -66,12 +73,21 @@ export async function resumeAgentConversation(
   // Si esta ejecución no ganó la transición, el `resumed_at` bueno es el que ya
   // está guardado. Se relee porque el estado leído al principio puede haber
   // quedado obsoleto (otra ejecución pudo reanudarla entremedio).
+  //
+  // CANONICALIZACIÓN OBLIGATORIA: el valor releído viene de una columna
+  // `timestamptz`, y Postgres lo serializa distinto a como lo escribió
+  // JavaScript — `…+00:00` frente a `…Z`. Como la clave del evento vive en
+  // `metadata` (jsonb), la comparación posterior es TEXTO contra TEXTO, sin
+  // ninguna coerción que iguale las dos formas. Sin este `toISOString()` el
+  // mismo instante parece dos claves distintas y cada reintento insertaba otro
+  // evento de auditoría. Se detectó en producción, no en los tests.
   let effectiveResumedAt: string | null;
   if (transition === 'resumed') {
+    // Generado aquí mismo: ya está en forma canónica.
     effectiveResumedAt = resumedAt;
   } else {
     const after = await store.findPauseStateByPhone(customerPhone);
-    effectiveResumedAt = after?.resumedAt ?? null;
+    effectiveResumedAt = after?.resumedAt ? new Date(after.resumedAt).toISOString() : null;
   }
 
   // Una conversación activa que nunca se pausó no tiene `resumed_at` y tampoco
