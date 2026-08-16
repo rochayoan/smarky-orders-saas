@@ -126,9 +126,10 @@ export interface SendMenuToolResult {
  *   no lo nombró               →  `agent_suggestion`
  *
  * Desde que se quitó el cooldown, esa etiqueta ya no abre ni cierra ninguna
- * puerta: es OBSERVABILIDAD. Sigue valiendo la pena distinguirlo porque
- * responde a "¿lo pidió el cliente o se le ocurrió al agente?", que es el dato
- * con el que se calibrará el Conversation Guard. Los dos envían igual.
+ * puerta: es OBSERVABILIDAD y los dos envían igual. Y significa solo lo que
+ * dice — `agent_suggestion` es "el entrante no nombró el menú", no "al agente
+ * se le ocurrió a él": "¿qué hamburguesas tienen?" cae ahí y es una petición
+ * de ver productos como una casa.
  *
  * La única protección contra duplicados es la idempotencia técnica: el mismo
  * WAMID nunca produce dos CTAs. La garantiza el UNIQUE de 0015, no esta

@@ -11,12 +11,20 @@ import { normalizeIntentText } from '@/lib/webhook/menu-intent';
  * Nació como un PERMISO: existía un cooldown de quince minutos para
  * `agent_suggestion` y quien nombraba la carta se lo saltaba. Ese cooldown se
  * eliminó, así que la clasificación ya no abre ninguna puerta — **los dos
- * motivos envían igual**.
+ * motivos envían igual**. Se conserva como OBSERVABILIDAD.
  *
- * Se conserva como OBSERVABILIDAD, y no es un adorno: distinguir "el cliente
- * pidió el menú" de "al agente le pareció útil mandarlo" es lo que permitirá
- * medir cuánto se ofrece solo, y es el dato con el que se calibrará el
- * Conversation Guard. Ningún camino del código se ramifica por él.
+ * QUÉ SIGNIFICA EXACTAMENTE, para que nadie lo lea de más:
+ *
+ *   `explicit_request`  el entrante contiene una referencia clara al menú o a
+ *                       la carta.
+ *   `agent_suggestion`  no la contiene. NADA MÁS.
+ *
+ * En particular, `agent_suggestion` NO significa "el agente actuó por
+ * iniciativa propia". "¿Qué hamburguesas tienen?" es una petición explícita de
+ * ver productos y cae aquí, simplemente porque no dice "menú" ni "carta".
+ *
+ * De ahí que esta señal NO valga como entrada directa de un Conversation
+ * Guard: contar `agent_suggestion` no cuenta menús no solicitados.
  *
  * ── Por qué esto no es menu-intent.ts ───────────────────────────────────────
  *

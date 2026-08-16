@@ -144,7 +144,8 @@ El **motivo** del envío lo decide el backend leyendo el entrante real del turno
 si el cliente nombró el menú va como `explicit_request` y si no, como
 `agent_suggestion`. Es **observabilidad**: desde que se quitó el cooldown de
 quince minutos, los dos motivos envían igual y ningún camino del código se
-ramifica por ese valor. El detalle está en `docs/menu-dispatch.md`; lo que
+ramifica por ese valor. Y significa solo lo que dice — `agent_suggestion` es
+"el entrante no nombró el menú", no "al agente se le ocurrió a él". El detalle está en `docs/menu-dispatch.md`; lo que
 importa aquí es que el modelo no participa en esa decisión, ni siquiera
 indirectamente: la tool no acepta argumentos y el texto que se clasifica no es
 suyo.

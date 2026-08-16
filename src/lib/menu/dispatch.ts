@@ -44,10 +44,17 @@ import { classifyKapsoSendFailure } from '@/lib/kapso/send-outcome';
  * Por qué se mandó el menú. Lo decide el BACKEND, nunca el modelo.
  *
  * Desde la eliminación del cooldown es **observabilidad pura**: ya no abre ni
- * cierra ninguna puerta. Se conserva porque responde una pregunta que seguirá
- * importando —¿lo pidió el cliente o se le ocurrió al agente?— y es el dato con
- * el que se calibrará el Conversation Guard. Ningún camino del código se
- * ramifica por este valor.
+ * cierra ninguna puerta, y ningún camino del código se ramifica por este valor.
+ *
+ * CUIDADO CON LEERLO DE MÁS. `agent_suggestion` significa exactamente "el
+ * entrante no nombraba el menú ni la carta", NO "el agente actuó por iniciativa
+ * propia". "¿Qué hamburguesas tienen?" es una petición clarísima de explorar
+ * productos y queda igualmente como `agent_suggestion`, porque no dijo ninguna
+ * de las dos palabras.
+ *
+ * Por eso NO sirve como señal directa de un Conversation Guard: contar
+ * `agent_suggestion` no cuenta menús no solicitados, cuenta menús pedidos con
+ * otras palabras.
  */
 export type MenuSendReason =
   /** El cliente lo pidió en este mensaje. */

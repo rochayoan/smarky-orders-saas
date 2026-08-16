@@ -85,10 +85,24 @@ un solo sitio: `@/lib/kapso/send-outcome`.
 motivo se fija dentro de la propia tool.
 
 Desde que se quitó el cooldown, `reason` es **observabilidad pura**: ningún
-camino del código se ramifica por él y los cuatro motivos envían igual. Se
-conserva porque responde una pregunta que seguirá importando —¿lo pidió el
-cliente o se le ocurrió al agente?— y es el dato con el que se calibrará el
-Conversation Guard.
+camino del código se ramifica por él y los cuatro motivos envían igual.
+
+### Qué significa `agent_suggestion` — y qué no
+
+| Valor | Significa exactamente |
+|---|---|
+| `explicit_request` | el entrante contiene una referencia clara al menú o a la carta |
+| `agent_suggestion` | no la contiene. **Nada más.** |
+
+**No significa "el agente actuó por iniciativa propia".** `"¿Qué hamburguesas
+tienen?"` es una petición clarísima de ver productos y queda como
+`agent_suggestion`, simplemente porque no dice "menú" ni "carta". De hecho es
+justo lo que pasó en el smoke de producción del 16-08-2026.
+
+Por eso **esta señal no sirve como entrada directa de un Conversation Guard**:
+contar `agent_suggestion` no cuenta menús no solicitados, cuenta menús pedidos
+con otras palabras. Quien quiera medir iniciativa del agente necesitará otra
+señal, no esta.
 
 ### Cómo se decide en la ruta del agente
 
