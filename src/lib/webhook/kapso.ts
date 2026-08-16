@@ -10,6 +10,11 @@ import {
   type OutboundReconciliationStore,
 } from '@/lib/orders/notifications/outbound-webhook';
 import { log } from '@/lib/log';
+import {
+  dispositionAfterFailure,
+  WEBHOOK_LEASE_SECONDS,
+  type WebhookEventStatus,
+} from './inbox';
 import { parseKapsoProvenance } from '@/lib/kapso/channel/provenance';
 import type { ProvenanceMessage } from '@/lib/kapso/channel/provenance';
 import type { AgentChannelPort, HumanTakeoverResult } from '@/lib/agent/core/types';
@@ -44,15 +49,42 @@ export interface InsertProcessingInput {
   payload: unknown;
 }
 
-export type WebhookEventStatus = 'received' | 'processing' | 'processed' | 'failed';
+export type { WebhookEventStatus };
+
+/** Fila del inbox ya reclamada, con lo justo para procesarla. */
+export interface WebhookEventRow {
+  id: string;
+  eventName: string;
+  payload: unknown;
+  /** Intentos YA gastados, incluido el que acaba de reclamarse. */
+  attempts: number;
+  maxAttempts: number;
+}
 
 export interface WebhookEventStore {
   findByKey(key: string): Promise<{ id: string; status: WebhookEventStatus } | null>;
-  insertProcessing(
-    input: InsertProcessingInput,
-  ): Promise<{ id: string } | { duplicate: true }>;
-  claimFailedForRetry(id: string): Promise<boolean>;
+  /**
+   * Aceptación DURABLE: la fila nace `received` con el payload entero. Desde
+   * 5C.1 NO nace `processing` — reclamar es un acto aparte, y quien reclama es
+   * quien va a trabajar.
+   */
+  insertReceived(input: InsertProcessingInput): Promise<{ id: string } | { duplicate: true }>;
+  /**
+   * Reclamo ATÓMICO por id: `received → processing` con lease. Cero filas
+   * significa que otra ejecución lo tiene, y quien pierde se retira sin hacer
+   * nada. No hay SELECT previo que abra una ventana de carrera.
+   */
+  claimEvent(id: string, leaseSeconds: number): Promise<WebhookEventRow | null>;
+  /**
+   * Fallo TRANSITORIO con intentos disponibles: vuelve a `received` con el
+   * próximo intento agendado. Nunca a `failed`, que significa "ya no se
+   * intenta más".
+   */
+  releaseForRetry(id: string, nextAttemptAt: string, errorMessage: string): Promise<void>;
+  /** `failed → received` con intento inmediato. Lo usa una reentrega de Kapso. */
+  reopenForRetry(id: string): Promise<boolean>;
   markProcessed(id: string): Promise<void>;
+  /** Terminal: intentos agotados. */
   markFailed(id: string, errorMessage: string): Promise<void>;
 }
 
@@ -152,8 +184,21 @@ export interface WebhookResult {
     | 'missing_idempotency_key'
     | 'duplicate'
     | 'in_progress'
+    /** Aceptado de forma durable; el trabajo pesado va después. */
+    | 'accepted'
     | 'processed'
     | 'failed';
+}
+
+/**
+ * Resultado de la ACEPTACIÓN.
+ *
+ * `pending` es lo único que distingue "ya está todo resuelto" (un rechazo, un
+ * duplicado, o el fast path del takeover) de "hay trabajo aceptado que alguien
+ * tiene que procesar". Quien llama decide si lo procesa en línea o después.
+ */
+export interface AcceptResult extends WebhookResult {
+  pending: { rowId: string } | null;
 }
 
 export interface HandleKapsoWebhookParams {
@@ -554,26 +599,40 @@ async function runAgentTurnSafely(
   }
 }
 
+/** Cuerpo de la aceptación durable. Sin ids internos: solo el acuse. */
+const ACCEPTED_BODY: Record<string, unknown> = { ok: true, accepted: true };
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : 'unknown';
+}
+
 /**
- * Valida y registra un webhook de Kapso; si es `nfm_reply`, confirma el pedido.
+ * FASE 1 — ACEPTACIÓN.
+ *
+ * Valida, deja constancia durable y responde. Lo único pesado que ocurre aquí
+ * es el takeover humano, y ocurre a propósito (ver más abajo).
+ *
+ * Todo lo que este paso hace está acotado: verificar una firma, parsear un
+ * JSON y escribir una fila. Nada de OpenAI, nada de Kapso, nada de Mapbox. Por
+ * eso el ACK deja de depender de cuánto tarde el modelo.
  */
-export async function handleKapsoWebhook(
+export async function acceptKapsoWebhook(
   params: HandleKapsoWebhookParams,
-): Promise<WebhookResult> {
-  const {
-    rawBody,
-    headers,
-    secret,
-    store,
-    confirmOrder,
-    ensureLocationRequest,
-    attachOrderLocation,
-    sendMenuCta,
-  } = params;
+): Promise<AcceptResult> {
+  const { rawBody, headers, secret, store } = params;
 
   // 1. Firma HMAC SHA-256 sobre el body crudo (comparación en tiempo constante).
+  //
+  // SIEMPRE antes de interpretar nada. Kapso firma el JSON crudo, así que este
+  // orden no es una preferencia de estilo: parsear antes de verificar sería
+  // procesar datos que todavía no consta que sean suyos.
   if (!secret || !verifyHmacSha256(rawBody, headers.signature ?? '', secret)) {
-    return { status: 401, body: { error: 'invalid_signature' }, outcome: 'invalid_signature' };
+    return {
+      status: 401,
+      body: { error: 'invalid_signature' },
+      outcome: 'invalid_signature',
+      pending: null,
+    };
   }
 
   // 2. Versión del payload.
@@ -582,6 +641,7 @@ export async function handleKapsoWebhook(
       status: 400,
       body: { error: 'unsupported_version' },
       outcome: 'unsupported_version',
+      pending: null,
     };
   }
 
@@ -589,11 +649,13 @@ export async function handleKapsoWebhook(
 
   // 3. Batch (buffering activado) = mala configuración. No lo procesamos; se
   // responde 422 para que la entrega falle visiblemente en Kapso (no silencioso).
+  // El soporte de lotes es 5C.2 y todavía no existe.
   if (isBatchedPayload(payload)) {
     return {
       status: 422,
       body: { ok: false, error: 'unsupported_batch' },
       outcome: 'unsupported_batch',
+      pending: null,
     };
   }
 
@@ -608,7 +670,12 @@ export async function handleKapsoWebhook(
     isOutboundEventName(headers.event) &&
     (params.outbound != null || params.agentChannel != null);
   if (!isReceived && !isOutbound) {
-    return { status: 200, body: { ok: true, ignored: true }, outcome: 'ignored' };
+    return {
+      status: 200,
+      body: { ok: true, ignored: true },
+      outcome: 'ignored',
+      pending: null,
+    };
   }
   // Tras el guard, el evento es uno de los soportados: no puede ser null.
   const eventName = headers.event as string;
@@ -620,111 +687,250 @@ export async function handleKapsoWebhook(
       status: 400,
       body: { error: 'missing_idempotency_key' },
       outcome: 'missing_idempotency_key',
+      pending: null,
     };
   }
 
-  // Contexto según el tipo de evento. El `message_id` idempotente es el wamid
-  // entrante (received) o el saliente (outbound).
-  const ctx = isReceived ? extractMessageContext(payload) : null;
-  const outboundParsed = isReceived ? null : parseOutboundEvent(headers.event, payload);
+  // El `message_id` idempotente es el wamid entrante (received) o el saliente.
   const messageId = isReceived
-    ? ctx!.messageId
-    : outboundParsed!.ok
-      ? outboundParsed!.event.externalMessageId
-      : null;
+    ? extractMessageContext(payload).messageId
+    : (() => {
+        const parsed = parseOutboundEvent(headers.event, payload);
+        return parsed.ok ? parsed.event.externalMessageId : null;
+      })();
 
   // 6. Idempotencia por estado.
   const existing = await store.findByKey(key);
   let rowId: string;
 
   if (existing) {
-    if (existing.status === 'processed') return DUPLICATE;
+    if (existing.status === 'processed') return { ...DUPLICATE, pending: null };
     if (existing.status === 'failed') {
-      const claimed = await store.claimFailedForRetry(existing.id);
-      if (!claimed) return IN_PROGRESS;
+      // Terminal por intentos agotados, pero Kapso insiste: una reentrega es
+      // una señal nueva y merece otra oportunidad. Vuelve a `received`.
+      const reopened = await store.reopenForRetry(existing.id);
+      if (!reopened) return { ...IN_PROGRESS, pending: null };
+      rowId = existing.id;
+    } else if (existing.status === 'received') {
+      // Aceptado pero sin procesar: la reentrega sirve para volver a
+      // intentarlo ya, en vez de esperar al tick del worker.
       rowId = existing.id;
     } else {
-      return IN_PROGRESS; // 'processing' / 'received'
+      // 'processing': alguien lo tiene con lease vigente. No se toca.
+      return { ...IN_PROGRESS, pending: null };
     }
   } else {
-    const inserted = await store.insertProcessing({
+    const inserted = await store.insertReceived({
       event_id: key,
       event_name: eventName,
       message_id: messageId,
       payload,
     });
-    if ('duplicate' in inserted) return IN_PROGRESS;
+    if ('duplicate' in inserted) return { ...IN_PROGRESS, pending: null };
     rowId = inserted.id;
   }
 
-  // 7. Procesamiento -> processed | failed.
-  try {
-    // 6D.2F.2B — Procedencia ANTES de bifurcar entrante/saliente. Sin el Agent
-    // Core inyectado no se calcula siquiera: coste cero y comportamiento previo.
-    const provenance = params.agentChannel
-      ? parseKapsoProvenance(headers.event, payload)
-      : null;
+  // ── 7. PLANO DE CONTROL: el takeover humano NO puede diferirse ─────────────
+  //
+  // Si la pausa se procesara después, un turno del agente ya aceptado
+  // consultaría el estado, lo vería `active` —porque el `sent` está aceptado
+  // pero SIN APLICAR— y hablaría por encima de la persona. La barrera pre-send
+  // solo puede ver lo que ya está escrito en la base.
+  //
+  // Hacerlo aquí es barato y acotado: tres escrituras, sin red externa. Nada de
+  // OpenAI, nada de herramientas.
+  const provenance = params.agentChannel
+    ? parseKapsoProvenance(headers.event, payload)
+    : null;
 
-    // Human takeover: intercepta el saliente humano antes de que la ruta normal
-    // lo descarte como `no_order_number` (reconciliación) o `ignored`.
-    if (provenance?.kind === 'human_outbound') {
+  if (provenance?.kind === 'human_outbound') {
+    const claimed = await store.claimEvent(rowId, WEBHOOK_LEASE_SECONDS);
+    if (claimed === null) return { ...IN_PROGRESS, pending: null };
+
+    try {
       const takeover = await params.agentChannel!.handleHumanTakeover(provenance.message);
       await store.markProcessed(rowId);
       return {
         status: 200,
         body: takeoverBody(takeover),
         outcome: 'processed',
+        pending: null,
+      };
+    } catch (error) {
+      // No puede quedarse en `processing` para siempre: se deja reclamable YA
+      // —no con backoff— y se responde 500 para que una reentrega de Kapso
+      // pueda ayudar además del recovery. Una pausa que no se aplica es lo peor
+      // que puede pasarle a la coexistencia.
+      const reason = errorMessageOf(error);
+      const disposition = dispositionAfterFailure(claimed.attempts, claimed.maxAttempts, Date.now());
+      if (disposition.kind === 'exhausted') {
+        await store.markFailed(rowId, reason);
+      } else {
+        await store.releaseForRetry(rowId, new Date().toISOString(), reason);
+      }
+      log.error('webhook_takeover_failed', { event: eventName });
+      return {
+        status: 500,
+        body: { error: 'internal_error' },
+        outcome: 'failed',
+        pending: null,
       };
     }
+  }
 
-    let body: Record<string, unknown>;
-    if (isReceived) {
-      // Historial: se persiste ANTES de decidir nada y con independencia del
-      // estado de pausa (una conversación pausada sigue registrándose). Si falla,
-      // se propaga y `processMessage` NO llega a ejecutarse: ver `persistInbound`.
-      const history =
-        provenance?.kind === 'customer_inbound'
-          ? await persistInbound(params.agentChannel!, provenance.message)
-          : null;
+  // 8. Todo lo demás queda aceptado y pendiente. Quien llama decide cuándo.
+  return { status: 200, body: ACCEPTED_BODY, outcome: 'accepted', pending: { rowId } };
+}
 
-      body = await processMessage(ctx!, {
-        confirmOrder,
-        ensureLocationRequest,
-        attachOrderLocation,
-        sendMenuCta,
-        quoteDynamicDelivery: params.quoteDynamicDelivery,
-      });
+/**
+ * FASE 2 — PROCESAMIENTO.
+ *
+ * Es la ÚNICA implementación del negocio y no sabe quién la llama: `after()`,
+ * el worker de recovery o el modo inline de rollback ejecutan exactamente esto.
+ * Lo que cambia entre modos es CUÁNDO se invoca, nunca QUÉ hace.
+ *
+ * Empieza reclamando: si otra ejecución tiene la fila con lease vigente, esta
+ * se retira sin tocar nada. El reclamo es un UPDATE condicionado, no un SELECT
+ * seguido de UPDATE.
+ */
+export async function processWebhookEvent(
+  rowId: string,
+  params: HandleKapsoWebhookParams,
+): Promise<WebhookResult> {
+  const claimed = await params.store.claimEvent(rowId, WEBHOOK_LEASE_SECONDS);
+  if (claimed === null) return IN_PROGRESS;
+  return processClaimedEvent(claimed, params);
+}
 
-      // Solo aparece cuando el Agent Core está inyectado: sin él, los cuerpos de
-      // respuesta son byte a byte los de antes de 6D.2F.2B.
-      if (history !== null) body = { ...body, agent_history: history };
+/**
+ * Ejecuta una fila YA reclamada.
+ *
+ * Separada de `processWebhookEvent` porque el recovery reclama de otra forma —
+ * por vencimiento y con `FOR UPDATE SKIP LOCKED`, no por id— y volver a
+ * reclamar aquí le robaría su propia fila. El trabajo, en cambio, es el mismo,
+ * y este es el punto donde los dos caminos convergen.
+ */
+export async function processClaimedEvent(
+  claimed: WebhookEventRow,
+  params: HandleKapsoWebhookParams,
+): Promise<WebhookResult> {
+  const { store } = params;
 
-      // 6D.2F.3 — El agente habla SOLO donde el pipeline determinístico declinó.
-      // Por construcción no puede interceptar TESTMENU9842, la intención de
-      // menú, una ubicación ni un `nfm_reply`: esos ya devolvieron su propio
-      // cuerpo y ni siquiera se llega aquí.
-      if (
-        provenance?.kind === 'customer_inbound' &&
-        params.agentChannel?.runAgentTurn &&
-        deterministicDeclined(body)
-      ) {
-        const turn = await runAgentTurnSafely(params.agentChannel, provenance.message);
-        body = { ...body, agent_turn: turn };
-      }
-    } else if (params.outbound) {
-      const outboundResult = await processOutboundEvent(outboundParsed!, params.outbound);
-      body = outboundResult as unknown as Record<string, unknown>;
-    } else {
-      // Saliente admitido solo por el Agent Core y que no era humano
-      // (cloud_api o ciclo de vida): sin store de reconciliación no hay nada
-      // que hacer con él.
-      body = { ok: true, handled: 'ignored', result: 'ignored' };
-    }
-    await store.markProcessed(rowId);
+  try {
+    const body = await runBusiness(claimed, params);
+    await store.markProcessed(claimed.id);
     return { status: 200, body, outcome: 'processed' };
   } catch (error) {
-    // Solo fallos reales de procesamiento/infra vuelven a `failed` (reintentable).
-    await store.markFailed(rowId, error instanceof Error ? error.message : 'unknown');
+    const reason = errorMessageOf(error);
+    const disposition = dispositionAfterFailure(claimed.attempts, claimed.maxAttempts, Date.now());
+
+    if (disposition.kind === 'exhausted') {
+      // Terminal de verdad: se agotaron los intentos.
+      await store.markFailed(claimed.id, reason);
+    } else {
+      // Fallo transitorio con intentos disponibles: vuelve a `received` con su
+      // próximo intento agendado. NO a `failed`, que significa "no se intenta
+      // más" y dejaría el mensaje del cliente muerto tras un hipo de red.
+      await store.releaseForRetry(claimed.id, disposition.nextAttemptAt, reason);
+    }
+
     return { status: 500, body: { error: 'internal_error' }, outcome: 'failed' };
   }
+}
+
+/**
+ * El negocio, a partir de la fila ya reclamada.
+ *
+ * Trabaja desde el `payload` guardado, no desde el request: así el worker de
+ * recovery y el `after()` recorren el mismo camino con los mismos datos, y no
+ * hay una versión "con request" y otra "sin request" que puedan divergir.
+ *
+ * Lanza ante fallos reales; el caller decide reintento o terminal.
+ */
+async function runBusiness(
+  row: WebhookEventRow,
+  params: HandleKapsoWebhookParams,
+): Promise<Record<string, unknown>> {
+  const { confirmOrder, ensureLocationRequest, attachOrderLocation, sendMenuCta } = params;
+  const eventName = row.eventName;
+  const payload = row.payload;
+  const isReceived = eventName === KAPSO_SUPPORTED_EVENT;
+
+  // 6D.2F.2B — Procedencia ANTES de bifurcar entrante/saliente. Sin el Agent
+  // Core inyectado no se calcula siquiera: coste cero y comportamiento previo.
+  const provenance = params.agentChannel ? parseKapsoProvenance(eventName, payload) : null;
+
+  // El takeover normalmente se resuelve en la aceptación. Sigue aquí porque el
+  // recovery tiene que poder terminarlo si aquella falló a mitad: una sola
+  // implementación, alcanzable por los dos caminos.
+  if (provenance?.kind === 'human_outbound') {
+    const takeover = await params.agentChannel!.handleHumanTakeover(provenance.message);
+    return takeoverBody(takeover);
+  }
+
+  if (isReceived) {
+    const ctx = extractMessageContext(payload);
+
+    // Historial: se persiste ANTES de decidir nada y con independencia del
+    // estado de pausa (una conversación pausada sigue registrándose). Si falla,
+    // se propaga y `processMessage` NO llega a ejecutarse: ver `persistInbound`.
+    const history =
+      provenance?.kind === 'customer_inbound'
+        ? await persistInbound(params.agentChannel!, provenance.message)
+        : null;
+
+    let body = await processMessage(ctx, {
+      confirmOrder,
+      ensureLocationRequest,
+      attachOrderLocation,
+      sendMenuCta,
+      quoteDynamicDelivery: params.quoteDynamicDelivery,
+    });
+
+    // Solo aparece cuando el Agent Core está inyectado: sin él, los cuerpos de
+    // respuesta son byte a byte los de antes de 6D.2F.2B.
+    if (history !== null) body = { ...body, agent_history: history };
+
+    // 6D.2F.3 — El agente habla SOLO donde el pipeline determinístico declinó.
+    // Por construcción no puede interceptar TESTMENU9842, la intención de
+    // menú, una ubicación ni un `nfm_reply`: esos ya devolvieron su propio
+    // cuerpo y ni siquiera se llega aquí.
+    if (
+      provenance?.kind === 'customer_inbound' &&
+      params.agentChannel?.runAgentTurn &&
+      deterministicDeclined(body)
+    ) {
+      const turn = await runAgentTurnSafely(params.agentChannel, provenance.message);
+      body = { ...body, agent_turn: turn };
+    }
+    return body;
+  }
+
+  if (params.outbound) {
+    const outboundParsed = parseOutboundEvent(eventName, payload);
+    const outboundResult = await processOutboundEvent(outboundParsed, params.outbound);
+    return outboundResult as unknown as Record<string, unknown>;
+  }
+
+  // Saliente admitido solo por el Agent Core y que no era humano (cloud_api o
+  // ciclo de vida): sin store de reconciliación no hay nada que hacer con él.
+  return { ok: true, handled: 'ignored', result: 'ignored' };
+}
+
+/**
+ * Modo INLINE: acepta y procesa antes de responder.
+ *
+ * Es exactamente `acceptKapsoWebhook` seguido de `processWebhookEvent`, sin una
+ * línea de negocio propia. Existe como interruptor de rollback: preserva el
+ * comportamiento anterior a 5C.1 —incluidos los cuerpos de respuesta— sin
+ * mantener un segundo pipeline que pueda divergir del real.
+ */
+export async function handleKapsoWebhook(
+  params: HandleKapsoWebhookParams,
+): Promise<WebhookResult> {
+  const accepted = await acceptKapsoWebhook(params);
+  if (accepted.pending === null) {
+    return { status: accepted.status, body: accepted.body, outcome: accepted.outcome };
+  }
+  return processWebhookEvent(accepted.pending.rowId, params);
 }

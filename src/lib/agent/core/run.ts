@@ -3,7 +3,11 @@ import { classifyKapsoSendFailure, type SendOutcome } from '@/lib/kapso/send-out
 import { buildWorkingContext, contextWindowStart, CONTEXT_MAX_MESSAGES } from './context';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
 import type { AgentModel, AgentModelInput, AgentModelResult } from './model';
-import { executeToolCall, type AgentTool } from '@/lib/agent/tools/registry';
+import {
+  executeToolCall,
+  producesUserVisibleEffect,
+  type AgentTool,
+} from '@/lib/agent/tools/registry';
 import type {
   AgentRunStore,
   AgentSendPort,
@@ -228,6 +232,61 @@ export async function runAgentTurn(
     return { result: 'completed_silent', runId };
   };
 
+  /**
+   * BARRERA PRE-SEND. ¿Sigue activa la conversación AHORA MISMO?
+   *
+   * La del paso 5 se comprobó antes del modelo. Desde 5C.1 el procesamiento es
+   * asíncrono, así que entre aceptar el mensaje y producir un efecto pueden
+   * pasar segundos —o minutos, si el turno entró por el recovery— y en ese
+   * hueco cabe perfectamente que una persona tome la conversación desde
+   * WhatsApp Business App. Un trabajo aceptado no otorga permiso permanente
+   * para hablar.
+   *
+   * Se relee del estado actual porque el takeover se aplica de forma SÍNCRONA
+   * en la aceptación del webhook: cuando llega aquí, si ocurrió, ya está escrito.
+   *
+   * ── Carrera residual, reconocida ────────────────────────────────────────────
+   *
+   * Entre esta consulta y la llamada HTTP al proveedor quedan milisegundos en
+   * los que la pausa podría escribirse. No se cierra en esta fase: haría falta
+   * un lock distribuido o un envío condicionado por la base, y ambos son
+   * infraestructura considerable para una ventana de milisegundos cuyo peor
+   * caso es un mensaje de más — el mismo que ocurre si la persona escribe una
+   * décima después. Lo que sí se hace es dejar la comprobación lo más pegada
+   * posible al efecto.
+   */
+  const pausedNow = async (): Promise<boolean> => {
+    const current = await deps.store.findPauseStateByPhone(message.customerPhone);
+    return current?.state === 'paused';
+  };
+
+  /**
+   * Cierre del turno cuando la pausa aparece a mitad.
+   *
+   * Depende de si el cliente ya vio algo:
+   *
+   *   · nada visible aún  → `skipped_paused` / `pre_send`. El barrier ya existía
+   *     en el esquema de 0014 sin que nadie lo escribiera.
+   *   · un efecto ya confirmado (un CTA que salió en una ronda anterior) →
+   *     `completed` en silencio. Es el mismo cierre de 5B, y por la misma razón:
+   *     decir `skipped` sería mentir cuando el cliente ya tiene el menú.
+   *
+   * No hay estados nuevos. Lo que se suprime es lo que faltaba por hacer, nunca
+   * lo que ya ocurrió.
+   */
+  const finishForPause = async (): Promise<AgentTurnResult> => {
+    if (userVisibleEffectConfirmed) return finishSilently();
+
+    await deps.runs.finishRun({
+      runId,
+      status: 'skipped_paused',
+      completedAt: now(),
+      skippedAtBarrier: 'pre_send',
+    });
+    logToolsUsed();
+    return { result: 'skipped', reason: 'paused', runId };
+  };
+
   for (;;) {
     const completion: AgentModelResult = await deps.model.complete(messages, {
       maxOutputTokens: deps.maxOutputTokens,
@@ -292,6 +351,16 @@ export async function runAgentTurn(
     }
 
     for (const call of calls) {
+      // BARRERA PRE-SEND (A): antes de una herramienta con efecto visible.
+      //
+      // `send_menu` manda un mensaje al WhatsApp del cliente y ocurre DENTRO
+      // del bucle, antes del texto final: comprobar la pausa solo al final
+      // dejaría escapar el CTA. La pregunta se hace por la declaración de la
+      // herramienta, no por su nombre — el core no sabe cuál es cuál.
+      if (producesUserVisibleEffect(call.name, tools) && (await pausedNow())) {
+        return finishForPause();
+      }
+
       const executed = await executeToolCall(call, tools, {
         customerPhone: message.customerPhone,
         sourceMessageId,
@@ -334,6 +403,13 @@ export async function runAgentTurn(
       toolRounds,
     });
     return { result: 'failed', runId, error: 'model.empty_response' };
+  }
+
+  // BARRERA PRE-SEND (B): el texto final. Va lo más TARDE posible —después de
+  // decidir que hay algo que enviar y antes de marcar `sending`— para que la
+  // ventana entre comprobar y enviar sea la mínima posible.
+  if (await pausedNow()) {
+    return finishForPause();
   }
 
   // 8. `sending` antes del envío: si la invocación muere justo después, el run

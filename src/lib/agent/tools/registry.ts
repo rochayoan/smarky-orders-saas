@@ -58,10 +58,40 @@ export interface AgentToolOutcome {
 
 export interface AgentTool {
   definition: AgentToolDefinition;
+  /**
+   * ¿Esta herramienta PUEDE producir un efecto que el cliente ve?
+   *
+   * Es una declaración ESTÁTICA, y por eso es distinta de
+   * `userVisibleEffectConfirmed`: aquella dice qué pasó y solo se sabe después;
+   * esta dice qué puede pasar y se sabe antes. El core la necesita antes para
+   * decidir si comprobar la pausa, porque comprobarla después de mandar el
+   * mensaje no sirve de nada.
+   *
+   * Ausente = no. Una herramienta que solo lee no necesita declarar nada.
+   */
+  producesUserVisibleEffect?: boolean;
   execute(context: AgentToolContext): Promise<AgentToolOutcome>;
 }
 
 export type AgentToolRegistry = readonly AgentTool[];
+
+/**
+ * ¿La llamada apunta a una herramienta que puede producir un efecto visible?
+ *
+ * El core pregunta por NOMBRE y la respuesta sale de la declaración de la
+ * herramienta, nunca de una lista dentro del core. Un `if (name === 'send_menu')`
+ * ahí dentro ataría el núcleo a este negocio, y la siguiente herramienta con
+ * efecto se olvidaría de la barrera sin que nada avisara.
+ *
+ * Un nombre desconocido devuelve `false`: no hay efecto posible porque no hay
+ * herramienta que ejecutar, y `executeToolCall` ya lo resuelve como `unknown_tool`.
+ */
+export function producesUserVisibleEffect(
+  name: string,
+  registry: AgentToolRegistry,
+): boolean {
+  return registry.find((t) => t.definition.name === name)?.producesUserVisibleEffect === true;
+}
 
 /** Resultado saneado que se devuelve al modelo como `function_call_output`. */
 export interface ExecutedTool {

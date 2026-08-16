@@ -1541,3 +1541,180 @@ describe('run — silencio tras efecto confirmado', () => {
     expect(send.calls).toEqual([]);
   });
 });
+
+// ── 6D.2F.5C.1: barrera PRE-SEND ────────────────────────────────────────────
+
+/**
+ * Tool que DECLARA que produce un efecto visible.
+ *
+ * La declaración es estática y va en la herramienta, no en el core: así el core
+ * sabe que tiene que comprobar la pausa ANTES de ejecutarla sin conocer su
+ * nombre. Un `if (name === 'send_menu')` dentro del núcleo ataría el agente a
+ * este negocio y la siguiente herramienta con efecto se olvidaría de la barrera.
+ */
+function effectfulTool(name: string, result: unknown = { sent: true }) {
+  const calls: AgentToolContext[] = [];
+  const tool: AgentTool = {
+    definition: { name, description: `tool ${name}`, parameters: NO_ARGUMENTS },
+    producesUserVisibleEffect: true,
+    async execute(context) {
+      calls.push(context);
+      return { result, userVisibleEffectConfirmed: true };
+    },
+  };
+  return { tool, calls };
+}
+
+/**
+ * Modelo que, mientras "piensa", provoca que una persona tome la conversación.
+ *
+ * Es la carrera real de 5C.1: con el procesamiento asíncrono, entre aceptar el
+ * mensaje y producir el efecto pueden pasar segundos, y el takeover se aplica
+ * de forma síncrona en la aceptación del webhook — así que cuando el turno
+ * vuelve a mirar, la pausa ya está escrita.
+ */
+function modelThatTriggersTakeover(script: readonly AgentModelResult[]) {
+  const scripted = scriptedModel(script);
+  let pausada = false;
+  const model: AgentModel = {
+    model: scripted.model.model,
+    async complete(messages, options) {
+      const result = await scripted.model.complete(messages, options);
+      if (!pausada) {
+        pausada = true;
+        store.conversations[0].state = 'paused';
+      }
+      return result;
+    },
+  };
+  return { model, calls: scripted.calls };
+}
+
+describe('run — un trabajo aceptado no da permiso permanente para hablar', () => {
+  it('L · si aparece la pausa mientras el modelo piensa, NO se envía el texto', async () => {
+    store.seedConversation();
+    const model = modelThatTriggersTakeover([FINAL('claro que si')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(inbound(), deps({ model: model.model, send: send.send }));
+
+    // El modelo se gastó, pero el mensaje no sale: quien manda ahora es la
+    // persona que tomó la conversación.
+    expect(model.calls).toHaveLength(1);
+    expect(send.calls).toEqual([]);
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+  });
+
+  it('L · el run se cierra en skipped_paused/pre_send, sin estados nuevos', async () => {
+    store.seedConversation();
+    const model = modelThatTriggersTakeover([FINAL('claro que si')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model, send: fakeSend().send }));
+
+    expect(store.runs).toHaveLength(1);
+    expect(store.runs[0]).toMatchObject({
+      status: 'skipped_paused',
+      // `pre_send` ya estaba en el CHECK de 0014 sin que nadie lo escribiera.
+      skippedAtBarrier: 'pre_send',
+      responseMessageId: null,
+      errorCode: null,
+    });
+    expect(store.runs[0].completedAt).not.toBeNull();
+    // Nunca queda colgado en `sending`: eso invitaría a un reenvío.
+    expect(store.runs[0].status).not.toBe('sending');
+  });
+
+  it('L · no se persiste ningún mensaje de IA que el cliente no recibió', async () => {
+    store.seedConversation();
+    const model = modelThatTriggersTakeover([FINAL('claro que si')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model, send: fakeSend().send }));
+
+    expect(store.messages.filter((m) => m.actor === 'ai')).toHaveLength(0);
+  });
+
+  it('M · si aparece la pausa antes de send_menu, el CTA NO se ejecuta', async () => {
+    store.seedConversation();
+    const enviar = effectfulTool('send_menu');
+    const model = modelThatTriggersTakeover([wantsTool('send_menu'), FINAL('ahi va')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+    );
+
+    // La herramienta ni siquiera se ejecuta: comprobar la pausa DESPUÉS de
+    // mandar el menú no serviría de nada.
+    expect(enviar.calls).toEqual([]);
+    expect(send.calls).toEqual([]);
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(store.runs[0]).toMatchObject({
+      status: 'skipped_paused',
+      skippedAtBarrier: 'pre_send',
+    });
+  });
+
+  it('M · una tool que SOLO lee no dispara la barrera: no hay nada que suprimir', async () => {
+    store.seedConversation();
+    const consultar = fakeTool('get_menu_items', { items: [] });
+    const model = modelThatTriggersTakeover([wantsTool('get_menu_items'), FINAL('sale 35')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [consultar.tool] }),
+    );
+
+    // Leer una tabla no le enseña nada al cliente, así que la consulta corre.
+    expect(consultar.calls).toHaveLength(1);
+    // Pero el texto final sí se retiene: ahí es donde estaba el efecto.
+    expect(send.calls).toEqual([]);
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+  });
+
+  it('M · si el efecto YA salió, el run cierra `completed`: decir skipped sería mentir', async () => {
+    store.seedConversation();
+    const enviar = effectfulTool('send_menu');
+    // La pausa llega en la SEGUNDA llamada: el CTA ya está en el teléfono.
+    const scripted = scriptedModel([wantsTool('send_menu'), FINAL('ahi lo tenes')]);
+    let vueltas = 0;
+    const model: AgentModel = {
+      model: 'gpt-fake',
+      async complete(messages, options) {
+        const result = await scripted.model.complete(messages, options);
+        vueltas += 1;
+        if (vueltas === 2) store.conversations[0].state = 'paused';
+        return result;
+      },
+    };
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model, send: send.send, tools: [enviar.tool] }),
+    );
+
+    expect(enviar.calls).toHaveLength(1);
+    // No sale el texto final, pero el turno SÍ le dio algo al cliente.
+    expect(send.calls).toEqual([]);
+    expect(result).toMatchObject({ result: 'completed_silent' });
+    expect(store.runs[0]).toMatchObject({ status: 'completed', skippedAtBarrier: null });
+  });
+
+  it('sin pausa, la barrera no cambia nada: el turno normal sigue enviando', async () => {
+    store.seedConversation();
+    const enviar = effectfulTool('send_menu');
+    const model = scriptedModel([wantsTool('send_menu'), FINAL('ahi va')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+    );
+
+    expect(enviar.calls).toHaveLength(1);
+    expect(send.calls).toHaveLength(1);
+    expect(result).toMatchObject({ result: 'replied' });
+  });
+});

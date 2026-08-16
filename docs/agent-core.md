@@ -289,6 +289,48 @@ teléfono la dejaría sin significado.
 - Nunca se envía texto vacío ni truncado, y nunca se inventa una respuesta que
   el modelo no dio.
 
+## Las dos barreras de pausa (6D.2F.5C.1)
+
+Desde el ACK durable, el turno puede ejecutarse segundos —o minutos, si entra
+por el recovery— después de que el mensaje llegara. En ese hueco cabe que una
+persona tome la conversación desde WhatsApp Business App. **Un trabajo aceptado
+no otorga permiso permanente para hablar.**
+
+| Barrera | Cuándo | Cierre |
+|---|---|---|
+| `pre_openai` | antes del modelo | `skipped_paused` |
+| `pre_send` | antes de **cada efecto visible** | ver abajo |
+
+La segunda no es "después del modelo": es antes de cada salida, y hoy hay dos —
+el texto final y **`send_menu`**, que ocurre *dentro* del bucle de herramientas,
+antes del texto. Comprobar solo al final dejaría escapar el CTA.
+
+El core no sabe cuál es cuál. Pregunta por la declaración estática
+`producesUserVisibleEffect` de la herramienta, no por su nombre: un
+`if (name === 'send_menu')` en el núcleo lo ataría a este negocio, y la
+siguiente herramienta con efecto se olvidaría de la barrera sin que nada
+avisara.
+
+Cómo cierra el run:
+
+| Al detectar la pausa | Cierre |
+|---|---|
+| nada visible aún | `skipped_paused` · `pre_send` |
+| un efecto ya confirmado en una ronda anterior | `completed`, en silencio |
+
+El segundo caso reutiliza el *silent completion* de 5B y su señal
+`userVisibleEffectConfirmed`. Decir `skipped` sería mentir cuando el cliente ya
+tiene el menú en la mano. **No hay estados nuevos**: `pre_send` llevaba en el
+CHECK de 0014 desde el principio sin que nadie lo escribiera.
+
+Y la pausa detiene al **agente**, no al negocio: `location`, `nfm_reply` y
+`TESTMENU9842` siguen funcionando con la conversación pausada. El GPS de un
+cliente al que atiende una persona sigue haciendo falta. Por eso la barrera vive
+en el camino de salida del agente y **no** en el webhook.
+
+**Carrera residual, reconocida:** entre la comprobación y la llamada HTTP quedan
+milisegundos en los que la pausa podría escribirse. No se cierra en esta fase.
+
 ## Estados de `agent_runs`
 
 `processing` → `sending` → `completed` | `failed` | `skipped_paused` |

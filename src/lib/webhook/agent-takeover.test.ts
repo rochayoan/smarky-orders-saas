@@ -7,11 +7,9 @@ import {
   type AttachOrderLocation,
   type ConfirmOrder,
   type EnsureLocationRequest,
-  type InsertProcessingInput,
   type SendMenuCta,
-  type WebhookEventStatus,
-  type WebhookEventStore,
 } from './kapso';
+import { FakeWebhookEventStore } from './fake-store';
 import { MENU_TRIGGER_TEXT } from './menu-trigger';
 import { handleHumanTakeover } from '@/lib/agent/control/takeover';
 import { persistCustomerInbound } from '@/lib/agent/memory/persist-inbound';
@@ -62,56 +60,8 @@ function sign(rawBody: string): string {
 
 // ── webhook_events (transporte) ──────────────────────────────────────────────
 
-interface Row {
-  key: string;
-  status: WebhookEventStatus;
-  error?: string;
-}
-
-class FakeStore implements WebhookEventStore {
-  rows = new Map<string, Row>();
-  private seq = 0;
-
-  private findRow(key: string): (Row & { id: string }) | null {
-    for (const [id, row] of this.rows) if (row.key === key) return { id, ...row };
-    return null;
-  }
-
-  async findByKey(key: string) {
-    const found = this.findRow(key);
-    return found ? { id: found.id, status: found.status } : null;
-  }
-
-  async insertProcessing(input: InsertProcessingInput) {
-    if (this.findRow(input.event_id)) return { duplicate: true as const };
-    const id = `row-${++this.seq}`;
-    this.rows.set(id, { key: input.event_id, status: 'processing' });
-    return { id };
-  }
-
-  async claimFailedForRetry(id: string): Promise<boolean> {
-    const row = this.rows.get(id);
-    if (row?.status === 'failed') {
-      row.status = 'processing';
-      return true;
-    }
-    return false;
-  }
-
-  async markProcessed(id: string): Promise<void> {
-    this.rows.get(id)!.status = 'processed';
-  }
-
-  async markFailed(id: string, errorMessage: string): Promise<void> {
-    const row = this.rows.get(id)!;
-    row.status = 'failed';
-    row.error = errorMessage;
-  }
-
-  statuses(): WebhookEventStatus[] {
-    return [...this.rows.values()].map((r) => r.status);
-  }
-}
+const FakeStore = FakeWebhookEventStore;
+type FakeStore = FakeWebhookEventStore;
 
 // ── agent_* (semántica) ──────────────────────────────────────────────────────
 
@@ -573,7 +523,7 @@ describe('webhook + agent — el takeover converge tras un fallo parcial', () =>
     expect(first.status).toBe(500);
     expect(first.outcome).toBe('failed');
     // NO se marcó processed a medias: el evento sigue reclamable.
-    expect(events.statuses()).toEqual(['failed']);
+    expect(events.statuses()).toEqual(['received']);
     expect(agent.messages).toHaveLength(1);
     expect(agent.conversations[0].state).toBe('active');
     expect(agent.controlEvents).toHaveLength(0);
@@ -601,7 +551,7 @@ describe('webhook + agent — el takeover converge tras un fallo parcial', () =>
     const first = await call(raw, hdrs, { store: events, agentChannel: flaky });
 
     expect(first.outcome).toBe('failed');
-    expect(events.statuses()).toEqual(['failed']);
+    expect(events.statuses()).toEqual(['received']);
     // La pausa ya está puesta; lo que falta es el historial de control.
     expect(agent.conversations[0].state).toBe('paused');
     expect(agent.controlEvents).toHaveLength(0);
@@ -797,7 +747,7 @@ describe('webhook + agent — un fallo de historial NO pierde el mensaje', () =>
     expect(res.status).toBe(500);
     expect(res.outcome).toBe('failed');
     // El evento queda `failed`: reclamable por el mecanismo ya existente.
-    expect(events.statuses()).toEqual(['failed']);
+    expect(events.statuses()).toEqual(['received']);
     const row = [...events.rows.values()][0];
     expect(row.error).toContain('agent_history_persist_failed');
   });
@@ -839,7 +789,7 @@ describe('webhook + agent — un fallo de historial NO pierde el mensaje', () =>
     });
 
     expect(res.status).toBe(500);
-    expect(events.statuses()).toEqual(['failed']);
+    expect(events.statuses()).toEqual(['received']);
   });
 });
 

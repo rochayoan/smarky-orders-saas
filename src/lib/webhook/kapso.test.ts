@@ -7,13 +7,12 @@ import {
   type AttachOrderLocation,
   type ConfirmOrder,
   type EnsureLocationRequest,
-  type InsertProcessingInput,
   type QuoteDynamicDelivery,
   type SendMenuCta,
   type SendMenuCtaInput,
-  type WebhookEventStatus,
   type WebhookEventStore,
 } from './kapso';
+import { FakeWebhookEventStore } from './fake-store';
 import { MENU_TRIGGER_TEXT } from './menu-trigger';
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
 import type { EnsureLocationResult } from '@/lib/orders/location';
@@ -28,73 +27,8 @@ function sign(rawBody: string): string {
   return createHmac('sha256', SECRET).update(rawBody, 'utf8').digest('hex');
 }
 
-interface Row {
-  key: string;
-  status: WebhookEventStatus;
-  messageId: string | null;
-  payload?: unknown;
-  error?: string;
-}
-
-class FakeStore implements WebhookEventStore {
-  rows = new Map<string, Row>();
-  private seq = 0;
-  claimLost = false;
-  markProcessedCalls = 0;
-  lastInsert?: InsertProcessingInput;
-
-  seed(key: string, status: WebhookEventStatus): string {
-    const id = `seed-${key}`;
-    this.rows.set(id, { key, status, messageId: null, payload: { seeded: true } });
-    return id;
-  }
-
-  private findRow(key: string): (Row & { id: string }) | null {
-    for (const [id, row] of this.rows) if (row.key === key) return { id, ...row };
-    return null;
-  }
-
-  async findByKey(key: string) {
-    const found = this.findRow(key);
-    return found ? { id: found.id, status: found.status } : null;
-  }
-
-  async insertProcessing(
-    input: InsertProcessingInput,
-  ): Promise<{ id: string } | { duplicate: true }> {
-    this.lastInsert = input;
-    if (this.findRow(input.event_id)) return { duplicate: true };
-    const id = `row-${++this.seq}`;
-    this.rows.set(id, {
-      key: input.event_id,
-      status: 'processing',
-      messageId: input.message_id,
-      payload: input.payload,
-    });
-    return { id };
-  }
-
-  async claimFailedForRetry(id: string): Promise<boolean> {
-    if (this.claimLost) return false;
-    const row = this.rows.get(id);
-    if (row && row.status === 'failed') {
-      row.status = 'processing';
-      return true;
-    }
-    return false;
-  }
-
-  async markProcessed(id: string): Promise<void> {
-    this.markProcessedCalls += 1;
-    this.rows.get(id)!.status = 'processed';
-  }
-
-  async markFailed(id: string, errorMessage: string): Promise<void> {
-    const row = this.rows.get(id)!;
-    row.status = 'failed';
-    row.error = errorMessage;
-  }
-}
+const FakeStore = FakeWebhookEventStore;
+type FakeStore = FakeWebhookEventStore;
 
 /** Confirmador configurable; captura el último input recibido. */
 function fakeConfirmer(result: ConfirmOrderResult | (() => never)) {
@@ -399,13 +333,16 @@ describe('handleKapsoWebhook — nfm_reply', () => {
     const res = await call(store, async () => { throw new Error('db down'); }, raw);
     expect(res.status).toBe(500);
     expect(res.outcome).toBe('failed');
-    expect([...store.rows.values()][0].status).toBe('failed');
+    expect([...store.rows.values()][0].status).toBe('received');
   });
 
   it('reintenta un evento failed y termina processed', async () => {
     const raw = messageBody(nfmKapsoMessage());
     const store = new FakeStore();
-    const id = store.seed('idem-1', 'failed');
+    const id = store.seed('idem-1', 'failed', {
+      payload: JSON.parse(raw),
+      eventName: KAPSO_SUPPORTED_EVENT,
+    });
     const res = await call(store, NOOP_CONFIRM, raw);
     expect(res.outcome).toBe('processed');
     expect(store.rows.get(id)!.status).toBe('processed');
@@ -529,14 +466,17 @@ describe('handleKapsoWebhook — solicitud de ubicación (3.3A)', () => {
     expect(res.status).toBe(500);
     expect(res.outcome).toBe('failed');
     const row = [...store.rows.values()][0];
-    expect(row.status).toBe('failed');
+    expect(row.status).toBe('received');
     expect(row.error).toContain('location_request_failed:timeout');
   });
 
   it('reintento de evento failed vuelve a intentar el envío', async () => {
     const raw = messageBody(nfmKapsoMessage());
     const store = new FakeStore();
-    const id = store.seed('idem-1', 'failed');
+    const id = store.seed('idem-1', 'failed', {
+      payload: JSON.parse(raw),
+      eventName: KAPSO_SUPPORTED_EVENT,
+    });
     const ensure = fakeEnsure({ result: 'requested' });
     const res = await call(
       store,
@@ -692,7 +632,7 @@ describe('handleKapsoWebhook — mensaje entrante location (3.3B)', () => {
     expect(res.status).toBe(500);
     expect(res.outcome).toBe('failed');
     const row = [...store.rows.values()][0];
-    expect(row.status).toBe('failed');
+    expect(row.status).toBe('received');
     expect(row.error).toContain('location_attach_failed:concurrent_update');
     // El payload del evento no se modifica ni se borra.
     expect(row.payload).toEqual(JSON.parse(raw));
@@ -711,20 +651,26 @@ describe('handleKapsoWebhook — mensaje entrante location (3.3B)', () => {
   it('reintento tras concurrent_update: el evento failed puede reclamarse de nuevo', async () => {
     const raw = messageBody(locationMessage());
     const store = new FakeStore();
-    const id = store.seed('idem-1', 'failed');
+    const id = store.seed('idem-1', 'failed', {
+      payload: JSON.parse(raw),
+      eventName: KAPSO_SUPPORTED_EVENT,
+    });
     // El reintento vuelve a chocar con la carrera: sigue failed (reintentable de nuevo).
     const attach = fakeAttach({ result: 'concurrent_update' });
     const res = await call(store, NOOP_CONFIRM, raw, headers(raw), NOOP_ENSURE, attach.fn);
     expect(res.status).toBe(500);
     expect(res.outcome).toBe('failed');
-    expect(store.rows.get(id)!.status).toBe('failed');
+    expect(store.rows.get(id)!.status).toBe('received');
     expect(store.rows.size).toBe(1); // no se duplicó el evento
   });
 
   it('reintento tras concurrent_update: si la ubicación queda guardada, termina processed', async () => {
     const raw = messageBody(locationMessage());
     const store = new FakeStore();
-    const id = store.seed('idem-1', 'failed');
+    const id = store.seed('idem-1', 'failed', {
+      payload: JSON.parse(raw),
+      eventName: KAPSO_SUPPORTED_EVENT,
+    });
     const attach = fakeAttach(ATTACHED_RESULT); // esta vez logra adjuntar
     const res = await call(store, NOOP_CONFIRM, raw, headers(raw), NOOP_ENSURE, attach.fn);
     expect(res.status).toBe(200);
@@ -770,7 +716,7 @@ describe('handleKapsoWebhook — mensaje entrante location (3.3B)', () => {
     const res = await call(store, NOOP_CONFIRM, raw, headers(raw), NOOP_ENSURE, attach.fn);
     expect(res.status).toBe(500);
     expect(res.outcome).toBe('failed');
-    expect([...store.rows.values()][0].status).toBe('failed');
+    expect([...store.rows.values()][0].status).toBe('received');
   });
 
   it('guarda message.id (de la ubicación) en webhook_events', async () => {
@@ -948,7 +894,7 @@ describe('handleKapsoWebhook — CTA "Ver menú" (Fase 5.2A)', () => {
     expect(res.status).toBe(500);
     expect(res.outcome).toBe('failed');
     const row = [...store.rows.values()][0];
-    expect(row.status).toBe('failed');
+    expect(row.status).toBe('received');
     // El motivo no filtra teléfono, API key ni URL. Desde 6D.2F.5A el código
     // viene del despacho y conserva su prefijo `send.`, igual que en
     // `agent_runs.error_code`.

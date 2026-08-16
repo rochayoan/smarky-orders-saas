@@ -148,6 +148,10 @@ export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
         'Mandar el menú es mejor que reescribir el catálogo en el chat.',
       parameters: NO_ARGUMENTS,
     },
+    // Manda un mensaje al WhatsApp del cliente: el core tiene que comprobar la
+    // pausa ANTES de ejecutarla. Es lo único que separa "el agente sugiere el
+    // menú" de "el agente interrumpe a la persona que está atendiendo".
+    producesUserVisibleEffect: true,
     async execute(context: AgentToolContext): Promise<AgentToolOutcome> {
       const reason: MenuSendReason = isExplicitMenuRequest(context.inboundText)
         ? 'explicit_request'

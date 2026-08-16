@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { after, NextResponse } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getServerEnv } from '@/lib/env/env';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
@@ -12,11 +12,12 @@ import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
 import { createAgentChannel } from '@/lib/agent/service';
 import { quoteDynamicDeliveryForOrder } from '@/lib/delivery/quote-service';
+import { createSupabaseWebhookStore } from '@/lib/webhook/store';
 import {
+  acceptKapsoWebhook,
   handleKapsoWebhook,
-  type InsertProcessingInput,
-  type WebhookEventStatus,
-  type WebhookEventStore,
+  processWebhookEvent,
+  type HandleKapsoWebhookParams,
 } from '@/lib/webhook/kapso';
 
 // Requiere APIs de Node (crypto, service_role) — no Edge. Siempre dinámico.
@@ -25,81 +26,23 @@ export const dynamic = 'force-dynamic';
 // 6D.2C: al recibir la ubicación de un delivery dinámico se consulta Mapbox
 // (con un reintento) y se envía la confirmación de forma síncrona; se amplía el
 // presupuesto de la invocación como en la ruta de checkout.
+//
+// 6D.2F.5C.1: en modo asíncrono el trabajo de `after()` corre dentro de este
+// mismo presupuesto, y el lease del inbox (90 s) está por encima a propósito.
 export const maxDuration = 60;
 
-/** Código Postgres de violación de unicidad. */
-const UNIQUE_VIOLATION = '23505';
-
-/** Store de `webhook_events` respaldado por Supabase (service_role). */
-function createSupabaseWebhookStore(supabase: SupabaseClient): WebhookEventStore {
-  return {
-    async findByKey(key: string) {
-      const { data, error } = await supabase
-        .from('webhook_events')
-        .select('id, status')
-        .eq('event_id', key)
-        .maybeSingle();
-      if (error) throw new Error(`webhook.findByKey: ${error.message}`);
-      if (!data) return null;
-      return { id: data.id as string, status: data.status as WebhookEventStatus };
-    },
-
-    async claimFailedForRetry(id: string): Promise<boolean> {
-      // Transición atómica failed -> processing: el WHERE status='failed' hace
-      // que solo una ejecución concurrente actualice la fila.
-      const { data, error } = await supabase
-        .from('webhook_events')
-        .update({ status: 'processing', error_message: null })
-        .eq('id', id)
-        .eq('status', 'failed')
-        .select('id');
-      if (error) throw new Error(`webhook.claimFailedForRetry: ${error.message}`);
-      return (data?.length ?? 0) > 0;
-    },
-
-    async insertProcessing(input: InsertProcessingInput) {
-      const { data, error } = await supabase
-        .from('webhook_events')
-        .insert({
-          event_id: input.event_id,
-          event_name: input.event_name,
-          message_id: input.message_id,
-          payload: input.payload as never,
-          status: 'processing',
-        })
-        .select('id')
-        .single();
-
-      if (error) {
-        if (error.code === UNIQUE_VIOLATION) return { duplicate: true as const };
-        throw new Error(`webhook.insertProcessing: ${error.message}`);
-      }
-      return { id: data.id as string };
-    },
-
-    async markProcessed(id: string): Promise<void> {
-      const { error } = await supabase
-        .from('webhook_events')
-        .update({ status: 'processed', processed_at: new Date().toISOString() })
-        .eq('id', id);
-      if (error) throw new Error(`webhook.markProcessed: ${error.message}`);
-    },
-
-    async markFailed(id: string, errorMessage: string): Promise<void> {
-      const { error } = await supabase
-        .from('webhook_events')
-        .update({ status: 'failed', error_message: errorMessage })
-        .eq('id', id);
-      if (error) throw new Error(`webhook.markFailed: ${error.message}`);
-    },
-  };
-}
-
 /**
- * POST /api/kapso/webhook — base segura (Fase 3.1).
+ * POST /api/kapso/webhook.
  *
- * Valida firma HMAC sobre el body crudo, versión y evento; registra el evento en
- * `webhook_events` con idempotencia. Sin procesamiento de negocio todavía.
+ * Dos modos, UNA implementación del negocio:
+ *
+ *   inline (por defecto)  accept + process antes de responder. Es exactamente
+ *                         el comportamiento anterior a 5C.1, cuerpos incluidos.
+ *   async                 accept → 200 → `after()` procesa.
+ *
+ * El fast path del takeover humano es síncrono en LOS DOS: una pausa que llega
+ * tarde no sirve para nada, porque el turno del agente la habría consultado
+ * antes de que estuviera escrita.
  */
 export async function POST(request: Request): Promise<Response> {
   const env = getServerEnv();
@@ -114,9 +57,11 @@ export async function POST(request: Request): Promise<Response> {
     idempotencyKey: request.headers.get('x-idempotency-key'),
   };
 
+  const startedAt = Date.now();
+
   try {
-    const supabase = getSupabaseAdmin();
-    const result = await handleKapsoWebhook({
+    const supabase: SupabaseClient = getSupabaseAdmin();
+    const params: HandleKapsoWebhookParams = {
       rawBody,
       headers,
       secret: env.KAPSO_WEBHOOK_SECRET ?? '',
@@ -129,14 +74,41 @@ export async function POST(request: Request): Promise<Response> {
       quoteDynamicDelivery: quoteDynamicDeliveryForOrder,
       // Fase 5.2D.5C: reconciliación de eventos salientes de Kapso.
       outbound: createSupabaseOutboundStore(supabase),
-      // Fase 6D.2F.2B: historial del cliente + human takeover. NO responde: en
-      // esta fase el Agent Core solo persiste y pausa (sin OpenAI, sin tools).
-      // Requiere la migración 0014 aplicada.
+      // Fase 6D.2F.2B: historial del cliente + human takeover.
       agentChannel: createAgentChannel(),
-    });
+    };
+
+    // Solo la cadena 'true' enciende el ACK durable.
+    const asyncAck = env.WEBHOOK_ASYNC_ACK === 'true';
+
+    const accepted = asyncAck ? await acceptKapsoWebhook(params) : null;
+    const result = accepted ?? (await handleKapsoWebhook(params));
+    const ackDurationMs = Date.now() - startedAt;
+
+    if (accepted?.pending) {
+      const { rowId } = accepted.pending;
+      // `after()` es el fast path de LATENCIA, no la durabilidad: la fila ya
+      // está escrita, así que si esto no llega a correr —o muere a mitad— el
+      // lease vence y el worker de recovery la recoge.
+      after(async () => {
+        const processingStartedAt = Date.now();
+        try {
+          const processed = await processWebhookEvent(rowId, params);
+          log.info('webhook_processed_async', {
+            event: headers.event,
+            outcome: processed.outcome,
+            processing_duration_ms: Date.now() - processingStartedAt,
+          });
+        } catch {
+          // `processWebhookEvent` ya deja la fila reclamable o terminal por sí
+          // mismo. Esto solo evita una promesa rechazada sin dueño.
+          log.error('webhook_async_processing_failed', { event: headers.event });
+        }
+      });
+    }
 
     // Logs estructurados sin secretos (nunca firma, secreto ni payload completo).
-    const logFields = { event: headers.event, outcome: result.outcome };
+    const logFields = { event: headers.event, outcome: result.outcome, ack_duration_ms: ackDurationMs };
     if (result.outcome === 'unsupported_batch') {
       // Mala configuración: el webhook de Kapso debe estar SIN buffering.
       log.warn('webhook_unsupported_batch', {

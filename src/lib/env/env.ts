@@ -62,6 +62,16 @@ const serverEnvSchema = z.object({
    */
   AI_ENABLED: optionalString,
   AI_TEST_PHONE: optionalString,
+  /**
+   * ACK durable del webhook (Fase 6D.2F.5C.1). Solo la cadena 'true' lo
+   * enciende; ausente o cualquier otro valor deja el procesamiento EN LÍNEA,
+   * que es el comportamiento anterior a 5C.1.
+   *
+   * El default apagado es deliberado: el modo nuevo se activa cuando se decide,
+   * no por el hecho de desplegar. El negocio es el mismo en los dos modos — lo
+   * único que cambia es si se procesa antes o después de responder.
+   */
+  WEBHOOK_ASYNC_ACK: optionalString,
   OPENAI_API_KEY: optionalString,
   OPENAI_MODEL: optionalString,
   // Sin OPENAI_BASE_URL a propósito: el host de OpenAI es una constante del
