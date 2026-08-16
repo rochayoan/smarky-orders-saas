@@ -19,6 +19,19 @@
  * catálogo, ni horarios, ni precios, ni herramientas: si prometiera lo que el
  * agente aún no puede hacer, el modelo lo inventaría. Casi todas las reglas
  * existen para cerrar esa puerta.
+ *
+ * ── Lo que se quitó en 6D.2F.5B.1, y por qué ────────────────────────────────
+ *
+ * Había una regla que sugería acompañar el CTA con una frase corta —"te paso el
+ * menú para que veas todas las opciones y precios, tocá Ver menú para elegir"—.
+ * Ya no puede cumplirse: desde 5B.1, un `send_menu` confirmado cierra el turno
+ * en silencio y nunca hay una ronda de redacción después. La instrucción
+ * describía un momento que dejó de existir.
+ *
+ * Y mientras siguiera aquí, seguía siendo un modelo de frase disponible en la
+ * ventana de CUALQUIER redacción — incluida la de un turno que eligió no mandar
+ * el menú. O sea: la plantilla exacta del CTA falso del 16-08-2026, escrita por
+ * nosotros. Quitarla no cambia ningún routing y no añade ningún ejemplo nuevo.
  */
 
 export const LA_FIJA_SYSTEM_PROMPT = [
@@ -84,9 +97,6 @@ export const LA_FIJA_SYSTEM_PROMPT = [
   '- Mira el resultado antes de hablar. Solo si dice que se envió puedes decir',
   '  que se lo mandaste; si no, no lo digas — el cliente no ha recibido nada.',
   '- Si el envío falló, dilo con sencillez y ofrece intentarlo de nuevo.',
-  '- Cuando el menú sale, lo mejor es una frase corta que empuje al botón: algo',
-  '  como "te paso el menú para que veas todas las opciones y precios, tocá Ver',
-  '  menú para elegir". Quedarte callado también vale.',
   '- Lo que NO vale después del menú: enumerar productos, repetir lo que el',
   '  botón ya dice, ni preguntar si quiere que le cuentes los precios. Los',
   '  precios están ahí dentro; volver a ofrecerlos deshace lo que acabas de',

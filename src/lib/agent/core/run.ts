@@ -1,11 +1,17 @@
 import { log } from '@/lib/log';
 import { classifyKapsoSendFailure, type SendOutcome } from '@/lib/kapso/send-outcome';
-import { buildWorkingContext, contextWindowStart, CONTEXT_MAX_MESSAGES } from './context';
+import {
+  buildSelectionContext,
+  buildWorkingContext,
+  contextWindowStart,
+  CONTEXT_MAX_MESSAGES,
+} from './context';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
 import type { AgentModel, AgentModelInput, AgentModelResult } from './model';
 import {
   executeToolCall,
-  producesUserVisibleEffect,
+  findAgentTool,
+  hasNoArguments,
   type AgentTool,
 } from '@/lib/agent/tools/registry';
 import type {
@@ -28,9 +34,31 @@ import type { ProvenanceMessage } from '@/lib/kapso/channel/provenance';
  *   4. CLAIM DEL RUN — barrera de idempotencia ANTES de gastar un solo token.
  *   5. PAUSA — si un humano tiene el control, el run muere en `skipped_paused`.
  *   6. CONTEXTO — ventana corta, no el historial entero.
- *   7. MODELO — una sola llamada, sin herramientas.
- *   8. `sending` — se marca ANTES de enviar, para que un crash no parezca éxito.
- *   9. ENVÍO y persistencia del saliente de IA.
+ *   7. SELECCIÓN DE ACCIÓN — el modelo elige UNA capacidad, sin escribir nada.
+ *   8. EJECUCIÓN — la acción elegida, si tiene algo que ejecutar.
+ *   9. REDACCIÓN — solo si después de actuar queda algo que decir.
+ *  10. `sending` — se marca ANTES de enviar, para que un crash no parezca éxito.
+ *  11. ENVÍO y persistencia del saliente de IA.
+ *
+ * ── Por qué la decisión va antes que el texto (Fase 6D.2F.5B.1) ─────────────
+ *
+ * Hasta aquí el turno era un bucle: el modelo podía pedir herramientas o
+ * ponerse a escribir, y "no pedir ninguna" era el camino por omisión — no había
+ * que elegirlo, se llegaba a él por defecto. Eso dejaba una respuesta libre
+ * disponible SIEMPRE, incluso cuando la respuesta correcta era una acción, y
+ * una omisión no deja rastro: en la base no había forma de distinguir "decidió
+ * contestar hablando" de "se olvidó de decidir".
+ *
+ * Ahora hay dos rondas con trabajos distintos, y el orden importa:
+ *
+ *   DECIDIR    qué capacidad necesita este turno. Obligatoria, exactamente una,
+ *              y sin producir una sola palabra para el cliente.
+ *   REDACTAR   qué decir, si es que queda algo por decir. Sin herramientas.
+ *
+ * Y hay acciones cuyo efecto YA es la respuesta (`effectCompletesTurn`): si el
+ * efecto sale confirmado, el turno cierra sin pedir texto. Ahí está la parte
+ * que importa — una frase que afirme un efecto no puede existir sin el efecto,
+ * porque cuando el efecto ocurre no se escribe ninguna frase.
  *
  * Lo que este módulo NO hace y no debe hacer nunca: crear pedidos, calcular
  * precios, cotizar delivery, tocar GPS, generar QR, confirmar pagos, cambiar
@@ -52,23 +80,42 @@ export interface AgentTurnDeps {
   systemPrompt: string;
   maxOutputTokens?: number;
   /**
-   * Herramientas disponibles (Fase 6D.2F.5B). Ausentes = el modelo solo
-   * escribe, exactamente como antes de esta fase. Es el interruptor de apagado.
+   * Acciones entre las que el modelo elige UNA (Fase 6D.2F.5B.1). Las provee el
+   * Business Adapter; el core no sabe cuáles son ni qué hacen.
+   *
+   * Ausentes = el modelo solo escribe, exactamente como antes de que existieran
+   * las herramientas. Es el interruptor de apagado, y sigue siendo el único.
    */
-  tools?: readonly AgentTool[];
-  /** Tope de rondas de herramientas. Por defecto `MAX_TOOL_STEPS`. */
-  maxToolSteps?: number;
+  actions?: readonly AgentTool[];
   now?: () => string;
 }
 
 /**
- * Rondas de herramientas por turno.
+ * La ronda de decisión. Hoy hay exactamente una por turno, y por eso el número
+ * es constante: se registra igualmente para que `agent_runs.tool_rounds` y el
+ * log digan lo mismo, y para que el día que la selección se vuelva iterativa el
+ * campo ya signifique lo que tiene que significar.
  *
- * Tres alcanzan para lo que hay: consultar el menú, mandarlo, y contestar. Es
- * política y vive en TypeScript, no en la base — el CHECK de
- * `agent_runs.tool_rounds` solo exige que no sea negativo.
+ * Que valga 1 y no 0 sostiene el invariante de 5B.1: un turno que llegó a
+ * decidir NUNCA queda con `tool_rounds = 0`. Ese cero era la firma del fallo —
+ * texto libre sin ninguna decisión detrás— y ahora es irrepresentable.
  */
-export const MAX_TOOL_STEPS = 3;
+export const SELECTION_ROUND = 1;
+
+/**
+ * Una selección que no se puede honrar. Todas cierran el run en `failed` y
+ * NINGUNA envía nada: si no se sabe qué había que hacer, callarse es la única
+ * respuesta honesta. Encajan en el CHECK de `error_code`: `[A-Za-z0-9._:-]{1,64}`.
+ */
+export type SelectionFailure =
+  /** El modelo no eligió ninguna acción, aunque se le exigió elegir. */
+  | 'selection.no_action'
+  /** Eligió varias. No se ejecuta ninguna: el contrato es UNA. */
+  | 'selection.multiple_actions'
+  /** Se inventó un nombre que no está en el catálogo. */
+  | 'selection.unknown_action'
+  /** Mandó argumentos a una acción que no los tiene. */
+  | 'selection.invalid_arguments';
 
 /**
  * ¿Consta que el mensaje NO salió, o simplemente no lo sabemos?
@@ -171,7 +218,8 @@ export async function runAgentTurn(
     return { result: 'skipped', reason: 'paused', runId };
   }
 
-  // 6. Ventana de contexto.
+  // 6. Ventanas de contexto. UNA lectura de la base, dos proyecciones: decidir
+  // y redactar no necesitan lo mismo, y `buildSelectionContext` explica por qué.
   const history = await deps.runs.loadRecentMessages(
     conversation.conversationId,
     contextWindowStart(now()),
@@ -182,35 +230,19 @@ export async function runAgentTurn(
     ...buildWorkingContext(history),
   ];
 
-  // 7. Modelo, con tool loop acotado (Fase 6D.2F.5B).
-  //
-  // El ciclo es: el modelo pide herramientas → el backend las ejecuta → el
-  // resultado vuelve como `function_call_output` → el modelo responde. El tope
-  // no es una precaución teórica: sin él, dos herramientas que se llaman en
-  // círculo gastarían tokens hasta el timeout.
-  const tools = deps.tools ?? [];
-  const maxToolSteps = deps.maxToolSteps ?? MAX_TOOL_STEPS;
+  const actions = deps.actions ?? [];
   let toolRounds = 0;
   let finalText = '';
   let resolvedModel = deps.model.model;
-  const toolsUsed: string[] = [];
   /**
-   * ¿Alguna herramienta de este turno produjo un efecto que el cliente VE, ya
-   * confirmado por el backend? Lo ponen las herramientas desde su resultado
-   * real; el core no sabe cuáles son ni mira sus nombres.
+   * ¿La acción de este turno produjo un efecto que el cliente VE, ya confirmado
+   * por el backend? Lo pone la herramienta desde su resultado real; el core no
+   * sabe cuál es ni mira su nombre.
    *
    * Solo sirve para una decisión: si el modelo acaba sin decir nada, ¿el
    * cliente se queda sin respuesta, o ya recibió algo?
    */
   let userVisibleEffectConfirmed = false;
-
-  /** Observabilidad saneada del turno. Se emite en todos los cierres con tools. */
-  const logToolsUsed = (): void => {
-    if (toolsUsed.length === 0) return;
-    // La forma que pide 6D.2F.5B §8: ["get_menu_items", "send_menu"]. Solo
-    // nombres, sin argumentos ni resultados.
-    log.info('agent_tools_used', { runId, tools: [...new Set(toolsUsed)], rounds: toolRounds });
-  };
 
   /**
    * El modelo se calló DESPUÉS de un efecto confirmado.
@@ -228,7 +260,6 @@ export async function runAgentTurn(
       model: resolvedModel,
       toolRounds,
     });
-    logToolsUsed();
     return { result: 'completed_silent', runId };
   };
 
@@ -283,99 +314,183 @@ export async function runAgentTurn(
       completedAt: now(),
       skippedAtBarrier: 'pre_send',
     });
-    logToolsUsed();
     return { result: 'skipped', reason: 'paused', runId };
   };
 
-  for (;;) {
+  /**
+   * Cierre por fallo del modelo. Idéntico en las dos rondas: da igual si el
+   * proveedor se cayó decidiendo o redactando, el desenlace es el mismo.
+   */
+  const finishForModelError = async (
+    completion: Extract<AgentModelResult, { ok: false }>,
+  ): Promise<AgentTurnResult> => {
+    // "El modelo no dijo nada" deja de ser un error cuando este turno ya
+    // produjo un efecto confirmado: actuar y callarse es una respuesta completa.
+    //
+    // La decisión vive AQUÍ y no en el adaptador a propósito: para el
+    // transporte, una respuesta sin texto y sin herramientas sigue siendo una
+    // anomalía. Si es aceptable o no depende de lo que pasó antes en el turno, y
+    // eso solo lo sabe el core.
+    if (completion.error === 'empty_response' && userVisibleEffectConfirmed) {
+      return finishSilently();
+    }
+
+    // El status del HTTP se conserva en el código (429, 503…): distinguir un
+    // límite de cuota de una caída del proveedor sin abrir los logs.
+    const errorCode =
+      completion.error === 'http_error' && completion.status !== undefined
+        ? `model.http_error.${completion.status}`
+        : `model.${completion.error}`;
+    await deps.runs.finishRun({
+      runId,
+      status: 'failed',
+      completedAt: now(),
+      errorCode,
+      toolRounds,
+    });
+    // Sin respuesta del modelo NO se persiste ningún mensaje de IA: inventar uno
+    // sería escribir en el historial algo que el cliente nunca recibió.
+    return { result: 'failed', runId, error: errorCode };
+  };
+
+  /**
+   * Cierre por selección inválida — FAIL CLOSED.
+   *
+   * Lo que se protege es concreto: si no consta qué había que hacer, NO se
+   * manda texto. La alternativa —dejar hablar al modelo cuando su decisión no
+   * se pudo interpretar— es exactamente el camino que produjo el CTA falso: una
+   * frase suelta, sin ninguna acción detrás.
+   */
+  const finishForSelectionFailure = async (
+    errorCode: SelectionFailure,
+  ): Promise<AgentTurnResult> => {
+    await deps.runs.finishRun({
+      runId,
+      status: 'failed',
+      completedAt: now(),
+      errorCode,
+      toolRounds,
+    });
+    // Saneado: el código y el run. Nunca el texto del cliente ni lo que el
+    // modelo intentó llamar con sus argumentos.
+    log.warn('agent_action_selection_invalid', { runId, error: errorCode });
+    return { result: 'failed', runId, error: errorCode };
+  };
+
+  if (actions.length === 0) {
+    // Sin acciones cableadas el modelo solo escribe: el turno se comporta
+    // exactamente como antes de que existieran las herramientas.
     const completion: AgentModelResult = await deps.model.complete(messages, {
       maxOutputTokens: deps.maxOutputTokens,
-      // Sin herramientas cableadas el modelo solo escribe: el turno se comporta
-      // exactamente como antes de esta fase.
-      ...(tools.length > 0 ? { tools: tools.map((t) => t.definition) } : {}),
     });
-
-    if (!completion.ok) {
-      // "El modelo no dijo nada" deja de ser un error cuando este turno ya
-      // produjo un efecto confirmado: mandar el menú y callarse es una
-      // respuesta completa, y el prompt la autoriza expresamente.
-      //
-      // La decisión vive AQUÍ y no en el adaptador a propósito: para el
-      // transporte, una respuesta sin texto y sin herramientas sigue siendo una
-      // anomalía. Si es aceptable o no depende de lo que pasó antes en el
-      // turno, y eso solo lo sabe el core.
-      if (completion.error === 'empty_response' && userVisibleEffectConfirmed) {
-        return finishSilently();
-      }
-
-      // El status del HTTP se conserva en el código (429, 503…): distinguir un
-      // límite de cuota de una caída del proveedor sin abrir los logs.
-      const errorCode =
-        completion.error === 'http_error' && completion.status !== undefined
-          ? `model.http_error.${completion.status}`
-          : `model.${completion.error}`;
-      await deps.runs.finishRun({
-        runId,
-        status: 'failed',
-        completedAt: now(),
-        errorCode,
-        toolRounds,
-      });
-      // Sin respuesta del modelo NO se persiste ningún mensaje de IA: inventar
-      // uno sería escribir en el historial algo que el cliente nunca recibió.
-      return { result: 'failed', runId, error: errorCode };
-    }
-
-    // El snapshot real del modelo se conserva desde la PRIMERA respuesta buena,
-    // incluida la que solo pidió herramientas: si el turno acaba en silencio,
-    // `agent_runs.model` sigue diciendo con qué se ejecutó.
+    if (!completion.ok) return finishForModelError(completion);
     resolvedModel = completion.model;
+    finalText = completion.text;
+  } else {
+    // ── 7. RONDA DE SELECCIÓN ────────────────────────────────────────────────
+    //
+    // No produce texto para el cliente y no puede producirlo: aunque el modelo
+    // escriba algo aquí, ese texto no se lee ni se envía. Lo único que sale de
+    // esta ronda es UNA decisión.
+    //
+    // `required` + `parallelToolCalls: false` no son un ajuste fino: convierten
+    // "no elegir" y "elegir tres" en respuestas que el proveedor no debería
+    // devolver, y lo que devuelva igualmente se rechaza abajo.
+    const selection = await deps.model.complete(
+      [
+        { role: 'system', content: deps.systemPrompt },
+        // Vista distinta del MISMO historial. Sin la prosa de los salientes:
+        // decidir no necesita saber cómo se redactó antes, y esa prosa es
+        // precisamente lo único que se puede imitar.
+        ...buildSelectionContext(history, { inboundText: message.content }),
+      ],
+      {
+        maxOutputTokens: deps.maxOutputTokens,
+        tools: actions.map((a) => a.definition),
+        toolChoice: 'required',
+        parallelToolCalls: false,
+      },
+    );
 
-    const calls = completion.toolCalls ?? [];
-    if (calls.length === 0) {
-      finalText = completion.text;
-      break;
+    if (!selection.ok) return finishForModelError(selection);
+    // El snapshot real del modelo se conserva desde la PRIMERA respuesta buena:
+    // si el turno acaba en silencio, `agent_runs.model` sigue diciendo con qué
+    // se ejecutó.
+    resolvedModel = selection.model;
+    // Hubo ronda de decisión. Se cuenta ANTES de validarla: aunque la decisión
+    // resulte inválida, la ronda existió y se pagó.
+    toolRounds = SELECTION_ROUND;
+
+    // ── EXACTAMENTE UNA ──────────────────────────────────────────────────────
+    const calls = selection.toolCalls ?? [];
+    if (calls.length !== 1) {
+      return finishForSelectionFailure(
+        calls.length === 0 ? 'selection.no_action' : 'selection.multiple_actions',
+      );
+    }
+    const call = calls[0];
+
+    const action = findAgentTool(call.name, actions);
+    if (action === null) return finishForSelectionFailure('selection.unknown_action');
+    // Ninguna acción recibe argumentos. Que lleguen significa que el modelo
+    // entendió mal, y aquí no hay bucle en el que recuperarse: se para.
+    if (!hasNoArguments(call.arguments)) {
+      return finishForSelectionFailure('selection.invalid_arguments');
     }
 
-    if (toolRounds >= maxToolSteps) {
-      // Terminal seguro: se corta SIN volver a llamar al modelo. Nada de seguir
-      // gastando tokens con la esperanza de que la próxima vez conteste.
-      await deps.runs.finishRun({
-        runId,
-        status: 'failed',
-        completedAt: now(),
-        errorCode: 'tool.max_steps_exceeded',
-        toolRounds,
-      });
-      return { result: 'failed', runId, error: 'tool.max_steps_exceeded' };
-    }
+    // La decisión, registrada. Es lo que faltaba: antes, "contestar hablando"
+    // no dejaba rastro porque no era una elección, era el hueco por el que se
+    // caía el turno.
+    log.info('agent_action_selected', { runId, action: call.name, round: SELECTION_ROUND });
 
-    for (const call of calls) {
-      // BARRERA PRE-SEND (A): antes de una herramienta con efecto visible.
-      //
-      // `send_menu` manda un mensaje al WhatsApp del cliente y ocurre DENTRO
-      // del bucle, antes del texto final: comprobar la pausa solo al final
-      // dejaría escapar el CTA. La pregunta se hace por la declaración de la
-      // herramienta, no por su nombre — el core no sabe cuál es cuál.
-      if (producesUserVisibleEffect(call.name, tools) && (await pausedNow())) {
+    // ── 8. EJECUCIÓN ─────────────────────────────────────────────────────────
+    //
+    // Una acción sin `execute` no ejecuta nada y no aporta nada a la redacción:
+    // seleccionarla solo declara que este turno no necesita ninguna acción de
+    // negocio. El core no pregunta cuál es, pregunta si hay algo que ejecutar.
+    if (typeof action.execute === 'function') {
+      // BARRERA PRE-SEND (A): antes de una acción con efecto visible. La
+      // pregunta se hace por la DECLARACIÓN de la herramienta, no por su nombre
+      // — el core no sabe cuál es cuál.
+      if (action.producesUserVisibleEffect === true && (await pausedNow())) {
         return finishForPause();
       }
 
-      const executed = await executeToolCall(call, tools, {
+      const executed = await executeToolCall(call, actions, {
         customerPhone: message.customerPhone,
         sourceMessageId,
         phoneNumberId: message.providerPhoneNumberId,
         // El entrante REAL del turno. El paso 2b ya garantizó que es texto no
-        // vacío. Va aquí, y no como argumento de la tool, para que ninguna
+        // vacío. Va aquí, y no como argumento de la acción, para que ninguna
         // decisión de política pueda salir de lo que el modelo escriba.
         inboundText: message.content,
       });
-      toolsUsed.push(executed.name);
-      // Una sola confirmación en todo el turno basta, y ninguna la deshace.
-      userVisibleEffectConfirmed = userVisibleEffectConfirmed || executed.userVisibleEffectConfirmed;
-      // Observabilidad saneada: NOMBRES de herramientas y si se ejecutaron.
-      // Nunca los argumentos ni el resultado — ahí viven la URL y el token.
-      log.info('agent_tool_call', { runId, tool: executed.name, ok: executed.ok, round: toolRounds });
+      userVisibleEffectConfirmed = executed.userVisibleEffectConfirmed;
+      // Observabilidad saneada: NOMBRE de la acción y si se ejecutó. Nunca los
+      // argumentos ni el resultado — ahí viven la URL y el token.
+      log.info('agent_tool_call', {
+        runId,
+        tool: executed.name,
+        ok: executed.ok,
+        round: SELECTION_ROUND,
+      });
+
+      // ── El efecto ES la respuesta ──────────────────────────────────────────
+      //
+      // Aquí está el fondo de 5B.1. Cuando la acción declara que su efecto
+      // confirmado completa el turno, no se le pide texto al modelo: el cliente
+      // ya recibió el mensaje de verdad —con su imagen, su copy y su botón— y
+      // cualquier frase añadida solo podría repetirlo… o inventarlo.
+      //
+      // Por eso el CTA falso deja de ser representable: la frase que afirma el
+      // envío no puede existir sin el envío, porque cuando el envío ocurre no se
+      // escribe ninguna frase. Y si NO se confirma, esto no se activa y el turno
+      // pasa a redactar con el fallo delante — que es justo cuando hace falta
+      // que el modelo hable.
+      if (action.effectCompletesTurn === true && executed.userVisibleEffectConfirmed) {
+        return finishSilently();
+      }
+
       // La llamada del modelo se devuelve tal cual junto a su resultado: la
       // Responses API necesita ver las dos mitades para casar el `call_id`.
       messages.push(
@@ -383,7 +498,25 @@ export async function runAgentTurn(
         { type: 'function_call_output', call_id: executed.callId, output: executed.output },
       );
     }
-    toolRounds += 1;
+
+    // ── 9. RONDA DE REDACCIÓN ────────────────────────────────────────────────
+    //
+    // Contexto NORMAL —con la prosa, que aquí sí sirve: da continuidad y tono, y
+    // resuelve las referencias que la ronda de decisión no necesitaba— más el
+    // resultado de la acción, si lo hubo.
+    //
+    // SIN herramientas: la decisión ya se tomó y no se revisa. Que el modelo no
+    // pueda llamar a nada en esta ronda es lo que impide que una consulta
+    // puntual acabe mandando el menú entero de rebote.
+    const reply = await deps.model.complete(messages, {
+      maxOutputTokens: deps.maxOutputTokens,
+      toolChoice: 'none',
+    });
+    if (!reply.ok) return finishForModelError(reply);
+    resolvedModel = reply.model;
+    // Si el proveedor devolviera llamadas pese a `none`, se ignoran: en esta
+    // ronda no se ejecuta nada. Lo único que se toma es el texto.
+    finalText = reply.text;
   }
 
   // Red de seguridad: el adaptador ya convierte "sin texto y sin herramientas"
@@ -412,12 +545,12 @@ export async function runAgentTurn(
     return finishForPause();
   }
 
-  // 8. `sending` antes del envío: si la invocación muere justo después, el run
+  // 10. `sending` antes del envío: si la invocación muere justo después, el run
   // queda en un estado que dice "pudo haber salido", no en uno que invite a
   // reenviar.
   await deps.runs.markRunSending(runId);
 
-  // 9. Envío.
+  // 11. Envío.
   const sent = await deps.send.sendText(
     message.customerPhone,
     finalText,
@@ -491,8 +624,6 @@ export async function runAgentTurn(
     model: resolvedModel,
     toolRounds,
   });
-
-  logToolsUsed();
 
   return { result: 'replied', runId };
 }

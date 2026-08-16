@@ -323,6 +323,63 @@ describe('openai adapter — herramientas (Fase 6D.2F.5B)', () => {
     expect(Object.keys(JSON.parse(calls[0].init.body as string))).not.toContain('tools');
   });
 
+  // ── Política de selección (Fase 6D.2F.5B.1) ───────────────────────────────
+
+  it('A · traduce toolChoice a `tool_choice`', async () => {
+    // La ronda de decisión no puede permitirse un "el modelo prefirió no
+    // llamar a ninguna": eso era, literalmente, el camino del fallo.
+    const { model: m, calls } = model(json(rawResponse()));
+
+    await m.complete(MESSAGES, { tools: TOOLS, toolChoice: 'required' });
+
+    expect(JSON.parse(calls[0].init.body as string).tool_choice).toBe('required');
+  });
+
+  it('B · traduce parallelToolCalls a `parallel_tool_calls`', async () => {
+    const { model: m, calls } = model(json(rawResponse()));
+
+    await m.complete(MESSAGES, { tools: TOOLS, parallelToolCalls: false });
+
+    expect(JSON.parse(calls[0].init.body as string).parallel_tool_calls).toBe(false);
+  });
+
+  it('los tres valores del puerto viajan tal cual', async () => {
+    for (const choice of ['auto', 'required', 'none'] as const) {
+      const { model: m, calls } = model(json(rawResponse()));
+      await m.complete(MESSAGES, { tools: TOOLS, toolChoice: choice });
+      expect(JSON.parse(calls[0].init.body as string).tool_choice, choice).toBe(choice);
+    }
+  });
+
+  it('sin política declarada no se manda ninguna de las dos claves', async () => {
+    const { model: m, calls } = model(json(rawResponse()));
+
+    await m.complete(MESSAGES, { tools: TOOLS });
+
+    const keys = Object.keys(JSON.parse(calls[0].init.body as string));
+    expect(keys).not.toContain('tool_choice');
+    expect(keys).not.toContain('parallel_tool_calls');
+  });
+
+  it('sin herramientas la política NO viaja: describiría un conjunto vacío', async () => {
+    // `tool_choice` y `parallel_tool_calls` dicen qué hacer con las herramientas
+    // declaradas. Sin ninguna no dicen nada, así que la petición no los lleva.
+    //
+    // No es que el proveedor los rechace: la sonda del eval los mandó sin
+    // `tools` contra la Responses API real (16-08-2026) y devolvió 200 en las
+    // tres combinaciones. Esto fija la petición MÍNIMA, no una restricción
+    // ajena. Y no se pierde intención: sin herramientas, `none` es lo único que
+    // puede pasar.
+    const { model: m, calls } = model(json(rawResponse()));
+
+    await m.complete(MESSAGES, { toolChoice: 'none', parallelToolCalls: false });
+
+    const keys = Object.keys(JSON.parse(calls[0].init.body as string));
+    expect(keys).not.toContain('tool_choice');
+    expect(keys).not.toContain('parallel_tool_calls');
+    expect(keys).not.toContain('tools');
+  });
+
   it('H · reasoning + function_call: se clasifica por TIPO, no por posición', async () => {
     const { model: m } = model(
       json(

@@ -168,6 +168,176 @@ export function buildWorkingContext(
   return projected.slice(-max);
 }
 
+// ── Contexto de SELECCIÓN DE ACCIÓN (Fase 6D.2F.5B.1) ───────────────────────
+
+/**
+ * Tope del contexto de decisión. Más corto que el de redacción a propósito:
+ * elegir capacidad necesita el intercambio reciente, no la conversación entera.
+ *
+ * Doce y no seis porque el antecedente que resuelve una elipsis puede quedar
+ * separado del entrante por varios mensajes del cliente y por eventos de canal,
+ * y en esa ventana cabe holgadamente. Doce y no veinticuatro porque lo que se
+ * gana a partir de ahí es historia, no referencia.
+ */
+export const SELECTION_CONTEXT_MAX_MESSAGES = 12;
+
+/**
+ * Lo que el contexto de decisión sabe decir de un saliente que escribió alguien.
+ *
+ * Se distingue la IA de una persona porque no significan lo mismo: que haya
+ * contestado un humano es información conversacional real. Lo que NO viaja es
+ * QUÉ dijeron.
+ */
+export function assistantEventLine(actor: AgentMessageActor): string | null {
+  if (actor === 'ai') return 'Evento del canal: el asistente respondió al cliente.';
+  if (actor === 'human') return 'Evento del canal: una persona del equipo respondió al cliente.';
+  return null;
+}
+
+/** ¿Lo escribió alguien del lado del negocio —la IA o una persona? */
+function isAssistantVoice(actor: AgentMessageActor): boolean {
+  return actor === 'ai' || actor === 'human';
+}
+
+/**
+ * Índice del ÚLTIMO saliente escrito (IA o persona). `-1` si no hay ninguno.
+ *
+ * Es el único cuyo texto sobrevive a la ronda de decisión. Ver
+ * `buildSelectionContext`.
+ */
+function lastAssistantIndex(messages: readonly ContextMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (isAssistantVoice(m.actor) && typeof m.content === 'string' && m.content.trim() !== '') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export interface SelectionContextOptions {
+  /**
+   * Texto REAL del entrante que abre el turno. OBLIGATORIO: la decisión es
+   * sobre ESTE mensaje, y no puede depender de que la ventana de historial haya
+   * llegado a incluirlo.
+   */
+  inboundText: string;
+  maxMessages?: number;
+}
+
+/**
+ * Ventana para la RONDA DE SELECCIÓN — una vista distinta de las mismas filas.
+ *
+ * ── Por qué no vale el contexto de redacción ────────────────────────────────
+ *
+ * El 16-08-2026, ante "Que opciones tiene ?", el turno terminó sin llamar a
+ * ninguna herramienta y con esta frase: "Te paso el menú para que veas todas
+ * las opciones y precios, tocá Ver menú para elegir". Es, palabra por palabra,
+ * lo que la IA había dicho en un turno ANTERIOR en el que el menú sí se envió.
+ *
+ * En 4d5dade se dejó de proyectar el copy del CTA (`actor='automation'`), y con
+ * razón. Pero un `actor='ai'` sigue viajando con su texto real —y debe hacerlo,
+ * es lo que evita que el agente repita lo que ya contestó—, así que el objetivo
+ * de la imitación simplemente se mudó: del copy del automatismo a la propia
+ * frase de la IA. El turno que funcionó fabricó el material del turno que falló.
+ *
+ * La conclusión no es "pasar menos historial", es que DECIDIR y REDACTAR
+ * necesitan cosas distintas:
+ *
+ *   · Para redactar, cómo se dijo antes es valioso: da continuidad y tono.
+ *   · Para decidir qué capacidad hace falta AHORA, cómo se redactó antes no
+ *     aporta nada — y sí ofrece una respuesta lista para copiar que ya salió
+ *     bien una vez.
+ *
+ * ── Qué entra ───────────────────────────────────────────────────────────────
+ *
+ *   · Lo que dijo el CLIENTE, con su texto real. Es lo que se está decidiendo, y
+ *     sin ello no se entienden "esa", "el otro" ni "y de tomar?".
+ *   · Lo que HIZO el sistema, ya neutralizado (la misma línea de 4d5dade).
+ *   · EL ÚLTIMO saliente escrito —de la IA o de una persona—, con su texto real.
+ *   · Los salientes escritos ANTERIORES, como evento: que hubo respuesta y de
+ *     quién, nunca con qué palabras.
+ *   · El entrante actual, siempre el último y siempre presente.
+ *
+ * ── Por qué el último saliente SÍ conserva su texto ─────────────────────────
+ *
+ * Porque sin él hay mensajes que no significan nada por su cuenta:
+ *
+ *     asistente: "¿Querés que te pase el menú?"     cliente: "Sí"
+ *     asistente: "¿Te explico cómo pagar?"          cliente: "Sí"
+ *
+ * Los dos "Sí" son idénticos. Neutralizar el antecedente los volvía
+ * indistinguibles, y la decisión correcta es distinta en cada uno. Lo mismo con
+ * "¿y esa cuánto cuesta?" después de nombrar un producto.
+ *
+ * UNO, y no los últimos tres: es la regla más pequeña que resuelve la elipsis.
+ * Es determinista —posición, no contenido— y por tanto no hay ninguna búsqueda
+ * de frases decidiendo qué texto es "relevante". Los anteriores siguen entrando
+ * como evento, así que la estructura de la conversación se conserva entera; lo
+ * que no se conserva es la prosa acumulada, que es lo que se puede imitar.
+ *
+ * ── Lo que esto NO arregla ──────────────────────────────────────────────────
+ *
+ * Si el último saliente resulta ser una frase que anunciaba el menú, esa frase
+ * vuelve a estar delante del modelo. Hoy quedan cuatro así en producción, del
+ * 16-08-2026. Deja de crecer —desde 5B.1 un `send_menu` confirmado no escribe
+ * ninguna frase— pero las que ya existen siguen ahí, y esto es un límite real,
+ * no un caso teórico. Se mide con el eval contra el modelo real, no se afirma.
+ *
+ * ── Y lo que se pierde, que se recupera después ─────────────────────────────
+ *
+ * Más allá del último, la prosa no viaja: tras dos o tres turnos, un "y el otro?"
+ * puede quedar sin antecedente aquí. Suele dar igual —sea cual sea el producto,
+ * la capacidad que hace falta es la misma— y redactar la respuesta sí recibe el
+ * contexto normal completo.
+ *
+ * Esto NO cambia `agent_messages` ni el contexto de redacción. Es una vista más
+ * sobre las mismas filas.
+ */
+export function buildSelectionContext(
+  messages: readonly ContextMessage[],
+  options: SelectionContextOptions,
+): AgentModelMessage[] {
+  const max = options.maxMessages ?? SELECTION_CONTEXT_MAX_MESSAGES;
+  const visible = max <= 0 ? [] : messages;
+  // Por POSICIÓN, nunca por contenido: aquí no hay nada que mire las palabras.
+  const antecedente = lastAssistantIndex(visible);
+
+  const projected = visible
+    .map((m, i): AgentModelMessage | null => {
+      if (m.actor === 'customer') {
+        return typeof m.content === 'string' && m.content.trim() !== ''
+          ? { role: 'user', content: m.content }
+          : null;
+      }
+      // El último saliente escrito conserva su texto: es lo que resuelve "sí",
+      // "dale" y "y esa cuánto cuesta?".
+      if (i === antecedente) {
+        return { role: 'assistant', content: m.content as string };
+      }
+      const evento =
+        m.actor === 'automation'
+          ? automationEventLine(m.automationAction)
+          : assistantEventLine(m.actor);
+      return evento === null ? null : { role: 'system', content: evento };
+    })
+    .filter((m): m is AgentModelMessage => m !== null)
+    .slice(-max);
+
+  // El entrante actual va SIEMPRE, y va último. Normalmente ya viene en el
+  // historial —se persiste antes del turno— y entonces esto no añade nada. Pero
+  // la decisión no puede depender de eso: si el recorte lo dejó fuera, o la
+  // persistencia llegó tarde, el modelo estaría eligiendo sobre el mensaje
+  // equivocado. Y equivocarse aquí no es un matiz de redacción: es mandar o no
+  // mandar el menú.
+  const ultimo = projected[projected.length - 1];
+  if (ultimo?.role !== 'user' || ultimo.content !== options.inboundText) {
+    projected.push({ role: 'user', content: options.inboundText });
+  }
+
+  return projected;
+}
+
 /** Instante a partir del cual se lee historial, en ISO. */
 export function contextWindowStart(now: string, hours: number = CONTEXT_WINDOW_HOURS): string {
   return new Date(new Date(now).getTime() - hours * 60 * 60 * 1000).toISOString();

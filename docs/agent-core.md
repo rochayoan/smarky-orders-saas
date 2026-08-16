@@ -75,16 +75,21 @@ El comportamiento semántico se mide con `docs/agent-eval-grounded.md` contra el
 modelo real. **No se ejecuta desde `npm test`**: un modelo falso no puede
 demostrar que el real no inventa.
 
-## Herramientas (Fase 6D.2F.5B)
+## Acciones (Fases 6D.2F.5B y 6D.2F.5B.1)
 
-Dos, y ninguna recibe argumentos. No es una simplificación temporal: sin
+Tres, y ninguna recibe argumentos. No es una simplificación temporal: sin
 parámetros no hay `force`, no hay `reason`, no hay filtros inventados y
 no queda nada que validar más allá de "vino vacío".
 
-| Tool | Qué hace | Autoridad |
+| Acción | Qué hace | Autoridad |
 |---|---|---|
-| `get_menu_items` | nombre, precio y categoría de los productos activos | lee `menu_items`, la misma fuente que el resto del sistema |
 | `send_menu` | envía el CTA del menú | delega en `dispatchMenu`; el `reason` lo pone el backend |
+| `get_menu_items` | nombre, precio y categoría de los productos activos | lee `menu_items`, la misma fuente que el resto del sistema |
+| `answer_directly` | **nada** — declara que el turno no necesita ninguna acción de negocio | no ejecuta, no tiene `execute` |
+
+El modelo elige **exactamente una** por turno. El catálogo lo provee el Business
+Adapter (`createAgentActions()` en `service.ts`); el core solo sabe que hay una
+lista y qué declara cada elemento.
 
 ### Cuál se usa para qué
 
@@ -155,18 +160,99 @@ cliente puede producir un CTA nuevo; lo único que lo impide es el mismo WAMID.
 Contener ráfagas es trabajo del buffering de Kapso y del Conversation Guard,
 no de esta herramienta.
 
-### Tool loop
+### Selección de acción (6D.2F.5B.1)
 
-`MAX_TOOL_STEPS = 3` rondas por turno. Política en TypeScript, no en la base:
-el CHECK de `agent_runs.tool_rounds` solo exige que no sea negativo.
+El bucle de herramientas se retiró. En su lugar hay **dos rondas con trabajos
+distintos**, y el orden importa:
 
-Pasado el tope, el run se cierra en `failed` con `tool.max_steps_exceeded`
-**sin volver a llamar al modelo** y sin enviar nada.
+```
+DECIDIR    qué capacidad necesita ESTE turno.
+           tool_choice=required · parallel_tool_calls=false · sin producir texto.
+             ↓ exactamente UNA acción
+EJECUTAR   la acción, si tiene algo que ejecutar. Barrera de pausa antes del efecto.
+             ↓ si el efecto ES la respuesta → el turno CIERRA aquí
+REDACTAR   qué decir. Sin herramientas (tool_choice=none).
+```
 
-Fail-safe en las dos formas en que el modelo puede equivocarse: una tool que no
-existe devuelve `{error:'unknown_tool'}` y unos argumentos inventados
-`{error:'invalid_arguments'}`, sin ejecutar nada. Lanzar convertiría una
-alucinación en un 500 del webhook.
+**Por qué.** Antes, "no llamar a ninguna herramienta" era el camino *por
+omisión*: no había que elegirlo, se llegaba a él por defecto. Eso dejaba una
+respuesta libre disponible siempre, incluso cuando la respuesta correcta era una
+acción — y una omisión no deja rastro. El 16-08-2026, ante `"Que opciones tiene
+?"`, el turno acabó con `tool_rounds = 0`, cero deliveries y esta frase:
+
+> *"Te paso el menú para que veas todas las opciones y precios, tocá Ver menú
+> para elegir."*
+
+Un CTA falso. En la base no había forma de distinguir *"decidió contestar
+hablando"* de *"se olvidó de decidir"*: las dos se ven igual, silencio.
+
+**Exactamente una, y fail closed.** Si la decisión no se puede honrar, el run
+cierra en `failed` y **no se manda ningún texto** — dejar hablar al modelo
+cuando su decisión no se pudo interpretar es exactamente el camino del fallo.
+
+| `error_code` | Qué pasó |
+|---|---|
+| `selection.no_action` | no eligió ninguna, aunque se le exigió elegir |
+| `selection.multiple_actions` | eligió varias; no se ejecuta ninguna |
+| `selection.unknown_action` | se inventó un nombre que no está en el catálogo |
+| `selection.invalid_arguments` | mandó argumentos a una acción que no los tiene |
+
+`agent_runs.tool_rounds` vale **1** en todo turno que llegó a decidir, incluso
+si la decisión fue inválida: la ronda existió y se pagó. Vale 0 solo si el
+modelo nunca respondió. **`tool_rounds = 0` + texto libre ya no es
+representable**, y ese era la firma del fallo.
+
+Sin acciones cableadas (`deps.actions` ausente) el turno es una sola llamada,
+solo texto, exactamente como antes de que existieran las herramientas. Sigue
+siendo el interruptor de apagado.
+
+### El efecto ES la respuesta
+
+Cuando una acción declara `effectCompletesTurn` y su efecto sale **confirmado**,
+el turno cierra sin pedirle texto al modelo. `send_menu` lo declara: el CTA ya
+lleva imagen, copy y botón "Ver menú" — es la respuesta entera, y una frase
+añadida solo podría repetirlo… o inventarlo.
+
+Por esa vía, la frase que afirma el envío no puede existir sin el envío: cuando
+el envío ocurre no se escribe ninguna frase. Y si el despacho **no** se confirma,
+esto no se activa y el modelo redacta con el fallo delante — que es justo cuando
+sí hace falta que hable.
+
+Efecto colateral que importa: el artefacto imitable deja de fabricarse. Los
+cuatro históricos se conservan (son historia real del canal), pero no se crean
+más.
+
+### Qué garantiza esto y qué no
+
+Conviene ser exacto, porque la diferencia decide qué hay que medir.
+
+**Garantizado por construcción** — son propiedades del código, no del modelo:
+
+- No existe fallthrough implícito: todo turno con acciones cableadas pasa por
+  una decisión estructurada, o cierra en `failed` sin decir nada.
+- `tool_rounds = 0` **+ texto libre** no es representable.
+- Un `send_menu` **confirmado** no produce ninguna frase de IA posterior.
+- Una decisión que no se puede honrar no manda texto.
+
+**NO garantizado** — sigue habiendo un LLM eligiendo:
+
+- El modelo puede **seleccionar mal**. Nada impide que responda
+  `answer_directly` a una intención que semánticamente pedía `send_menu`, y en
+  esa ronda de redacción puede escribir prosa que suene a un menú que nadie
+  mandó. La arquitectura eliminó el camino *silencioso* hacia ese texto; no
+  eliminó el *equivocado*.
+- El antecedente conservado en la ventana de decisión (ver más abajo) puede ser,
+  hoy, uno de los cuatro CTA históricos.
+
+Eso es exactamente lo que mide `npm run eval:selection` contra el modelo real.
+**No hay determinismo semántico aquí**, y afirmarlo en esta página sería
+sustituir una medición por una promesa.
+
+**Medición del 16-08-2026** (`gpt-4.1-mini`, 24 casos × 3 = 72 ejecuciones):
+**hard gate 54/54**, total **71/72**. El desvío fue `general-05` —*"Cómo puedo
+pedir?"*— con una de tres ejecuciones eligiendo `send_menu` en vez de
+`answer_directly`: un error **hacia** una acción con respaldo, no hacia una
+respuesta de memoria. Detalle y criterio en `evals/README.md`.
 
 ### Callarse después de mandar algo
 
@@ -209,10 +295,23 @@ core y no en el adaptador a propósito — para el transporte, una respuesta sin
 texto y sin herramientas sigue siendo una anomalía; si es aceptable depende de
 lo que pasó antes en el turno.
 
-Observabilidad: `agent_runs.tool_rounds` guarda el contador. **Qué**
-herramientas fueron no cabe en la tabla, así que va al log estructurado
-(`agent_tools_used`) con los nombres y nada más — nunca argumentos ni
+Observabilidad: `agent_runs.tool_rounds` guarda el contador. **Qué** acción fue
+no cabe en la tabla, así que va al log estructurado — nunca argumentos ni
 resultados. Añadir una columna sería una migración, y esta fase no la necesita.
+
+| Evento del log | Cuándo | Campos |
+|---|---|---|
+| `agent_action_selected` | la decisión, siempre que es válida | `runId`, `action`, `round` |
+| `agent_tool_call` | la ejecución, si la acción ejecuta algo | `runId`, `tool`, `ok`, `round` |
+| `agent_action_selection_invalid` | la decisión no se pudo honrar | `runId`, `error` |
+
+`agent_tools_used` **se retiró**: con exactamente una acción por turno, el
+agregado era la propia selección. Un `answer_directly` no emite
+`agent_tool_call` porque no ejecuta nada — su rastro es
+`agent_action_selected`.
+
+Ninguno lleva texto del cliente, WAMID, teléfono, prompt ni salida de la acción.
+El log no es la fuente de autoridad: la base sigue siendo la verdad durable.
 
 ## Historial ≠ contexto
 
@@ -255,8 +354,66 @@ automatismo guarda el cuerpo real del CTA —correcto para la base— y el conte
 lo proyectaba como si fuera una frase del asistente. Con el hecho, el agente no
 vuelve a ofrecer un menú ya enviado; sin el copy, no lo puede imitar.
 
-Esto corrige la **imitación**. No garantiza por sí solo que una pregunta amplia
-acabe en `send_menu`: eso es selección de herramienta y se mide aparte.
+Esto corrige la **imitación** del copy del automatismo. Pero no la cerró del
+todo, y el 16-08 lo demostró otra vez: un `actor='ai'` sigue viajando con su
+texto real —y debe hacerlo, es lo que evita que el agente repita lo que ya
+contestó—, así que el objetivo de la imitación simplemente **se mudó**, del copy
+del automatismo a la propia frase de la IA. El turno que funcionó fabricó el
+material del turno que falló.
+
+### Dos ventanas: decidir y redactar (6D.2F.5B.1)
+
+La conclusión no fue "pasar menos historial", sino que **decidir y redactar
+necesitan cosas distintas**. Una lectura de la base, dos proyecciones.
+
+| | Redacción (`buildWorkingContext`) | Decisión (`buildSelectionContext`) |
+|---|---|---|
+| `customer` | su texto real | su texto real |
+| `ai` / `human` — **el último** | su texto real | **su texto real** |
+| `ai` / `human` — anteriores | su texto real | **evento**: *el asistente / una persona respondió al cliente* |
+| `automation` | evento neutralizado | evento neutralizado |
+| entrante actual | el del historial | **siempre presente y siempre último** |
+| tope | 24 | **12** |
+
+Para redactar, cómo se dijo antes es valioso: da continuidad y tono. Para decidir
+qué capacidad hace falta **ahora**, la prosa *acumulada* no aporta nada — y sí
+ofrece una respuesta lista para copiar que ya salió bien una vez.
+
+**Por qué el último saliente sí conserva su texto.** Porque sin él hay mensajes
+que no significan nada por su cuenta:
+
+| Antecedente | Cliente | Acción correcta |
+|---|---|---|
+| *"¿Querés que te pase el menú?"* | "Sí" | `send_menu` |
+| *"¿Te explico cómo pagar?"* | "Sí" | `answer_directly` |
+| *"Tenemos la Doble o Nada."* | "¿y esa cuánto cuesta?" | `get_menu_items` |
+
+Los dos "Sí" son idénticos. Neutralizar el antecedente los volvía
+indistinguibles. **Uno, y no los últimos tres**: es la regla más pequeña que
+resuelve la elipsis, y es **posicional** — no hay ninguna búsqueda de frases
+decidiendo qué texto es "relevante". Los anteriores siguen entrando como evento,
+así que la estructura de la conversación (quién habló, en qué orden, qué hizo el
+sistema) se conserva entera.
+
+**Lo que esto no arregla.** Si el último saliente resulta ser una frase que
+anunciaba el menú, vuelve a estar delante del modelo. Hoy quedan cuatro así en
+producción. Deja de crecer —un `send_menu` confirmado ya no escribe ninguna
+frase— pero las que existen siguen ahí. Es un límite real y se **mide** con el
+eval, no se argumenta.
+
+**Lo que se pierde más atrás.** Tras dos o tres turnos, un *"y el otro?"* puede
+quedar sin antecedente en la decisión. Suele dar igual —sea cual sea el
+producto, la capacidad que hace falta es la misma— y la ronda de redacción sí
+recibe el contexto normal completo.
+
+**El entrante actual es obligatorio.** Normalmente ya viene en el historial y
+no añade nada, pero la decisión no puede depender de eso: si el recorte lo dejó
+fuera o la persistencia llegó tarde, el modelo estaría eligiendo sobre el
+mensaje equivocado. Y equivocarse aquí no es un matiz de redacción: es mandar o
+no mandar el menú.
+
+Nada de esto cambia `agent_messages` ni el contexto de redacción, y **nada busca
+frases**: no hay listas de `"te paso"` ni `"ver menú"` en ningún sitio.
 
 ## Fail-closed
 
@@ -302,8 +459,8 @@ no otorga permiso permanente para hablar.**
 | `pre_send` | antes de **cada efecto visible** | ver abajo |
 
 La segunda no es "después del modelo": es antes de cada salida, y hoy hay dos —
-el texto final y **`send_menu`**, que ocurre *dentro* del bucle de herramientas,
-antes del texto. Comprobar solo al final dejaría escapar el CTA.
+el texto final y **`send_menu`**, que se ejecuta *entre* la decisión y la
+redacción. Comprobar solo al final dejaría escapar el CTA.
 
 El core no sabe cuál es cuál. Pregunta por la declaración estática
 `producesUserVisibleEffect` de la herramienta, no por su nombre: un
@@ -316,7 +473,7 @@ Cómo cierra el run:
 | Al detectar la pausa | Cierre |
 |---|---|
 | nada visible aún | `skipped_paused` · `pre_send` |
-| un efecto ya confirmado en una ronda anterior | `completed`, en silencio |
+| un efecto ya confirmado antes de la pausa | `completed`, en silencio |
 
 El segundo caso reutiliza el *silent completion* de 5B y su señal
 `userVisibleEffectConfirmed`. Decir `skipped` sería mentir cuando el cliente ya
@@ -354,4 +511,7 @@ se reenvía a ciegas. Se usa en dos situaciones distintas, que se distinguen por
   `system_outbound` y no persistido. `agent_runs` no tiene columna para un WAMID
   saliente, así que esa reconciliación tendrá que venir del evento del proveedor.
 - Recuperación de runs colgados en `processing` / `sending`.
-- Tools, function calling, multimodal y audio.
+- Multimodal: imágenes con caption, audio y transcripción.
+- Los cuatro `agent_messages` de IA con el copy del CTA (16-08-2026) siguen en
+  la base — son historia real del canal y no se tocan. Salen de la ventana solos
+  cuando dejan de estar entre los mensajes recientes.

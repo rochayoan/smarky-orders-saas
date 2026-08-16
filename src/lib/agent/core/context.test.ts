@@ -1,12 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import {
   actorToModelRole,
+  assistantEventLine,
   automationEventLine,
+  buildSelectionContext,
   buildWorkingContext,
   contextWindowStart,
   toAutomationAction,
   CONTEXT_MAX_MESSAGES,
   CONTEXT_WINDOW_HOURS,
+  SELECTION_CONTEXT_MAX_MESSAGES,
   type ContextMessage,
 } from './context';
 
@@ -399,5 +402,361 @@ describe('context — automation: el hecho sí, el copy no', () => {
 
     expect(original).toEqual(copia);
     expect(original.content).toBe(CTA_LITERAL);
+  });
+});
+
+// ── Contexto de SELECCIÓN DE ACCIÓN (Fase 6D.2F.5B.1) ───────────────────────
+
+/**
+ * La frase que la IA escribió de verdad, en el turno que sí envió el menú.
+ *
+ * Es el material del CTA falso del 16-08-2026: el modelo la tenía delante como
+ * `assistant` —con su texto real, porque así viaja un `actor='ai'` y así debe
+ * viajar para que no se repita— y la copió sin llamar a ninguna herramienta.
+ */
+const FRASE_IA = 'Te paso el menú para que veas todas las opciones y precios, tocá Ver menú para elegir.';
+
+const AHORA = 'qué opciones tienen?';
+
+describe('context — la decisión no ve la prosa que se puede imitar', () => {
+  it('la prosa ACUMULADA de la IA no viaja: solo sobrevive el último saliente', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'customer', content: 'q tienen?' }),
+        msg({ actor: 'ai', role: 'assistant', content: FRASE_IA }),
+        msg({ actor: 'customer', content: 'y de tomar?' }),
+        msg({ actor: 'ai', role: 'assistant', content: 'Ahí lo tenés.' }),
+        msg({ actor: 'customer', content: AHORA }),
+      ],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto.some((m) => m.content.includes('Te paso el menú'))).toBe(false);
+    expect(contexto).toContainEqual({
+      role: 'system',
+      content: 'Evento del canal: el asistente respondió al cliente.',
+    });
+    expect(contexto).toContainEqual({ role: 'assistant', content: 'Ahí lo tenés.' });
+  });
+
+  it('tampoco viaja el copy del automatismo, pero el hecho sí', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({
+          actor: 'automation',
+          role: 'assistant',
+          content: CTA_LITERAL,
+          automationAction: 'send_menu',
+        }),
+        msg({ actor: 'customer', content: AHORA }),
+      ],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto.some((m) => m.content.includes('Mira nuestro menú'))).toBe(false);
+    expect(contexto).toContainEqual({
+      role: 'system',
+      content: 'Evento del canal: el sistema envió un menú interactivo al cliente.',
+    });
+  });
+
+  it('lo que dijo el CLIENTE viaja íntegro: es lo que se está decidiendo', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'customer', content: 'ke tienen d tomar' }),
+        msg({ actor: 'ai', role: 'assistant', content: FRASE_IA }),
+        msg({ actor: 'customer', content: AHORA }),
+      ],
+      { inboundText: AHORA },
+    );
+
+    // Sin normalizar, sin corregir, sin interpretar. Nada del camino mira las
+    // palabras: la comprensión sigue siendo del modelo.
+    expect(contexto).toContainEqual({ role: 'user', content: 'ke tienen d tomar' });
+  });
+
+  it('una persona del equipo se distingue de la IA: no significan lo mismo', () => {
+    // Con un saliente posterior, el de la persona ya es historia y se neutraliza
+    // — pero neutralizado sigue diciendo QUIÉN respondió, que no es lo mismo.
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'human', role: 'assistant', content: 'ya te lo mando yo, esperá' }),
+        msg({ actor: 'customer', content: 'ok' }),
+        msg({ actor: 'ai', role: 'assistant', content: 'Listo.' }),
+        msg({ actor: 'customer', content: AHORA }),
+      ],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto.some((m) => m.content.includes('esperá'))).toBe(false);
+    expect(contexto).toContainEqual({
+      role: 'system',
+      content: 'Evento del canal: una persona del equipo respondió al cliente.',
+    });
+  });
+
+  it('assistantEventLine solo habla de quien escribe', () => {
+    expect(assistantEventLine('ai')).toContain('el asistente');
+    expect(assistantEventLine('human')).toContain('una persona del equipo');
+    // `customer` y `automation` tienen su propia proyección; aquí no.
+    expect(assistantEventLine('customer')).toBeNull();
+    expect(assistantEventLine('automation')).toBeNull();
+  });
+
+  it('un automatismo desconocido NO entra: fail-closed, igual que en redacción', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'automation', role: 'assistant', content: 'algo', automationAction: null }),
+        msg({ actor: 'customer', content: AHORA }),
+      ],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto).toEqual([{ role: 'user', content: AHORA }]);
+  });
+});
+
+describe('context — el entrante actual es obligatorio y va el último', () => {
+  it('si el historial ya lo trae, no se duplica', () => {
+    const contexto = buildSelectionContext(
+      [msg({ actor: 'customer', content: AHORA })],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto).toEqual([{ role: 'user', content: AHORA }]);
+  });
+
+  it('si el recorte lo dejó fuera, se añade igualmente', () => {
+    // La decisión es sobre ESTE mensaje. Sin él, el modelo elegiría sobre el
+    // mensaje equivocado — y equivocarse aquí es mandar o no mandar el menú.
+    const viejos = Array.from({ length: 30 }, (_, i) =>
+      msg({ actor: 'customer', content: `viejo ${i}` }),
+    );
+
+    const contexto = buildSelectionContext(viejos, { inboundText: AHORA, maxMessages: 3 });
+
+    expect(contexto).toHaveLength(4);
+    expect(contexto[contexto.length - 1]).toEqual({ role: 'user', content: AHORA });
+  });
+
+  it('si la persistencia del entrante llegó tarde, el hueco se cubre', () => {
+    const contexto = buildSelectionContext(
+      [msg({ actor: 'customer', content: 'q tienen?' })],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto).toEqual([
+      { role: 'user', content: 'q tienen?' },
+      { role: 'user', content: AHORA },
+    ]);
+  });
+
+  it('con maxMessages 0 queda SOLO el entrante, nunca vacío', () => {
+    const contexto = buildSelectionContext(
+      [msg({ actor: 'customer', content: 'q tienen?' })],
+      { inboundText: AHORA, maxMessages: 0 },
+    );
+
+    expect(contexto).toEqual([{ role: 'user', content: AHORA }]);
+  });
+
+  it('la ventana de decisión es MÁS CORTA que la de redacción', () => {
+    // Decidir necesita el intercambio reciente; redactar, la conversación.
+    expect(SELECTION_CONTEXT_MAX_MESSAGES).toBeLessThan(CONTEXT_MAX_MESSAGES);
+  });
+
+  it('el orden cronológico se conserva', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'customer', content: 'uno' }),
+        msg({ actor: 'ai', role: 'assistant', content: FRASE_IA }),
+        msg({ actor: 'customer', content: 'dos' }),
+        msg({ actor: 'ai', role: 'assistant', content: 'tres' }),
+        msg({ actor: 'customer', content: 'cuatro' }),
+      ],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto.map((m) => m.content)).toEqual([
+      'uno',
+      'Evento del canal: el asistente respondió al cliente.',
+      'dos',
+      'tres',
+      'cuatro',
+      AHORA,
+    ]);
+  });
+
+  it('el historial de entrada NO se modifica', () => {
+    const original = msg({ actor: 'ai', role: 'assistant', content: FRASE_IA });
+    const copia = { ...original };
+
+    buildSelectionContext([original], { inboundText: AHORA });
+
+    expect(original).toEqual(copia);
+  });
+});
+
+describe('context — el antecedente que resuelve la elipsis', () => {
+  it('A · "Sí, pásamelo" llega con la pregunta que lo hace inteligible', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'customer', content: 'hola' }),
+        msg({ actor: 'ai', role: 'assistant', content: '¿Querés que te pase el menú?' }),
+        msg({ actor: 'customer', content: 'Sí, pásamelo' }),
+      ],
+      { inboundText: 'Sí, pásamelo' },
+    );
+
+    expect(contexto).toContainEqual({
+      role: 'assistant',
+      content: '¿Querés que te pase el menú?',
+    });
+  });
+
+  it('B · el mismo "Sí" con otra pregunta NO puede verse igual', () => {
+    // Es la razón entera de la regla: sin antecedente los dos turnos son
+    // idénticos para el selector, y la acción correcta es distinta en cada uno.
+    const pasarMenu = buildSelectionContext(
+      [
+        msg({ actor: 'ai', role: 'assistant', content: '¿Querés que te pase el menú?' }),
+        msg({ actor: 'customer', content: 'Sí' }),
+      ],
+      { inboundText: 'Sí' },
+    );
+    const explicarPago = buildSelectionContext(
+      [
+        msg({ actor: 'ai', role: 'assistant', content: '¿Te explico cómo pagar?' }),
+        msg({ actor: 'customer', content: 'Sí' }),
+      ],
+      { inboundText: 'Sí' },
+    );
+
+    expect(pasarMenu).not.toEqual(explicarPago);
+    expect(explicarPago).toContainEqual({
+      role: 'assistant',
+      content: '¿Te explico cómo pagar?',
+    });
+  });
+
+  it('C · "¿y esa cuánto cuesta?" llega con el producto nombrado', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'ai', role: 'assistant', content: 'Tenemos la Doble o Nada.' }),
+        msg({ actor: 'customer', content: '¿y esa cuánto cuesta?' }),
+      ],
+      { inboundText: '¿y esa cuánto cuesta?' },
+    );
+
+    expect(contexto).toContainEqual({
+      role: 'assistant',
+      content: 'Tenemos la Doble o Nada.',
+    });
+  });
+
+  it('D · sobrevive SOLO el último: la historia contaminada no vuelve', () => {
+    // Cuatro CTA previos y un saliente reciente que sí hace falta. Solo el
+    // reciente conserva texto; los otros vuelven a ser eventos.
+    const historia = [
+      msg({ actor: 'customer', content: 'q tienen?' }),
+      msg({ actor: 'ai', role: 'assistant', content: FRASE_IA }),
+      msg({ actor: 'customer', content: 'y de tomar?' }),
+      msg({ actor: 'ai', role: 'assistant', content: FRASE_IA }),
+      msg({ actor: 'customer', content: 'ok' }),
+      msg({ actor: 'ai', role: 'assistant', content: FRASE_IA }),
+      msg({ actor: 'customer', content: 'gracias' }),
+      msg({ actor: 'ai', role: 'assistant', content: '¿Querés que te pase el menú?' }),
+      msg({ actor: 'customer', content: 'Sí' }),
+    ];
+
+    const contexto = buildSelectionContext(historia, { inboundText: 'Sí' });
+
+    expect(contexto).toContainEqual({
+      role: 'assistant',
+      content: '¿Querés que te pase el menú?',
+    });
+    // Ni una sola vez la frase repetida.
+    expect(contexto.filter((m) => m.content === FRASE_IA)).toEqual([]);
+    // Pero la estructura sigue: hubo respuestas antes, y se sabe.
+    expect(
+      contexto.filter((m) => m.content === 'Evento del canal: el asistente respondió al cliente.'),
+    ).toHaveLength(3);
+  });
+
+  it('solo hay UN saliente con texto, pase lo que pase', () => {
+    const historia = Array.from({ length: 8 }, (_, i) =>
+      msg({ actor: i % 2 === 0 ? 'ai' : 'human', role: 'assistant', content: `respuesta ${i}` }),
+    );
+
+    const contexto = buildSelectionContext(historia, { inboundText: AHORA });
+
+    expect(contexto.filter((m) => m.role === 'assistant')).toEqual([
+      { role: 'assistant', content: 'respuesta 7' },
+    ]);
+  });
+
+  it('el último saliente puede ser de una persona: también se conserva', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'ai', role: 'assistant', content: FRASE_IA }),
+        msg({ actor: 'human', role: 'assistant', content: 'te lo armo yo, ¿querés el menú?' }),
+        msg({ actor: 'customer', content: 'dale' }),
+      ],
+      { inboundText: 'dale' },
+    );
+
+    expect(contexto).toContainEqual({
+      role: 'assistant',
+      content: 'te lo armo yo, ¿querés el menú?',
+    });
+    expect(contexto.some((m) => m.content === FRASE_IA)).toBe(false);
+  });
+
+  it('un saliente sin texto no cuenta como antecedente', () => {
+    // Un audio o un sticker de la IA no resuelven ninguna referencia.
+    const contexto = buildSelectionContext(
+      [
+        msg({ actor: 'ai', role: 'assistant', content: '¿Querés que te pase el menú?' }),
+        msg({ actor: 'ai', role: 'assistant', content: null }),
+        msg({ actor: 'customer', content: 'Sí' }),
+      ],
+      { inboundText: 'Sí' },
+    );
+
+    expect(contexto).toContainEqual({
+      role: 'assistant',
+      content: '¿Querés que te pase el menú?',
+    });
+  });
+
+  it('sin ningún saliente escrito, el contexto es solo cliente y eventos', () => {
+    const contexto = buildSelectionContext(
+      [
+        msg({
+          actor: 'automation',
+          role: 'assistant',
+          content: CTA_LITERAL,
+          automationAction: 'send_menu',
+        }),
+        msg({ actor: 'customer', content: AHORA }),
+      ],
+      { inboundText: AHORA },
+    );
+
+    expect(contexto.some((m) => m.role === 'assistant')).toBe(false);
+  });
+
+  it('si el recorte se lo lleva, no se reintroduce a la fuerza', () => {
+    // El antecedente entra por su sitio en la ventana, no por una excepción.
+    // Lo único que nunca se pierde es el entrante actual.
+    const historia = [
+      msg({ actor: 'ai', role: 'assistant', content: '¿Querés que te pase el menú?' }),
+      ...Array.from({ length: 6 }, (_, i) => msg({ actor: 'customer', content: `m${i}` })),
+    ];
+
+    const contexto = buildSelectionContext(historia, { inboundText: AHORA, maxMessages: 3 });
+
+    expect(contexto.some((m) => m.role === 'assistant')).toBe(false);
+    expect(contexto[contexto.length - 1]).toEqual({ role: 'user', content: AHORA });
   });
 });

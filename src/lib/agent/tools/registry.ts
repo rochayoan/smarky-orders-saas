@@ -70,27 +70,51 @@ export interface AgentTool {
    * Ausente = no. Una herramienta que solo lee no necesita declarar nada.
    */
   producesUserVisibleEffect?: boolean;
-  execute(context: AgentToolContext): Promise<AgentToolOutcome>;
+  /**
+   * ¿El efecto confirmado de esta herramienta ES la respuesta al cliente?
+   *
+   * `true` significa: si el efecto sale y el backend lo confirma, el turno está
+   * COMPLETO. No se le pide texto al modelo, porque no queda nada que decir —
+   * el cliente ya recibió el mensaje de verdad.
+   *
+   * Es la declaración que impide, por construcción, que exista una frase de IA
+   * afirmando un efecto: si el efecto ocurrió, no hay frase; si no ocurrió, la
+   * confirmación es `false` y el turno pasa a redactar con el fallo delante.
+   *
+   * Va junto a `userVisibleEffectConfirmed`, no en su lugar: esta dice qué
+   * significa el efecto, aquella dice si ocurrió. Ausente = no.
+   */
+  effectCompletesTurn?: boolean;
+  /**
+   * Qué hace la herramienta. OPCIONAL a propósito.
+   *
+   * Una acción SIN `execute` es una decisión que no ejecuta nada: seleccionarla
+   * declara que este turno no necesita ninguna acción de negocio antes de
+   * responder. No hay efecto, no hay datos y no hay resultado que llevar a la
+   * redacción — solo la constancia, observable, de que la decisión se tomó.
+   */
+  execute?(context: AgentToolContext): Promise<AgentToolOutcome>;
 }
 
 export type AgentToolRegistry = readonly AgentTool[];
 
 /**
- * ¿La llamada apunta a una herramienta que puede producir un efecto visible?
+ * Resuelve el NOMBRE que eligió el modelo a la herramienta declarada.
  *
- * El core pregunta por NOMBRE y la respuesta sale de la declaración de la
- * herramienta, nunca de una lista dentro del core. Un `if (name === 'send_menu')`
- * ahí dentro ataría el núcleo a este negocio, y la siguiente herramienta con
- * efecto se olvidaría de la barrera sin que nada avisara.
+ * El core pregunta por nombre y a partir de ahí lee DECLARACIONES —¿produce
+ * efecto visible?, ¿ese efecto es la respuesta?, ¿hay algo que ejecutar?—, nunca
+ * compara con una lista de nombres propia. Un `if (name === 'send_menu')` ahí
+ * dentro ataría el núcleo a este negocio, y la siguiente acción con efecto se
+ * olvidaría de la barrera sin que nada avisara.
  *
- * Un nombre desconocido devuelve `false`: no hay efecto posible porque no hay
- * herramienta que ejecutar, y `executeToolCall` ya lo resuelve como `unknown_tool`.
+ * Un nombre desconocido devuelve `null`: el modelo se inventó una acción, y
+ * quien pregunta decide qué hacer con eso.
  */
-export function producesUserVisibleEffect(
+export function findAgentTool(
   name: string,
   registry: AgentToolRegistry,
-): boolean {
-  return registry.find((t) => t.definition.name === name)?.producesUserVisibleEffect === true;
+): AgentTool | null {
+  return registry.find((t) => t.definition.name === name) ?? null;
 }
 
 /** Resultado saneado que se devuelve al modelo como `function_call_output`. */
@@ -163,6 +187,19 @@ export async function executeToolCall(
       name: call.name,
       ok: false,
       output: JSON.stringify({ error: 'invalid_arguments' }),
+      userVisibleEffectConfirmed: false,
+    };
+  }
+
+  // Acción declarativa: no hay nada que ejecutar. El core no llega aquí con
+  // una de estas —las resuelve antes—, pero si algún día lo hiciera, que sea un
+  // resultado legible y no un `tool.execute is not a function`.
+  if (typeof tool.execute !== 'function') {
+    return {
+      callId: call.callId,
+      name: call.name,
+      ok: false,
+      output: JSON.stringify({ error: 'not_executable' }),
       userVisibleEffectConfirmed: false,
     };
   }

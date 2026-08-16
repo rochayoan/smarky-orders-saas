@@ -9,6 +9,7 @@ import { createMenuRepository } from '@/lib/menu/repository';
 import { categoryLabel, productDescription } from '@/lib/menu/catalog';
 import { dispatchMenu, type MenuAutomationMemoryPort } from '@/lib/menu/dispatch';
 import { createGetMenuItemsTool, createSendMenuTool } from './tools/menu-tools';
+import { createAnswerDirectlyAction } from './tools/answer-directly';
 import type { AgentTool } from './tools/registry';
 import { createAgentStore } from './memory/repository';
 import { handleHumanTakeover } from './control/takeover';
@@ -53,26 +54,42 @@ export function createAgentChannel(): AgentChannelPort {
         // El prompt viene del Business Adapter: el core no sabe de La Fija.
         systemPrompt: LA_FIJA_SYSTEM_PROMPT,
         maxOutputTokens: LA_FIJA_MAX_OUTPUT_TOKENS,
-        tools: createAgentTools(),
+        actions: createAgentActions(),
       }),
   };
 }
 
 /**
- * Herramientas de negocio del agente (Fase 6D.2F.5B).
+ * CATÁLOGO DE ACCIONES de La Fija (Fases 6D.2F.5B y 6D.2F.5B.1).
  *
- * `get_menu_items` lee la MISMA fuente que el resto del sistema
- * (`menu_items` vía `createMenuRepository`): el agente no tiene un catálogo
- * propio que pueda desincronizarse de los precios reales.
+ * El modelo elige exactamente UNA por turno. Qué acciones existen es decisión
+ * del negocio y por eso vive aquí: el core solo sabe que hay una lista, que hay
+ * que elegir un elemento y qué declara cada uno.
+ *
+ * El orden es el de la decisión, de la acción más consecuente a la menos:
+ *
+ *   send_menu        el cliente quiere ver lo que hay → se lo mandamos.
+ *   get_menu_items   preguntó por algo concreto → lo consultamos y contestamos.
+ *   answer_directly  no hace falta ninguna acción → contestamos hablando.
+ *
+ * `get_menu_items` lee la MISMA fuente que el resto del sistema (`menu_items`
+ * vía `createMenuRepository`): el agente no tiene un catálogo propio que pueda
+ * desincronizarse de los precios reales.
  *
  * `send_menu` delega en el Shared Menu Dispatch con las MISMAS dependencias que
- * usa la ruta determinística, así que hereda claim, ledger y memoria
- * sin reimplementar nada.
+ * usa la ruta determinística, así que hereda claim, ledger y memoria sin
+ * reimplementar nada.
+ *
+ * `answer_directly` no ejecuta nada: existe para que "contestar hablando" sea
+ * una decisión con nombre y no el hueco por el que se cae el turno.
  */
-function createAgentTools(): AgentTool[] {
+function createAgentActions(): AgentTool[] {
   const menu = createMenuRepository(getSupabaseAdmin());
 
   return [
+    createSendMenuTool({
+      dispatch: (input) => dispatchMenu(input, createMenuDispatchDeps()),
+    }),
     createGetMenuItemsTool({
       async listForModel() {
         const items = await menu.listActive();
@@ -89,9 +106,7 @@ function createAgentTools(): AgentTool[] {
         });
       },
     }),
-    createSendMenuTool({
-      dispatch: (input) => dispatchMenu(input, createMenuDispatchDeps()),
-    }),
+    createAnswerDirectlyAction(),
   ];
 }
 

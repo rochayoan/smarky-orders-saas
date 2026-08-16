@@ -171,11 +171,22 @@ describe('prompt — explorar vs. preguntar un dato', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no mandes el menú entero en vez de\s+contestarlo/);
   });
 
-  it('tras el CTA, una frase que empuje al botón — o silencio', () => {
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/una frase corta que empuje al botón/);
-    // La etiqueta real del botón, para no mandar a nadie a uno que no existe.
-    expect(LA_FIJA_SYSTEM_PROMPT).toContain('Ver');
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/quedarte callado también vale/i);
+  it('YA NO sugiere ninguna frase para acompañar al CTA (6D.2F.5B.1)', () => {
+    // Describía un momento que dejó de existir: un `send_menu` confirmado cierra
+    // el turno en silencio y no hay redacción después. Mientras siguiera aquí,
+    // era la plantilla exacta del CTA falso del 16-08-2026 —escrita por
+    // nosotros— disponible en la ventana de cualquier otra redacción.
+    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/una frase corta que empuje al botón/);
+    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/te paso el menú/i);
+    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/tocá Ver/i);
+    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/quedarte callado también vale/i);
+  });
+
+  it('pero sigue prohibiendo afirmar un envío sin confirmación', () => {
+    // Esto es lo que NO se quitó, y es lo que importa cuando el despacho falla:
+    // ahí sí hay ronda de redacción, y ahí sí puede mentir.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Solo si dice que se envió puedes decir/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Sin esa confirmación, no lo digas/);
   });
 
   it('prohíbe la coletilla exacta que apareció en Production', () => {

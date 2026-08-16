@@ -152,6 +152,13 @@ export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
     // pausa ANTES de ejecutarla. Es lo único que separa "el agente sugiere el
     // menú" de "el agente interrumpe a la persona que está atendiendo".
     producesUserVisibleEffect: true,
+    // El CTA que sale ya lleva imagen, copy y botón "Ver menú": es la respuesta
+    // entera. Pedirle además una frase al modelo es lo que produjo el fallo del
+    // 16-08-2026 — una frase que anunciaba un menú que nunca se mandó. Si el
+    // envío se confirma, el turno cierra aquí y no hay frase que pueda mentir;
+    // si no se confirma, esto no se activa y el modelo redacta con el fallo
+    // delante, que es justo cuando SÍ hace falta que hable.
+    effectCompletesTurn: true,
     async execute(context: AgentToolContext): Promise<AgentToolOutcome> {
       const reason: MenuSendReason = isExplicitMenuRequest(context.inboundText)
         ? 'explicit_request'

@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   classifySendFailure,
-  MAX_TOOL_STEPS,
   runAgentTurn,
+  SELECTION_ROUND,
   type AgentTurnDeps,
 } from './run';
 import { CONTEXT_MAX_MESSAGES } from './context';
@@ -10,6 +10,7 @@ import type {
   AgentModel,
   AgentModelInput,
   AgentModelMessage,
+  AgentModelOptions,
   AgentModelResult,
 } from './model';
 import { NO_ARGUMENTS, type AgentTool, type AgentToolContext } from '@/lib/agent/tools/registry';
@@ -273,18 +274,21 @@ function fakeModel(result: AgentModelResult, name = 'gpt-fake') {
  */
 function scriptedModel(script: readonly AgentModelResult[], name = 'gpt-fake') {
   const calls: AgentModelInput[][] = [];
+  /** Opciones con las que se llamó al modelo en cada ronda: la POLÍTICA. */
+  const options: AgentModelOptions[] = [];
   let step = 0;
   const model: AgentModel = {
     model: name,
-    async complete(messages, options) {
+    async complete(messages, opts) {
       calls.push([...messages]);
-      toolsOffered.push((options?.tools ?? []).map((t) => t.name));
+      options.push({ ...opts });
+      toolsOffered.push((opts?.tools ?? []).map((t) => t.name));
       const result = script[Math.min(step, script.length - 1)];
       step += 1;
       return result;
     },
   };
-  return { model, calls, steps: () => step };
+  return { model, calls, options, steps: () => step };
 }
 
 /** Herramientas ofrecidas en cada llamada al modelo. */
@@ -1094,38 +1098,77 @@ describe('run — el system prompt encabeza CADA turno', () => {
   });
 });
 
-
-// ── 6D.2F.5B: tool loop ─────────────────────────────────────────────────────
+// ── 6D.2F.5B.1: SELECCIÓN DE ACCIÓN ─────────────────────────────────────────
 
 /**
- * Tool falsa: registra ejecuciones y devuelve lo que se le diga.
+ * Acción falsa, declarada igual que las de verdad.
  *
- * `userVisibleEffectConfirmed` es el tercer parámetro porque el core no debe
- * saber QUÉ herramienta es: una tool cualquiera puede confirmar efecto, y el
- * core se comporta igual. Si tuviera que llamarse `send_menu` para funcionar,
- * el acoplamiento estaría ahí.
+ * Todo lo que el core mira de una acción son DECLARACIONES —¿produce efecto
+ * visible?, ¿ese efecto es la respuesta?, ¿hay algo que ejecutar?— y nunca el
+ * nombre. Por eso aquí los nombres son los reales pero el comportamiento se
+ * inyecta: si alguna prueba pasara solo porque la acción se llama `send_menu`,
+ * el acoplamiento estaría en el core y esto lo delataría.
  */
-function fakeTool(
-  name: string,
-  result: unknown = { ok: true },
-  userVisibleEffectConfirmed = false,
-) {
+interface FakeActionOptions {
+  /** Lo que ve el modelo como `function_call_output`. */
+  result?: unknown;
+  /** Lo que el BACKEND confirma tras ejecutar. Nunca lo decide el modelo. */
+  confirmed?: boolean;
+  producesUserVisibleEffect?: boolean;
+  effectCompletesTurn?: boolean;
+  /** `false` = acción SIN `execute`, como `answer_directly`: no hay nada que correr. */
+  executes?: boolean;
+}
+
+function fakeAction(name: string, options: FakeActionOptions = {}) {
   const calls: AgentToolContext[] = [];
   const tool: AgentTool = {
-    definition: { name, description: `tool ${name}`, parameters: NO_ARGUMENTS },
-    async execute(context) {
-      calls.push(context);
-      return { result, userVisibleEffectConfirmed };
-    },
+    definition: { name, description: `accion ${name}`, parameters: NO_ARGUMENTS },
+    ...(options.producesUserVisibleEffect === true ? { producesUserVisibleEffect: true } : {}),
+    ...(options.effectCompletesTurn === true ? { effectCompletesTurn: true } : {}),
+    ...(options.executes === false
+      ? {}
+      : {
+          async execute(context: AgentToolContext) {
+            calls.push(context);
+            return {
+              result: options.result ?? { ok: true },
+              userVisibleEffectConfirmed: options.confirmed === true,
+            };
+          },
+        }),
   };
   return { tool, calls };
 }
 
-/** Lo que devuelve el adaptador cuando el modelo no escribe nada. */
-const SIN_TEXTO: AgentModelResult = { ok: false, error: 'empty_response' };
+/**
+ * Las tres acciones de La Fija, con la forma declarativa que tienen de verdad.
+ *
+ * `menuSent: false` representa un despacho que NO salió: el backend no confirma,
+ * y entonces el efecto NO completa el turno — el modelo tiene que hablar.
+ */
+function laFija(over: { menuSent?: boolean } = {}) {
+  const enviado = over.menuSent !== false;
+  const sendMenu = fakeAction('send_menu', {
+    result: { sent: enviado, status: enviado ? 'sent' : 'failed' },
+    confirmed: enviado,
+    producesUserVisibleEffect: true,
+    effectCompletesTurn: true,
+  });
+  const getItems = fakeAction('get_menu_items', {
+    result: { currency: 'Bs', items: [{ name: 'La Fija', price: 35 }] },
+  });
+  const answer = fakeAction('answer_directly', { executes: false });
+  return {
+    sendMenu,
+    getItems,
+    answer,
+    all: [sendMenu.tool, getItems.tool, answer.tool],
+  };
+}
 
-/** Atajo: resultado del modelo pidiendo UNA herramienta. */
-function wantsTool(name: string, callId = `call_${name}`): AgentModelResult {
+/** Lo que devuelve la RONDA DE SELECCIÓN: el modelo elige UNA acción. */
+function selects(name: string, callId = `call_${name}`): AgentModelResult {
   return {
     ok: true,
     text: '',
@@ -1134,121 +1177,124 @@ function wantsTool(name: string, callId = `call_${name}`): AgentModelResult {
   };
 }
 
+/** Lo que devuelve la RONDA DE REDACCIÓN. */
 const FINAL = (text = 'listo'): AgentModelResult => ({ ok: true, text, model: 'gpt-fake' });
 
-describe('run — tool loop', () => {
+/** Lo que devuelve el adaptador cuando el modelo no escribe nada. */
+const SIN_TEXTO: AgentModelResult = { ok: false, error: 'empty_response' };
+
+/**
+ * La frase EXACTA del turno que falló en producción el 16-08-2026.
+ *
+ * Ante "Que opciones tiene ?" el modelo no llamó a ninguna herramienta y
+ * escribió esto: un CTA falso, palabra por palabra igual al que él mismo había
+ * escrito en un turno anterior donde el menú SÍ se envió. `tool_rounds = 0`,
+ * cero deliveries, cero interactivos.
+ */
+const CTA_FALSO =
+  'Te paso el menú para que veas todas las opciones y precios, tocá Ver menú para elegir.';
+
+/** Solo los items de herramienta del input del modelo. */
+function toolItems(inputs: readonly AgentModelInput[]) {
+  return inputs.filter((i) => 'type' in i);
+}
+
+describe('run — la ronda de selección tiene un contrato', () => {
   beforeEach(() => {
     toolsOffered = [];
   });
 
-  it('A · el modelo pide una tool, se ejecuta, y el resultado vuelve al modelo', async () => {
+  it('se piden TODAS las acciones, obligatoria y de una en una', async () => {
     store.seedConversation();
-    const menu = fakeTool('get_menu_items', { currency: 'Bs', items: [{ name: 'La Fija', price: 35 }] });
-    const model = scriptedModel([wantsTool('get_menu_items'), FINAL('la La Fija sale 35 Bs')]);
+    const acciones = laFija();
+    const model = scriptedModel([selects('answer_directly'), FINAL('hasta las 22')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model, actions: acciones.all }));
+
+    expect(toolsOffered[0]).toEqual(['send_menu', 'get_menu_items', 'answer_directly']);
+    // `required` es lo que convierte "no elegir" en algo que el proveedor no
+    // debería devolver; `parallelToolCalls: false`, "elegir tres".
+    expect(model.options[0]).toMatchObject({
+      toolChoice: 'required',
+      parallelToolCalls: false,
+    });
+  });
+
+  it('C · sin ninguna acción elegida NO se manda texto — el fallo del 16-08', async () => {
+    // Este es exactamente el turno que llegó al cliente: el modelo se saltó la
+    // decisión y escribió un CTA que nadie envió. Ahora ese texto ni se lee.
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([{ ok: true, text: CTA_FALSO, model: 'gpt-fake' }]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
-      inbound(),
-      deps({ model: model.model, send: send.send, tools: [menu.tool] }),
+      inbound({ content: 'Que opciones tiene ?' }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
-    expect(result).toMatchObject({ result: 'replied' });
-    expect(menu.calls).toHaveLength(1);
-    // El contexto del turno lo pone el CORE, no el modelo. Incluye el texto
-    // REAL del entrante: de ahí sale el motivo del envío del menú, y por eso
-    // no puede venir de lo que el modelo escriba.
-    expect(menu.calls[0]).toEqual({
-      customerPhone: PHONE,
-      sourceMessageId: WAMID_IN,
-      phoneNumberId: 'pnid-1',
-      inboundText: 'hola, estan abiertos?',
+    expect(result).toMatchObject({ result: 'failed', error: 'selection.no_action' });
+    expect(send.calls).toEqual([]);
+    expect(store.messages.filter((m) => m.actor === 'ai')).toEqual([]);
+    // No hubo segunda ronda: no se paga por redactar lo que no se va a mandar.
+    expect(model.steps()).toBe(1);
+    // La ronda de decisión existió y se pagó, aunque no diera una decisión.
+    expect(store.runs[0]).toMatchObject({
+      status: 'failed',
+      errorCode: 'selection.no_action',
+      toolRounds: SELECTION_ROUND,
     });
-    // Segunda llamada al modelo: lleva la llamada y su resultado.
-    const segunda = model.calls[1];
-    expect(segunda).toContainEqual({
-      type: 'function_call',
-      call_id: 'call_get_menu_items',
-      name: 'get_menu_items',
-      arguments: '{}',
-    });
-    const output = segunda.find((i) => 'type' in i && i.type === 'function_call_output');
-    expect(output).toMatchObject({ call_id: 'call_get_menu_items' });
-    expect(JSON.parse((output as { output: string }).output)).toMatchObject({ currency: 'Bs' });
-    // Y lo que se envía al cliente es la respuesta FINAL, no el JSON de la tool.
-    expect(send.calls[0].text).toBe('la La Fija sale 35 Bs');
   });
 
-  it('B · el modelo pide send_menu y se ejecuta el despacho compartido', async () => {
+  it('D · con varias acciones elegidas no se ejecuta NINGUNA', async () => {
     store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
-    const model = scriptedModel([wantsTool('send_menu'), FINAL('te lo mandé')]);
-
-    const result = await runAgentTurn(
-      inbound(),
-      deps({ model: model.model, tools: [enviar.tool] }),
-    );
-
-    expect(result).toMatchObject({ result: 'replied' });
-    expect(enviar.calls).toHaveLength(1);
-    expect(store.runs[0].toolRounds).toBe(1);
-  });
-
-  it('B2 · la tool recibe el entrante del CLIENTE, no lo que escribe el modelo', async () => {
-    // El motivo del envío se decide leyendo este texto. Si viniera de la salida
-    // del modelo, bastaría con que escribiera "explicit_request" para saltarse
-    // el cooldown.
-    store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
-    const model = scriptedModel([wantsTool('send_menu'), FINAL('reason=explicit_request')]);
-
-    await runAgentTurn(
-      inbound({ content: 'mandme la carta' }),
-      deps({ model: model.model, tools: [enviar.tool] }),
-    );
-
-    expect(enviar.calls[0].inboundText).toBe('mandme la carta');
-  });
-
-  it('C · las dos tools en el mismo turno, dentro del límite', async () => {
-    store.seedConversation();
-    const menu = fakeTool('get_menu_items', { items: [] });
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
+    const acciones = laFija();
     const model = scriptedModel([
-      wantsTool('get_menu_items'),
-      wantsTool('send_menu'),
-      FINAL('ahí tenés el menú'),
+      {
+        ok: true,
+        text: '',
+        model: 'gpt-fake',
+        toolCalls: [
+          { callId: 'c1', name: 'send_menu', arguments: '{}' },
+          { callId: 'c2', name: 'get_menu_items', arguments: '{}' },
+        ],
+      },
     ]);
-
-    const result = await runAgentTurn(
-      inbound(),
-      deps({ model: model.model, tools: [menu.tool, enviar.tool] }),
-    );
-
-    expect(result).toMatchObject({ result: 'replied' });
-    expect(menu.calls).toHaveLength(1);
-    expect(enviar.calls).toHaveLength(1);
-    expect(store.runs[0].toolRounds).toBe(2);
-  });
-
-  it('D · una tool que no existe no rompe el turno', async () => {
-    store.seedConversation();
-    const model = scriptedModel([wantsTool('create_order'), FINAL('de eso no me encargo yo')]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, tools: [fakeTool('get_menu_items').tool] }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
-    expect(result).toMatchObject({ result: 'replied' });
-    const output = model.calls[1].find((i) => 'type' in i && i.type === 'function_call_output');
-    expect(JSON.parse((output as { output: string }).output)).toEqual({ error: 'unknown_tool' });
-    expect(send.calls).toHaveLength(1);
+    expect(result).toMatchObject({ result: 'failed', error: 'selection.multiple_actions' });
+    // Ni la primera ni la segunda: el contrato es UNA, no "la primera de la lista".
+    expect(acciones.sendMenu.calls).toEqual([]);
+    expect(acciones.getItems.calls).toEqual([]);
+    expect(send.calls).toEqual([]);
   });
 
-  it('E · argumentos inventados: se rechaza la llamada, no se ejecuta la tool', async () => {
+  it('una acción inventada no ejecuta nada y no deja hablar al modelo', async () => {
     store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
+    const acciones = laFija();
+    const model = scriptedModel([selects('create_order'), FINAL('pedido creado')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
+    );
+
+    expect(result).toMatchObject({ result: 'failed', error: 'selection.unknown_action' });
+    expect(send.calls).toEqual([]);
+    expect(model.steps()).toBe(1);
+  });
+
+  it('argumentos inventados: la acción NO se ejecuta', async () => {
+    // Ninguna acción recibe argumentos. Que lleguen significa que el modelo
+    // entendió mal, y ejecutar igualmente sería darle una autoridad que no tiene.
+    store.seedConversation();
+    const acciones = laFija();
     const model = scriptedModel([
       {
         ok: true,
@@ -1256,208 +1302,159 @@ describe('run — tool loop', () => {
         model: 'gpt-fake',
         toolCalls: [{ callId: 'c1', name: 'send_menu', arguments: '{"force":true}' }],
       },
-      FINAL('ok'),
     ]);
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, tools: [enviar.tool] }),
+      deps({ model: model.model, actions: acciones.all }),
     );
 
-    expect(result).toMatchObject({ result: 'replied' });
-    expect(enviar.calls).toEqual([]); // NO se ejecutó
-    const output = model.calls[1].find((i) => 'type' in i && i.type === 'function_call_output');
-    expect(JSON.parse((output as { output: string }).output)).toEqual({ error: 'invalid_arguments' });
+    expect(result).toMatchObject({ result: 'failed', error: 'selection.invalid_arguments' });
+    expect(acciones.sendMenu.calls).toEqual([]);
   });
 
-  it('F · pasado MAX_TOOL_STEPS se corta sin enviar ni gastar otra llamada', async () => {
+  it('un fallo del proveedor DECIDIENDO cierra el run sin enviar nada', async () => {
     store.seedConversation();
-    const menu = fakeTool('get_menu_items', { items: [] });
-    // El modelo insiste en pedir la tool para siempre.
-    const model = scriptedModel([wantsTool('get_menu_items')]);
+    const acciones = laFija();
+    const model = scriptedModel([{ ok: false, error: 'http_error', status: 429 }]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, tools: [menu.tool], maxToolSteps: 2 }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
-    expect(result).toMatchObject({ result: 'failed', error: 'tool.max_steps_exceeded' });
-    expect(send.calls).toEqual([]); // nunca se envía nada a medias
-    expect(menu.calls).toHaveLength(2); // exactamente el tope
-    expect(store.runs[0]).toMatchObject({ status: 'failed', toolRounds: 2 });
-    // Se cortó SIN una llamada extra al modelo: 3 = 2 rondas + la que pidió la
-    // tercera y ya no se atendió.
-    expect(model.steps()).toBe(3);
+    expect(result).toMatchObject({ result: 'failed', error: 'model.http_error.429' });
+    expect(send.calls).toEqual([]);
+    // El modelo nunca respondió: no hubo ronda que contar.
+    expect(store.runs[0].toolRounds).toBe(0);
   });
 
-  it('el tope por defecto es 3', () => {
-    expect(MAX_TOOL_STEPS).toBe(3);
-  });
-
-  it('G · sin tool calls el turno se comporta como antes de esta fase', async () => {
-    store.seedConversation();
-    const model = scriptedModel([FINAL('estamos abiertos hasta las 10')]);
-    const send = fakeSend();
-
-    const result = await runAgentTurn(
-      inbound(),
-      deps({ model: model.model, send: send.send, tools: [fakeTool('get_menu_items').tool] }),
-    );
-
-    expect(result).toMatchObject({ result: 'replied' });
-    expect(send.calls[0].text).toBe('estamos abiertos hasta las 10');
-    expect(store.runs[0].toolRounds ?? 0).toBe(0);
-    expect(model.steps()).toBe(1);
-  });
-
-  it('sin tools cableadas no se le ofrece ninguna al modelo', async () => {
-    store.seedConversation();
-    const model = scriptedModel([FINAL('hola')]);
-
-    await runAgentTurn(inbound(), deps({ model: model.model }));
-
-    expect(toolsOffered[0]).toEqual([]);
-  });
-
-  it('con tools cableadas se ofrecen en CADA paso', async () => {
-    store.seedConversation();
-    const menu = fakeTool('get_menu_items', { items: [] });
-    const model = scriptedModel([wantsTool('get_menu_items'), FINAL('ok')]);
-
-    await runAgentTurn(inbound(), deps({ model: model.model, tools: [menu.tool] }));
-
-    expect(toolsOffered).toEqual([['get_menu_items'], ['get_menu_items']]);
-  });
-
-  it('la conversación pausada no llega a las tools ni al modelo', async () => {
+  it('la conversación pausada no llega ni a la selección', async () => {
     store.seedConversation('paused');
-    const menu = fakeTool('get_menu_items', { items: [] });
-    const model = scriptedModel([wantsTool('get_menu_items')]);
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, tools: [menu.tool] }),
+      deps({ model: model.model, actions: acciones.all }),
     );
 
     expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
     expect(model.steps()).toBe(0);
-    expect(menu.calls).toEqual([]);
+    expect(acciones.sendMenu.calls).toEqual([]);
   });
 
-  it('fuera del teléfono permitido no se ejecuta ninguna tool', async () => {
+  it('fuera del teléfono permitido no se decide ni se ejecuta nada', async () => {
     store.seedConversation();
-    const menu = fakeTool('get_menu_items', { items: [] });
-    const model = scriptedModel([wantsTool('get_menu_items')]);
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
 
     const result = await runAgentTurn(
       inbound({ customerPhone: '59170000009' }),
-      deps({ model: model.model, tools: [menu.tool] }),
+      deps({ model: model.model, actions: acciones.all }),
     );
 
     expect(result).toMatchObject({ result: 'skipped', reason: 'phone_not_allowed' });
-    expect(menu.calls).toEqual([]);
     expect(model.steps()).toBe(0);
-  });
-
-  it('el reintento del mismo inbound no vuelve a ejecutar tools', async () => {
-    store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
-    const model = scriptedModel([wantsTool('send_menu'), FINAL('listo')]);
-    const d = deps({ model: model.model, tools: [enviar.tool] });
-
-    await runAgentTurn(inbound(), d);
-    const retry = await runAgentTurn(inbound(), d);
-
-    expect(retry).toMatchObject({ result: 'duplicate' });
-    expect(enviar.calls).toHaveLength(1); // el claim del run corta antes
+    expect(acciones.sendMenu.calls).toEqual([]);
   });
 });
 
-// ── 6D.2F.5B: silencio tras un efecto visible confirmado ────────────────────
-
-/**
- * El prompt autoriza mandar el CTA y no decir nada más. Antes de esta
- * corrección, ese silencio cerraba el run en `failed` por `model.empty_response`
- * aunque el cliente ya tuviera el menú en su WhatsApp.
- *
- * La regla: un texto final vacío solo cierra `completed` si ALGUNA herramienta
- * de este turno confirmó un efecto que el cliente ve. Y esa confirmación la da
- * la ejecución del backend — nunca el modelo.
- */
-describe('run — silencio tras efecto confirmado', () => {
+describe('run — send_menu: el efecto ES la respuesta', () => {
   beforeEach(() => {
     toolsOffered = [];
   });
 
-  it('A · efecto confirmado + silencio → completed, sin envío ni mensaje vacío', async () => {
+  it('F · sale el CTA y el turno cierra SIN pedirle una frase al modelo', async () => {
     store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
-    const model = scriptedModel([wantsTool('send_menu'), SIN_TEXTO]);
+    const acciones = laFija();
+    // Una sola entrada en el guion: si el core pidiera una segunda ronda, esta
+    // prueba lo vería en `steps()`.
+    const model = scriptedModel([selects('send_menu')]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
-      inbound(),
-      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+      inbound({ content: 'Que opciones tiene ?' }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
     expect(result).toEqual({ result: 'completed_silent', runId: store.runs[0].id });
-    expect(store.runs[0]).toMatchObject({ status: 'completed', errorCode: null, toolRounds: 1 });
-    // Ni se envía texto, ni se fabrica uno, ni se persiste un mensaje en blanco.
+    expect(acciones.sendMenu.calls).toHaveLength(1);
+    // AQUÍ está el fondo de 5B.1: una sola llamada al modelo, cero texto de IA.
+    // La frase que afirma el envío no puede existir, porque cuando el envío
+    // ocurre no se escribe ninguna frase.
+    expect(model.steps()).toBe(1);
     expect(send.calls).toEqual([]);
     expect(store.messages.filter((m) => m.actor === 'ai')).toEqual([]);
-    // El modelo real queda registrado aunque el cierre no venga de una respuesta
-    // final: el snapshot lo dio la llamada que pidió la herramienta.
-    expect(store.runs[0].model).toBe('gpt-fake');
+    expect(store.runs[0]).toMatchObject({
+      status: 'completed',
+      errorCode: null,
+      toolRounds: SELECTION_ROUND,
+      model: 'gpt-fake',
+    });
   });
 
-  it('B · efecto confirmado + texto → el camino normal, sin cambios', async () => {
+  it('la acción recibe el entrante del CLIENTE, no lo que escriba el modelo', async () => {
+    // El motivo del envío se decide leyendo este texto. Si viniera de la salida
+    // del modelo, bastaría con que escribiera la etiqueta que le conviene.
     store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
-    const model = scriptedModel([wantsTool('send_menu'), FINAL('te paso el menú')]);
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
+
+    await runAgentTurn(
+      inbound({ content: 'mandme la carta' }),
+      deps({ model: model.model, actions: acciones.all }),
+    );
+
+    expect(acciones.sendMenu.calls[0]).toEqual({
+      customerPhone: PHONE,
+      sourceMessageId: WAMID_IN,
+      phoneNumberId: 'pnid-1',
+      inboundText: 'mandme la carta',
+    });
+  });
+
+  it('si el envío NO se confirma, el modelo sí redacta — con el fallo delante', async () => {
+    // El caso inverso, y es el que justifica que la regla sea condicional: aquí
+    // el cliente no ha recibido nada, así que callarse sería dejarlo esperando.
+    store.seedConversation();
+    const acciones = laFija({ menuSent: false });
+    const model = scriptedModel([
+      selects('send_menu'),
+      FINAL('no pude mandártelo, lo intento de nuevo?'),
+    ]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
     expect(result).toMatchObject({ result: 'replied' });
-    expect(send.calls[0].text).toBe('te paso el menú');
-    expect(store.runs[0]).toMatchObject({ status: 'completed' });
+    expect(model.steps()).toBe(2);
+    expect(send.calls[0].text).toBe('no pude mandártelo, lo intento de nuevo?');
+    // El modelo redacta viendo el resultado REAL del despacho.
+    const output = model.calls[1].find((i) => 'type' in i && i.type === 'function_call_output');
+    expect(JSON.parse((output as { output: string }).output)).toMatchObject({ sent: false });
   });
 
-  it('C · consultar el menú y callarse SIGUE siendo un fallo', async () => {
-    // Leer una tabla no le enseña nada al cliente: si el modelo se calla, el
-    // cliente se queda esperando. Aquí el error es la respuesta correcta.
-    store.seedConversation();
-    const menu = fakeTool('get_menu_items', { items: [] });
-    const model = scriptedModel([wantsTool('get_menu_items'), SIN_TEXTO]);
-    const send = fakeSend();
-
-    const result = await runAgentTurn(
-      inbound(),
-      deps({ model: model.model, send: send.send, tools: [menu.tool] }),
-    );
-
-    expect(result).toMatchObject({ result: 'failed', error: 'model.empty_response' });
-    expect(store.runs[0]).toMatchObject({ status: 'failed', errorCode: 'model.empty_response' });
-    expect(send.calls).toEqual([]);
-  });
-
-  it('D-E-F · sin confirmación del backend no hay éxito silencioso', async () => {
-    // Los tres desenlaces que NO cuentan. `send_unknown` es el que más importa:
-    // ahí el proveedor no dio certeza, y cerrar como éxito taparía la duda.
+  it('y si tras un envío fallido se calla, el turno falla', async () => {
     for (const status of ['blocked_recent', 'failed', 'send_unknown']) {
       store = new FakeStore();
       store.seedConversation();
-      const enviar = fakeTool('send_menu', { sent: false, status }, false);
-      const model = scriptedModel([wantsTool('send_menu'), SIN_TEXTO]);
+      const fallido = fakeAction('send_menu', {
+        result: { sent: false, status },
+        confirmed: false,
+        producesUserVisibleEffect: true,
+        effectCompletesTurn: true,
+      });
+      const model = scriptedModel([selects('send_menu'), SIN_TEXTO]);
       const send = fakeSend();
 
       const result = await runAgentTurn(
         inbound(),
-        deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+        deps({ model: model.model, send: send.send, actions: [fallido.tool] }),
       );
 
       expect(result, status).toMatchObject({ result: 'failed', error: 'model.empty_response' });
@@ -1465,35 +1462,11 @@ describe('run — silencio tras efecto confirmado', () => {
     }
   });
 
-  it('G · tool inexistente o argumentos inventados tampoco confirman nada', async () => {
-    for (const call of [
-      { callId: 'c', name: 'create_order', arguments: '{}' },
-      { callId: 'c', name: 'send_menu', arguments: '{"force":true}' },
-    ]) {
-      store = new FakeStore();
-      store.seedConversation();
-      const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
-      const model = scriptedModel([
-        { ok: true, text: '', model: 'gpt-fake', toolCalls: [call] },
-        SIN_TEXTO,
-      ]);
-
-      const result = await runAgentTurn(
-        inbound(),
-        deps({ model: model.model, tools: [enviar.tool] }),
-      );
-
-      expect(result, call.name).toMatchObject({ result: 'failed', error: 'model.empty_response' });
-      // La tool buena no llegó a ejecutarse: nada produjo efecto.
-      expect(enviar.calls, call.name).toEqual([]);
-    }
-  });
-
   it('H · la señal viene de la EJECUCIÓN, no del texto ni de los argumentos', async () => {
-    // El modelo pide la herramienta con argumentos que intentan afirmarlo, y
-    // aun así el turno se cierra según lo que devolvió el backend.
+    // El modelo intenta afirmar el envío desde su propia salida. Da igual: lo
+    // que decide es lo que devolvió el backend.
     store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: false, status: 'send_unknown' }, false);
+    const acciones = laFija({ menuSent: false });
     const model = scriptedModel([
       {
         ok: true,
@@ -1504,33 +1477,455 @@ describe('run — silencio tras efecto confirmado', () => {
       SIN_TEXTO,
     ]);
 
-    const result = await runAgentTurn(inbound(), deps({ model: model.model, tools: [enviar.tool] }));
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, actions: acciones.all }),
+    );
 
-    expect(enviar.calls).toHaveLength(1);
+    expect(acciones.sendMenu.calls).toHaveLength(1);
     expect(result).toMatchObject({ result: 'failed', error: 'model.empty_response' });
   });
 
-  it('una confirmación en una ronda anterior sigue valiendo al final del turno', async () => {
-    // El efecto ya ocurrió: que después se consulte otra cosa no lo deshace.
+  it('N · el mismo WAMID no produce un segundo CTA', async () => {
     store.seedConversation();
-    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
-    const menu = fakeTool('get_menu_items', { items: [] });
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
+    const d = deps({ model: model.model, actions: acciones.all });
+
+    const primero = await runAgentTurn(inbound(), d);
+    const reintento = await runAgentTurn(inbound(), d);
+
+    expect(primero).toMatchObject({ result: 'completed_silent' });
+    expect(reintento).toMatchObject({ result: 'duplicate' });
+    // El claim del run corta antes de llegar a la selección.
+    expect(acciones.sendMenu.calls).toHaveLength(1);
+    expect(model.steps()).toBe(1);
+  });
+});
+
+describe('run — get_menu_items: consultar y luego contestar', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  it('G · consulta, el resultado vuelve al modelo, y contesta el dato', async () => {
+    store.seedConversation();
+    const acciones = laFija();
     const model = scriptedModel([
-      wantsTool('send_menu'),
-      wantsTool('get_menu_items'),
-      SIN_TEXTO,
+      selects('get_menu_items'),
+      FINAL('la La Fija sale 35 Bs'),
     ]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'cuánto cuesta la La Fija?' }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(acciones.getItems.calls).toHaveLength(1);
+    // La segunda ronda lleva las dos mitades: la Responses API necesita ver la
+    // llamada y su resultado para casar el `call_id`.
+    expect(model.calls[1]).toContainEqual({
+      type: 'function_call',
+      call_id: 'call_get_menu_items',
+      name: 'get_menu_items',
+      arguments: '{}',
+    });
+    const output = model.calls[1].find((i) => 'type' in i && i.type === 'function_call_output');
+    expect(output).toMatchObject({ call_id: 'call_get_menu_items' });
+    expect(JSON.parse((output as { output: string }).output)).toMatchObject({ currency: 'Bs' });
+    // Y lo que se envía es la respuesta, no el JSON de la consulta.
+    expect(send.calls[0].text).toBe('la La Fija sale 35 Bs');
+    expect(store.runs[0].toolRounds).toBe(SELECTION_ROUND);
+  });
+
+  it('en la ronda de redacción NO se ofrece ninguna herramienta', async () => {
+    // El cliente ya acotó la pregunta. Esta ronda solo redacta sobre hechos ya
+    // obtenidos: dejarle mandar el menú aquí sería deshacer la decisión.
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('get_menu_items'), FINAL('sale 35 Bs')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model, actions: acciones.all }));
+
+    expect(toolsOffered[1]).toEqual([]);
+    expect(model.options[1]).toMatchObject({ toolChoice: 'none' });
+  });
+
+  it('y aunque el proveedor devolviera una llamada, no se ejecuta nada', async () => {
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([
+      selects('get_menu_items'),
+      {
+        ok: true,
+        text: 'sale 35 Bs',
+        model: 'gpt-fake',
+        toolCalls: [{ callId: 'c9', name: 'send_menu', arguments: '{}' }],
+      },
+    ]);
+    const send = fakeSend();
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, tools: [enviar.tool, menu.tool] }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
-    expect(result).toMatchObject({ result: 'completed_silent' });
-    expect(store.runs[0]).toMatchObject({ status: 'completed', toolRounds: 2 });
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(acciones.sendMenu.calls).toEqual([]);
+    expect(send.calls[0].text).toBe('sale 35 Bs');
   });
 
-  it('sin tools, un texto vacío sigue siendo exactamente lo que era', async () => {
+  it('consultar el menú y callarse SIGUE siendo un fallo', async () => {
+    // Leer una tabla no le enseña nada al cliente: si el modelo se calla, el
+    // cliente se queda esperando. Aquí el error es la respuesta correcta.
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('get_menu_items'), SIN_TEXTO]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
+    );
+
+    expect(result).toMatchObject({ result: 'failed', error: 'model.empty_response' });
+    expect(send.calls).toEqual([]);
+  });
+});
+
+describe('run — answer_directly: hablar deja de ser el hueco por el que se cae el turno', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  it('E · se elige, no se ejecuta nada, y la segunda ronda escribe el texto', async () => {
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([
+      selects('answer_directly'),
+      FINAL('atendemos hasta las 22'),
+    ]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'hasta qué hora atienden?' }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(send.calls[0].text).toBe('atendemos hasta las 22');
+    // Nada se ejecutó: no hay efecto, no hay datos.
+    expect(acciones.sendMenu.calls).toEqual([]);
+    expect(acciones.getItems.calls).toEqual([]);
+    // Y no viaja ningún rastro de la acción vacía a la redacción: no hay
+    // resultado que llevar, y meterlo solo le daría al modelo algo de lo que
+    // hablar.
+    expect(toolItems(model.calls[1])).toEqual([]);
+    expect(toolsOffered[1]).toEqual([]);
+  });
+
+  it('la decisión queda contada: NUNCA tool_rounds = 0', async () => {
+    // Era exactamente lo que no se podía distinguir: "decidió contestar
+    // hablando" y "se olvidó de decidir" se veían igual en la base.
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('answer_directly'), FINAL('hola!')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model, actions: acciones.all }));
+
+    expect(store.runs[0]).toMatchObject({ status: 'completed', toolRounds: SELECTION_ROUND });
+  });
+});
+
+// ── La ventana de la DECISIÓN no es la de la REDACCIÓN ──────────────────────
+
+/**
+ * Historial contaminado, tal como está en producción.
+ *
+ * Cuatro salientes de IA con el copy del CTA y sus automatismos: es lo que la
+ * base tiene de verdad desde el 16-08-2026, y no se limpia — son historia real.
+ * Lo que cambia es qué se le enseña al modelo en cada ronda.
+ */
+function seedHistorialContaminado(): void {
+  let t = 0;
+  const ts = () => `2026-08-15T1${t++}:00:00.000Z`;
+  for (const pregunta of ['q tienen?', 'y de tomar?', 'que hamburguesas hay', 'opciones?']) {
+    store.history.push({
+      actor: 'customer',
+      role: 'user',
+      content: pregunta,
+      messageTimestamp: ts(),
+    });
+    store.history.push({
+      actor: 'automation',
+      role: 'assistant',
+      content: 'Mirá nuestro menú 🍔',
+      messageTimestamp: ts(),
+      automationAction: 'send_menu',
+    });
+    store.history.push({
+      actor: 'ai',
+      role: 'assistant',
+      content: CTA_FALSO,
+      messageTimestamp: ts(),
+    });
+  }
+}
+
+describe('run — la ventana de la decisión no arrastra la prosa que se puede imitar', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  it('K · de los cuatro CTA previos, la decisión ve UNO — y hay que decirlo', async () => {
+    // La repetición es lo que desaparece: tres de cuatro se neutralizan. El
+    // último sobrevive porque es el antecedente, y la regla de antecedente es
+    // posicional — no puede saber que esa frase concreta es la peligrosa sin
+    // buscarla, que es exactamente lo que no vamos a hacer.
+    //
+    // Es un LÍMITE REAL, no un caso teórico: hoy quedan cuatro así en
+    // producción. Deja de crecer —un send_menu confirmado ya no escribe ninguna
+    // frase— pero las que existen siguen ahí. Se mide con el eval contra el
+    // modelo real; aquí solo se deja constancia honesta de qué llega.
+    store.seedConversation();
+    seedHistorialContaminado();
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
+
+    await runAgentTurn(
+      inbound({ content: 'Que opciones tiene ?' }),
+      deps({ model: model.model, actions: acciones.all }),
+    );
+
+    const decision = chatItems(model.calls[0]);
+    expect(decision.filter((m) => m.content.includes('Te paso el menú'))).toEqual([
+      { role: 'assistant', content: CTA_FALSO },
+    ]);
+    // El copy del automatismo sí desaparece del todo: ese nunca es antecedente.
+    expect(decision.filter((m) => m.content.includes('Mirá nuestro menú'))).toEqual([]);
+  });
+
+  it('K · pero sí ve lo que preguntó el cliente y lo que hizo el sistema', async () => {
+    // Quitar la prosa no puede costar la conversación: se conserva quién habló,
+    // en qué orden y qué hizo el sistema por su cuenta.
+    store.seedConversation();
+    seedHistorialContaminado();
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
+
+    await runAgentTurn(
+      inbound({ content: 'Que opciones tiene ?' }),
+      deps({ model: model.model, actions: acciones.all }),
+    );
+
+    const decision = chatItems(model.calls[0]);
+    expect(decision).toContainEqual({ role: 'user', content: 'y de tomar?' });
+    expect(decision).toContainEqual({
+      role: 'system',
+      content: 'Evento del canal: el sistema envió un menú interactivo al cliente.',
+    });
+    expect(decision).toContainEqual({
+      role: 'system',
+      content: 'Evento del canal: el asistente respondió al cliente.',
+    });
+  });
+
+  it('K · el entrante actual va SIEMPRE, y va el último', async () => {
+    // La decisión es sobre ESTE mensaje. No puede depender de que la ventana de
+    // historial haya llegado a incluirlo.
+    store.seedConversation();
+    seedHistorialContaminado();
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
+
+    await runAgentTurn(
+      inbound({ content: 'Que opciones tiene ?' }),
+      deps({ model: model.model, actions: acciones.all }),
+    );
+
+    const decision = chatItems(model.calls[0]);
+    expect(decision[decision.length - 1]).toEqual({
+      role: 'user',
+      content: 'Que opciones tiene ?',
+    });
+    expect(decision[0]).toEqual({ role: 'system', content: 'eres el asistente de La Fija' });
+  });
+
+  it('la REDACCIÓN sí recibe la prosa: ahí es donde sirve', async () => {
+    // No es que la prosa sobre siempre. Para redactar da continuidad y tono, y
+    // resuelve las referencias que la decisión no necesitaba.
+    store.seedConversation();
+    seedHistorialContaminado();
+    const acciones = laFija();
+    const model = scriptedModel([selects('get_menu_items'), FINAL('sale 35 Bs')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model, actions: acciones.all }));
+
+    const redaccion = chatItems(model.calls[1]);
+    expect(redaccion.filter((m) => m.content === CTA_FALSO).length).toBeGreaterThan(0);
+  });
+});
+
+// ── SEMÁNTICA DE MENÚ: evals, no reglas de palabras ─────────────────────────
+
+/**
+ * Los ejemplos congelados en 6D.2F.5B.1 §8.
+ *
+ * ── Qué prueban estas pruebas, y qué NO ─────────────────────────────────────
+ *
+ * NO prueban que el modelo acierte. Eso lo deciden las descripciones de las
+ * acciones y el prompt, y ningún test unitario puede afirmarlo sin llamar al
+ * modelo de verdad — hacerlo con un doble sería fingir comprensión semántica.
+ *
+ * Lo que SÍ prueban es lo que está bajo nuestro control, que es donde estaba el
+ * fallo:
+ *
+ *   · que el entrante llega ÍNTEGRO a la ronda de decisión, escrito como lo
+ *     escribió el cliente — con faltas, sin tildes, a medias;
+ *   · que ninguna parte del camino mira las palabras para decidir;
+ *   · y que la consecuencia de cada decisión es la correcta de punta a punta.
+ *
+ * Por eso la tabla es una lista de ejemplos y no una lista de patrones: el día
+ * que se evalúe contra el modelo real, esta misma tabla es el eval.
+ */
+const SEMANTICA_MENU: readonly { inbound: string; accion: string }[] = [
+  // BROAD BROWSE → send_menu. Incluye, literal, el mensaje que falló.
+  { inbound: 'qué opciones tienen?', accion: 'send_menu' },
+  { inbound: 'Que opciones tiene ?', accion: 'send_menu' },
+  { inbound: 'qué hamburguesas tienen?', accion: 'send_menu' },
+  { inbound: 'quiero ver qué tienen', accion: 'send_menu' },
+  { inbound: 'qué hay para comer?', accion: 'send_menu' },
+  // L · slang, faltas y sin tildes. La misma intención, escrita como se escribe.
+  { inbound: 'ke tienen d tomar', accion: 'send_menu' },
+  { inbound: 'q hay pa comer xfa', accion: 'send_menu' },
+  // FACTUAL CONCRETO, acotado POR EL CLIENTE → get_menu_items.
+  { inbound: 'cuánto cuesta la Doble o Nada?', accion: 'get_menu_items' },
+  { inbound: 'tienen la Hat Trick?', accion: 'get_menu_items' },
+  // GENERAL → answer_directly.
+  { inbound: 'hasta qué hora atienden?', accion: 'answer_directly' },
+  { inbound: 'quién eres?', accion: 'answer_directly' },
+];
+
+describe('run — semántica de menú: la consecuencia de cada decisión', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  for (const caso of SEMANTICA_MENU) {
+    it(`${caso.accion} ← "${caso.inbound}"`, async () => {
+      store = new FakeStore();
+      store.seedConversation();
+      const acciones = laFija();
+      const model = scriptedModel([selects(caso.accion), FINAL('respuesta')]);
+      const send = fakeSend();
+
+      const result = await runAgentTurn(
+        inbound({ content: caso.inbound }),
+        deps({ model: model.model, send: send.send, actions: acciones.all }),
+      );
+
+      // El entrante llega tal cual a la decisión, sin normalizar ni interpretar.
+      const decision = chatItems(model.calls[0]);
+      expect(decision[decision.length - 1]).toEqual({ role: 'user', content: caso.inbound });
+
+      if (caso.accion === 'send_menu') {
+        // Menú de verdad, y ni una frase de IA que pueda afirmarlo de mentira.
+        expect(result).toMatchObject({ result: 'completed_silent' });
+        expect(acciones.sendMenu.calls).toHaveLength(1);
+        expect(send.calls).toEqual([]);
+        expect(store.messages.filter((m) => m.actor === 'ai')).toEqual([]);
+      } else if (caso.accion === 'get_menu_items') {
+        expect(result).toMatchObject({ result: 'replied' });
+        expect(acciones.getItems.calls).toHaveLength(1);
+        expect(acciones.sendMenu.calls).toEqual([]);
+        expect(send.calls).toHaveLength(1);
+      } else {
+        expect(result).toMatchObject({ result: 'replied' });
+        expect(acciones.sendMenu.calls).toEqual([]);
+        expect(acciones.getItems.calls).toEqual([]);
+        expect(send.calls).toHaveLength(1);
+      }
+
+      // En los tres casos: la decisión quedó contada.
+      expect(store.runs[0].toolRounds).toBe(SELECTION_ROUND);
+    });
+  }
+});
+
+// ── El invariante nuevo ─────────────────────────────────────────────────────
+
+describe('run — invariante 5B.1: no se vuelve al turno sin decisión', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  it('O · con acciones cableadas, ningún texto sale de un turno sin decisión', async () => {
+    // La firma del fallo era exactamente esta pareja: `tool_rounds = 0` y una
+    // frase libre en el WhatsApp del cliente. Se recorren todos los desenlaces
+    // que el modelo puede provocar y se comprueba que la pareja no aparece.
+    const guiones: readonly { nombre: string; script: AgentModelResult[] }[] = [
+      { nombre: 'sin decisión', script: [{ ok: true, text: CTA_FALSO, model: 'gpt-fake' }] },
+      {
+        nombre: 'varias decisiones',
+        script: [
+          {
+            ok: true,
+            text: '',
+            model: 'gpt-fake',
+            toolCalls: [
+              { callId: 'a', name: 'send_menu', arguments: '{}' },
+              { callId: 'b', name: 'answer_directly', arguments: '{}' },
+            ],
+          },
+        ],
+      },
+      { nombre: 'acción inventada', script: [selects('create_order'), FINAL('hecho')] },
+      { nombre: 'send_menu', script: [selects('send_menu')] },
+      { nombre: 'get_menu_items', script: [selects('get_menu_items'), FINAL('35 Bs')] },
+      { nombre: 'answer_directly', script: [selects('answer_directly'), FINAL('hola')] },
+    ];
+
+    for (const guion of guiones) {
+      store = new FakeStore();
+      store.seedConversation();
+      const acciones = laFija();
+      const send = fakeSend();
+
+      await runAgentTurn(
+        inbound(),
+        deps({ model: scriptedModel(guion.script).model, send: send.send, actions: acciones.all }),
+      );
+
+      const run = store.runs[0];
+      const hubaTexto = send.calls.length > 0;
+      expect(
+        !(hubaTexto && run.toolRounds === 0),
+        `${guion.nombre}: texto libre sin ninguna decisión detrás`,
+      ).toBe(true);
+      // Y más fuerte: si el modelo llegó a responder, hubo ronda de decisión.
+      expect(run.toolRounds, guion.nombre).toBe(SELECTION_ROUND);
+    }
+  });
+
+  it('sin acciones cableadas el turno es el de siempre: una llamada, solo texto', async () => {
+    // El interruptor de apagado sigue siendo el mismo y sigue intacto.
+    store.seedConversation();
+    const model = scriptedModel([FINAL('estamos abiertos hasta las 10')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(inbound(), deps({ model: model.model, send: send.send }));
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(send.calls[0].text).toBe('estamos abiertos hasta las 10');
+    expect(model.steps()).toBe(1);
+    expect(toolsOffered[0]).toEqual([]);
+    expect(model.options[0].toolChoice).toBeUndefined();
+    expect(store.runs[0].toolRounds).toBe(0);
+  });
+
+  it('sin acciones, un texto vacío sigue siendo exactamente lo que era', async () => {
     store.seedConversation();
     const model = scriptedModel([SIN_TEXTO]);
     const send = fakeSend();
@@ -1543,27 +1938,6 @@ describe('run — silencio tras efecto confirmado', () => {
 });
 
 // ── 6D.2F.5C.1: barrera PRE-SEND ────────────────────────────────────────────
-
-/**
- * Tool que DECLARA que produce un efecto visible.
- *
- * La declaración es estática y va en la herramienta, no en el core: así el core
- * sabe que tiene que comprobar la pausa ANTES de ejecutarla sin conocer su
- * nombre. Un `if (name === 'send_menu')` dentro del núcleo ataría el agente a
- * este negocio y la siguiente herramienta con efecto se olvidaría de la barrera.
- */
-function effectfulTool(name: string, result: unknown = { sent: true }) {
-  const calls: AgentToolContext[] = [];
-  const tool: AgentTool = {
-    definition: { name, description: `tool ${name}`, parameters: NO_ARGUMENTS },
-    producesUserVisibleEffect: true,
-    async execute(context) {
-      calls.push(context);
-      return { result, userVisibleEffectConfirmed: true };
-    },
-  };
-  return { tool, calls };
-}
 
 /**
  * Modelo que, mientras "piensa", provoca que una persona tome la conversación.
@@ -1591,6 +1965,10 @@ function modelThatTriggersTakeover(script: readonly AgentModelResult[]) {
 }
 
 describe('run — un trabajo aceptado no da permiso permanente para hablar', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
   it('L · si aparece la pausa mientras el modelo piensa, NO se envía el texto', async () => {
     store.seedConversation();
     const model = modelThatTriggersTakeover([FINAL('claro que si')]);
@@ -1633,20 +2011,20 @@ describe('run — un trabajo aceptado no da permiso permanente para hablar', () 
     expect(store.messages.filter((m) => m.actor === 'ai')).toHaveLength(0);
   });
 
-  it('M · si aparece la pausa antes de send_menu, el CTA NO se ejecuta', async () => {
+  it('M · si aparece la pausa entre la decisión y el CTA, el menú NO se envía', async () => {
     store.seedConversation();
-    const enviar = effectfulTool('send_menu');
-    const model = modelThatTriggersTakeover([wantsTool('send_menu'), FINAL('ahi va')]);
+    const acciones = laFija();
+    const model = modelThatTriggersTakeover([selects('send_menu')]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
-    // La herramienta ni siquiera se ejecuta: comprobar la pausa DESPUÉS de
-    // mandar el menú no serviría de nada.
-    expect(enviar.calls).toEqual([]);
+    // La acción ni siquiera se ejecuta: comprobar la pausa DESPUÉS de mandar el
+    // menú no serviría de nada.
+    expect(acciones.sendMenu.calls).toEqual([]);
     expect(send.calls).toEqual([]);
     expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
     expect(store.runs[0]).toMatchObject({
@@ -1655,35 +2033,41 @@ describe('run — un trabajo aceptado no da permiso permanente para hablar', () 
     });
   });
 
-  it('M · una tool que SOLO lee no dispara la barrera: no hay nada que suprimir', async () => {
+  it('M · una acción que SOLO lee no dispara la barrera: no hay nada que suprimir', async () => {
     store.seedConversation();
-    const consultar = fakeTool('get_menu_items', { items: [] });
-    const model = modelThatTriggersTakeover([wantsTool('get_menu_items'), FINAL('sale 35')]);
+    const acciones = laFija();
+    const model = modelThatTriggersTakeover([selects('get_menu_items'), FINAL('sale 35')]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, tools: [consultar.tool] }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
     // Leer una tabla no le enseña nada al cliente, así que la consulta corre.
-    expect(consultar.calls).toHaveLength(1);
+    expect(acciones.getItems.calls).toHaveLength(1);
     // Pero el texto final sí se retiene: ahí es donde estaba el efecto.
     expect(send.calls).toEqual([]);
     expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
   });
 
   it('M · si el efecto YA salió, el run cierra `completed`: decir skipped sería mentir', async () => {
+    // Una acción con efecto visible cuyo efecto NO cierra el turno: sale algo
+    // que el cliente ve Y además hace falta una frase. La pausa llega en medio.
     store.seedConversation();
-    const enviar = effectfulTool('send_menu');
-    // La pausa llega en la SEGUNDA llamada: el CTA ya está en el teléfono.
-    const scripted = scriptedModel([wantsTool('send_menu'), FINAL('ahi lo tenes')]);
+    const conEfecto = fakeAction('send_qr', {
+      result: { sent: true },
+      confirmed: true,
+      producesUserVisibleEffect: true,
+    });
+    const scripted = scriptedModel([selects('send_qr'), FINAL('ahi lo tenes')]);
     let vueltas = 0;
     const model: AgentModel = {
       model: 'gpt-fake',
       async complete(messages, options) {
         const result = await scripted.model.complete(messages, options);
         vueltas += 1;
+        // La pausa aparece DESPUÉS de ejecutar: el efecto ya está en el teléfono.
         if (vueltas === 2) store.conversations[0].state = 'paused';
         return result;
       },
@@ -1692,10 +2076,10 @@ describe('run — un trabajo aceptado no da permiso permanente para hablar', () 
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model, send: send.send, tools: [enviar.tool] }),
+      deps({ model, send: send.send, actions: [conEfecto.tool] }),
     );
 
-    expect(enviar.calls).toHaveLength(1);
+    expect(conEfecto.calls).toHaveLength(1);
     // No sale el texto final, pero el turno SÍ le dio algo al cliente.
     expect(send.calls).toEqual([]);
     expect(result).toMatchObject({ result: 'completed_silent' });
@@ -1704,16 +2088,16 @@ describe('run — un trabajo aceptado no da permiso permanente para hablar', () 
 
   it('sin pausa, la barrera no cambia nada: el turno normal sigue enviando', async () => {
     store.seedConversation();
-    const enviar = effectfulTool('send_menu');
-    const model = scriptedModel([wantsTool('send_menu'), FINAL('ahi va')]);
+    const acciones = laFija();
+    const model = scriptedModel([selects('get_menu_items'), FINAL('ahi va')]);
     const send = fakeSend();
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
     );
 
-    expect(enviar.calls).toHaveLength(1);
+    expect(acciones.getItems.calls).toHaveLength(1);
     expect(send.calls).toHaveLength(1);
     expect(result).toMatchObject({ result: 'replied' });
   });

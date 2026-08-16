@@ -209,6 +209,23 @@ export function createOpenAiModel(cfg: OpenAiAdapterConfig): AgentModel {
       // parameters}`, sin el envoltorio `function: {...}` de Chat Completions.
       // `strict` obliga al modelo a respetar el schema en vez de improvisar
       // argumentos que luego habría que rechazar.
+      //
+      // ── Por qué la política viaja SOLO si hay herramientas ──────────────────
+      //
+      // `tool_choice` y `parallel_tool_calls` describen QUÉ hacer con las
+      // herramientas declaradas. Sin ninguna declarada no describen nada, así
+      // que no se mandan: es la petición mínima que produce el comportamiento
+      // pedido.
+      //
+      // NO es que el proveedor los rechace. Se comprobó contra la Responses API
+      // real el 16-08-2026 (`evals/action-selection.eval.ts`, sonda): con
+      // `tool_choice: 'none'`, con `parallel_tool_calls: false` y con los dos a
+      // la vez, sin `tools`, devuelve 200 en los tres casos. Mandarlos sería
+      // igual de correcto; simplemente no aporta nada.
+      //
+      // No se pierde intención: sin herramientas, `none` es lo único que puede
+      // pasar. La ronda de redacción del core manda `tools: []` y `none`, y aquí
+      // se traduce a "no mandar herramientas", que produce exactamente lo mismo.
       if (options.tools && options.tools.length > 0) {
         body.tools = options.tools.map((tool) => ({
           type: 'function',
@@ -217,6 +234,10 @@ export function createOpenAiModel(cfg: OpenAiAdapterConfig): AgentModel {
           parameters: tool.parameters,
           strict: true,
         }));
+        if (options.toolChoice !== undefined) body.tool_choice = options.toolChoice;
+        if (options.parallelToolCalls !== undefined) {
+          body.parallel_tool_calls = options.parallelToolCalls;
+        }
       }
 
       try {

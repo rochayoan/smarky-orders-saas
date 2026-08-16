@@ -83,12 +83,35 @@ export type AgentModelResult =
   | { ok: true; text: string; model: string; toolCalls?: readonly AgentToolCall[] }
   | { ok: false; error: AgentModelError; status?: number };
 
+/**
+ * Política de selección de herramienta para UN paso (Fase 6D.2F.5B.1).
+ *
+ *   'auto'      el modelo decide si llama a alguna. Es el comportamiento por defecto.
+ *   'required'  DEBE llamar a una. Sin esto, "no llamar a ninguna" es un camino
+ *               silencioso: el modelo contesta en prosa y nadie se entera de que
+ *               nunca hubo una decisión.
+ *   'none'      no puede llamar a ninguna, aunque se le hayan declarado.
+ *
+ * Es vocabulario del PUERTO, no de OpenAI: el core expresa la intención y el
+ * adaptador la traduce al campo que entienda el proveedor de turno.
+ */
+export type AgentToolChoice = 'auto' | 'required' | 'none';
+
 export interface AgentModelOptions {
   /** Techo de tokens de la respuesta. WhatsApp premia lo breve. */
   maxOutputTokens?: number;
   timeoutMs?: number;
   /** Herramientas disponibles en este paso. Sin ellas, el modelo solo escribe. */
   tools?: readonly AgentToolDefinition[];
+  /** Obligatoriedad de la llamada en este paso. Ausente = criterio del proveedor. */
+  toolChoice?: AgentToolChoice;
+  /**
+   * ¿Puede pedir VARIAS herramientas de una vez? Ausente = criterio del proveedor.
+   *
+   * `false` no es una optimización: una ronda cuyo contrato es "exactamente una
+   * decisión" no debería tener que rechazar a posteriori un lote de tres.
+   */
+  parallelToolCalls?: boolean;
 }
 
 export interface AgentModel {
