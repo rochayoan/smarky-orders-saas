@@ -86,6 +86,31 @@ no queda nada que validar más allá de "vino vacío".
 | `get_menu_items` | nombre, precio y categoría de los productos activos | lee `menu_items`, la misma fuente que el resto del sistema |
 | `send_menu` | envía el CTA del menú | delega en `dispatchMenu`; el `reason` lo pone el backend |
 
+### Cuál se usa para qué
+
+| El cliente… | Herramienta |
+|---|---|
+| quiere **ver** lo que hay ("qué tienen?", "qué hamburguesas hay?") | `send_menu` |
+| pregunta un **dato concreto** ("cuánto cuesta La Fija?", "tienen gaseosa de dos litros?") | `get_menu_items` |
+
+Reescribir el catálogo entero en un chat es peor experiencia que el CTA, que ya
+existe y se ve mucho mejor — y encima gasta tokens en repetir algo que el
+cliente puede abrir de un toque. Las dos juntas en el mismo turno son ruido:
+CTA **o** dato, no ambos, salvo que el cliente pidiera las dos cosas.
+
+La regla es **semántica y vive en el prompt y en las descripciones de las
+tools**, no en una lista de frases: sale de qué necesita el cliente, no de qué
+palabras usó. Nada de esto toca `menu-intent.ts` ni añade keywords.
+
+Es un ajuste posterior al primer smoke de producción, así que queda dicho: la
+pregunta `"q hamburguesas tienen?"` se resolvió entonces con `get_menu_items` y
+eso demostró la infraestructura, pero con esta política **debería preferir
+`send_menu`**. La validación semántica va contra el modelo real, no con un fake.
+
+El grounding no se afloja: si el agente afirma un precio o un producto, tiene
+que haberlo consultado. Recomendaciones subjetivas, ingredientes, dieta y
+alérgenos siguen exactamente igual de prohibidos.
+
 Lo que el modelo ve de cada producto es **más pobre** que la fila de base: sin
 `id`, sin `code`, sin `is_active`, sin `sort_order`, sin timestamps. Y el
 resultado incluye una nota explícita de que **no hay ingredientes ni alérgenos**

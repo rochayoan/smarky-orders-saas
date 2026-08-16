@@ -124,6 +124,16 @@ describe('get_menu_items — datos reales y mínimos', () => {
     expect(executed.output).not.toContain('connection refused');
   });
 
+  it('su descripción manda las preguntas amplias a send_menu', () => {
+    // La descripción de la tool viaja al modelo en CADA turno, igual que el
+    // prompt: si aquí siguiera diciendo "úsala siempre que pregunten qué hay",
+    // la política de UX nueva pelearía contra su propia herramienta.
+    const tool = createGetMenuItemsTool({ listForModel: async () => ITEMS });
+
+    expect(tool.definition.description).toMatch(/pregunta CONCRETA/);
+    expect(tool.definition.description).toMatch(/usa send_menu en vez de enumerárselas/);
+  });
+
   it('el catálogo vacío se entrega vacío, sin rellenar con nada', async () => {
     const tool = createGetMenuItemsTool({ listForModel: async () => [] });
 
@@ -233,6 +243,13 @@ describe('send_menu — delega, nunca reimplementa', () => {
         status: caso.status,
       });
     }
+  });
+
+  it('su descripción dice que explorar se resuelve con el CTA', () => {
+    const tool = createSendMenuTool(fakeDispatcher({ result: 'blocked_recent', deliveryId: 'd' }).port);
+
+    expect(tool.definition.description).toMatch(/VER o EXPLORAR/);
+    expect(tool.definition.description).toMatch(/mejor que enumerar el catálogo/);
   });
 
   it('el cooldown se ve desde la tool: blocked_recent NO es un envío', async () => {

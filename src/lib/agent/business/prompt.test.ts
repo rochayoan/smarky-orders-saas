@@ -95,6 +95,54 @@ describe('prompt — hechos con respaldo', () => {
   });
 });
 
+describe('prompt — explorar vs. preguntar un dato', () => {
+  /**
+   * Lo que se prueba aquí es que la REGLA viaja en el prompt, no que el modelo
+   * la obedezca: eso solo lo puede demostrar el modelo real. Un fake model
+   * contestaría lo que el test le dictara.
+   */
+  it('separa las dos herramientas por lo que el cliente necesita', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Cuál de las dos herramientas usar/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Si el cliente quiere VER lo que hay/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Si el cliente pregunta un DATO CONCRETO/);
+  });
+
+  it('una pregunta amplia se contesta con el menú, no reescribiéndolo', () => {
+    // El CTA es una experiencia visual mejor que un muro de texto en WhatsApp,
+    // y además no gasta tokens en repetir lo que ya existe.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/se ve muchísimo mejor en el botón/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no lo enumeres: mándalo/);
+  });
+
+  it('la regla es semántica: no depende de las palabras que use el cliente', () => {
+    // Si esto se leyera como una lista de frases, acabaríamos con el zoo de
+    // keywords que toda la fase evita.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /qué necesita el cliente, no las\s+palabras que usó/,
+    );
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/con faltas o a medias/);
+  });
+
+  it('prohíbe el turno que manda el CTA y encima lista todo', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No hagas las dos a la vez/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no lo enumeres además en\s+texto/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no mandes el menú entero en vez de\s+contestarlo/);
+  });
+
+  it('tras el CTA, una frase corta o ninguna — nunca el menú otra vez', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/una\s+frase corta basta si aporta algo/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/quedarte callado también vale/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/repetir el contenido del\s+menú/);
+  });
+
+  it('el dato concreto sigue exigiendo la herramienta: el grounding no se afloja', () => {
+    // El ajuste es de UX. Si el agente afirma un precio, sigue teniendo que
+    // haberlo consultado.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/usa get_menu_items y contesta ese dato/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No contestes de\s+memoria/);
+  });
+});
+
 describe('prompt — recomendaciones subjetivas', () => {
   it('nombra una por una las etiquetas que no puede repartir', () => {
     for (const etiqueta of [

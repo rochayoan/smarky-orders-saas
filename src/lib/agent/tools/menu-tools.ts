@@ -50,9 +50,11 @@ export function createGetMenuItemsTool(catalog: MenuCatalogPort): AgentTool {
     definition: {
       name: GET_MENU_ITEMS,
       description:
-        'Devuelve el menú real de La Fija: nombre, precio y categoría de cada ' +
-        'producto disponible. Úsala SIEMPRE que el cliente pregunte por ' +
-        'productos, precios o qué hay disponible. No respondas de memoria.',
+        'Consulta el menú real de La Fija: nombre, precio y categoría de cada ' +
+        'producto disponible. Úsala para responder una pregunta CONCRETA: ' +
+        'cuánto cuesta algo, si existe un producto, qué extras hay. No ' +
+        'respondas de memoria. Si lo que el cliente quiere es ver las opciones, ' +
+        'usa send_menu en vez de enumerárselas.',
       parameters: NO_ARGUMENTS,
     },
     async execute() {
@@ -123,8 +125,9 @@ export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
       name: SEND_MENU,
       description:
         'Envía al cliente el menú interactivo de La Fija por WhatsApp. Úsala ' +
-        'cuando el cliente pida ver el menú o cuando necesite elegir productos ' +
-        'para hacer un pedido.',
+        'cuando quiera VER o EXPLORAR lo que hay ("qué tienen?", "qué ' +
+        'hamburguesas hay?", "mostrame las opciones") o elegir productos para ' +
+        'pedir. Se ve mejor que enumerar el catálogo en texto.',
       parameters: NO_ARGUMENTS,
     },
     async execute(context: AgentToolContext): Promise<SendMenuToolResult> {
