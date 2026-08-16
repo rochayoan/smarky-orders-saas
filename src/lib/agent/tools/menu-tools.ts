@@ -57,7 +57,10 @@ export function createGetMenuItemsTool(catalog: MenuCatalogPort): AgentTool {
       description:
         'Consulta el menú real de La Fija: nombre, precio y categoría de cada ' +
         'producto disponible. Úsala SOLO para una pregunta PUNTUAL sobre uno o ' +
-        'dos productos concretos: cuánto cuesta algo, si existe tal producto. ' +
+        'dos productos concretos QUE EL CLIENTE HAYA NOMBRADO: cuánto cuesta ' +
+        'algo, si existe tal producto. Los productos los acota el cliente, no ' +
+        'tú: no conviertas una pregunta amplia en puntual eligiendo un par por ' +
+        'tu cuenta. ' +
         'NO la uses para responder qué hay, qué opciones existen ni qué ' +
         'contiene una categoría entera (hamburguesas, bebidas, extras): eso se ' +
         'responde con send_menu. Nunca respondas de memoria.',

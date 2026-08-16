@@ -135,6 +135,8 @@ describe('get_menu_items — datos reales y mínimos', () => {
     const { description } = tool.definition;
 
     expect(description).toMatch(/pregunta PUNTUAL sobre uno o \s*dos productos concretos/);
+    expect(description).toMatch(/QUE EL CLIENTE HAYA NOMBRADO/);
+    expect(description).toMatch(/no conviertas una pregunta amplia en puntual/);
     expect(description).toMatch(/NO la uses para responder qué hay/);
     expect(description).toMatch(/categoría entera \(hamburguesas, bebidas, extras\)/);
     expect(description).toMatch(/eso se \s*responde con send_menu/);

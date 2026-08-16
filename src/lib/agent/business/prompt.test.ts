@@ -146,6 +146,18 @@ describe('prompt — explorar vs. preguntar un dato', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/"qué extras hay" o "qué bebidas tienen"/);
   });
 
+  it('el modelo no puede volver puntual una pregunta amplia eligiendo él', () => {
+    // El hueco que dejaba "cuenta cuántos productos nombrarías": el modelo
+    // decide cuántos nombra, así que podría contestar "qué hamburguesas
+    // tienen?" mencionando dos y declararla puntual. Quien acota es el
+    // cliente, no él.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Los productos los acota el CLIENTE, no/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /sigue siendo el menú aunque solo pensaras nombrar dos/,
+    );
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Si el\s+cliente no dijo cuáles, no los eliges tú/);
+  });
+
   it('la decisión sigue siendo semántica, no una lista de frases', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
       /cuántos productos tendría que nombrar la respuesta, no las/,
