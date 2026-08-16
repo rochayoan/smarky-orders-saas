@@ -21,9 +21,28 @@ export const CONTEXT_WINDOW_HOURS = 24;
 export const CONTEXT_MAX_MESSAGES = 24;
 
 /**
+ * Acciones de automatismo que el contexto sabe nombrar.
+ *
+ * Es una LISTA BLANCA, no un espejo de `metadata`, y es FAIL-CLOSED: lo que no
+ * esté aquí no llega al modelo. Describir en genérico algo que no sabemos
+ * interpretar sería inventar, y un automatismo futuro no debería aparecer en la
+ * conversación hasta que alguien decida cómo se cuenta.
+ */
+export type AutomationAction = 'send_menu';
+
+const AUTOMATION_ACTIONS: readonly AutomationAction[] = ['send_menu'];
+
+/** ¿Es una acción conocida? Todo lo demás cae al evento genérico. */
+export function toAutomationAction(raw: unknown): AutomationAction | null {
+  return typeof raw === 'string' && (AUTOMATION_ACTIONS as readonly string[]).includes(raw)
+    ? (raw as AutomationAction)
+    : null;
+}
+
+/**
  * Mensaje tal como lo devuelve el repositorio para construir contexto. Es un
  * subconjunto DELIBERADO de `agent_messages`: aquí no hay identificadores del
- * proveedor ni metadata.
+ * proveedor ni metadata cruda.
  */
 export interface ContextMessage {
   /**
@@ -36,18 +55,57 @@ export interface ContextMessage {
   role: AgentMessageRole;
   content: string | null;
   messageTimestamp: string;
+  /**
+   * Solo para `actor='automation'`: QUÉ hizo el sistema, ya reducido a la lista
+   * blanca. El repositorio lo deriva de `metadata.action` y **nunca** entrega
+   * la metadata entera. `null` = automatismo desconocido o sin acción.
+   */
+  automationAction?: AutomationAction | null;
 }
 
 /**
- * Proyección al modelo: `customer` habla como `user`, y todo lo saliente
- * (ai, human, automation) como `assistant`.
+ * Proyección al modelo: `customer` habla como `user`, y lo que dijeron la IA o
+ * una persona (`ai`, `human`) como `assistant`.
  *
- * Es una pérdida DELIBERADA de información en esta fase: el modelo no necesita
- * saber quién de los tres escribió, solo que ya se dijo. Cuando haga falta
- * distinguirlo, el dato sigue estando en `actor` y en la base.
+ * `automation` NO está aquí: no lo dijo nadie, lo hizo el sistema, y se proyecta
+ * aparte (ver `automationEventLine`).
+ *
+ * Que `human` siga entrando como `assistant` es deliberado: es lo que evita que
+ * el agente repita lo que una persona ya contestó.
  */
 export function actorToModelRole(actor: AgentMessageActor): AgentMessageRole {
   return actor === 'customer' ? 'user' : 'assistant';
+}
+
+/**
+ * Lo que el modelo lee cuando el sistema hizo algo por su cuenta.
+ * `null` = no hay nada que contarle y la fila se omite del contexto.
+ *
+ * ── Por qué el texto literal del automatismo NO puede llegar al modelo ───────
+ *
+ * `agent_messages` guarda el cuerpo REAL del mensaje interactivo, y hace bien:
+ * es un mensaje que el cliente vio. Pero proyectarlo como si fuera una frase
+ * del asistente le pone delante al modelo el copy exacto del CTA, listo para
+ * copiar. Eso ocurrió en producción el 16-08-2026: ante "Que opciones tienen?"
+ * el turno terminó SIN llamar a `send_menu` y con un texto que reproducía el
+ * mensaje del menú — mismo copy, mismo emoji, sin botón. Un CTA falso.
+ *
+ * ── Y por qué es un HECHO, no una instrucción ───────────────────────────────
+ *
+ * La línea dice qué pasó y se calla lo demás. Nada de "no hace falta repetirlo"
+ * ni "ya fue atendido": eso sería un cooldown escrito en prosa, justo después
+ * de haber quitado el de verdad. Un mensaje NUEVO del cliente puede necesitar
+ * el menú otra vez, y esa decisión es del turno actual — no de una frase que
+ * arrastramos del pasado.
+ *
+ * No lleva URL, ni token, ni WAMID, ni id de entrega, ni metadata cruda: se
+ * construye aquí a partir de una acción de la lista blanca, no se copia de
+ * ningún sitio.
+ */
+export function automationEventLine(action: AutomationAction | null | undefined): string | null {
+  return action === 'send_menu'
+    ? 'Evento del canal: el sistema envió un menú interactivo al cliente.'
+    : null;
 }
 
 export interface WorkingContextOptions {
@@ -64,12 +122,25 @@ export interface WorkingContextOptions {
  * - Se queda con los ÚLTIMOS `maxMessages`, no con los primeros: lo reciente es
  *   lo que da sentido al turno actual.
  *
- * El rol que ve el modelo se PROYECTA desde `actor` (ver `actorToModelRole`),
- * no se copia de `role`. Ambos coinciden hoy, pero la proyección deja explícito
- * que los tres actores salientes colapsan en `assistant` y que esa pérdida es
- * una decisión, no un descuido. Un mensaje escrito a mano desde WhatsApp
- * Business App llega así como `assistant`, que es justo lo que el modelo
- * necesita para no repetir lo que ya dijo una persona.
+ * ── Dos proyecciones distintas, y por qué ───────────────────────────────────
+ *
+ * Lo que alguien DIJO (`customer`, `ai`, `human`) viaja con su texto real: el
+ * rol se proyecta desde `actor` y los dos salientes colapsan en `assistant`.
+ * Un mensaje escrito a mano desde WhatsApp Business App llega así, que es justo
+ * lo que el modelo necesita para no repetir lo que ya contestó una persona.
+ *
+ * Lo que el sistema HIZO (`automation`) no viaja con su texto. Se sustituye por
+ * una línea de evento construida aquí, con rol `system`, porque no lo escribió
+ * el asistente y ponerlo en su voz es lo que invita a imitarlo. El contenido
+ * real de la fila ni se lee. Si la acción no está en la lista blanca, la fila
+ * NO entra: fail-closed.
+ *
+ * El recorte se aplica DESPUÉS de proyectar, sobre lo que de verdad va a viajar.
+ * Contar antes dejaría fuera mensajes reales para hacer sitio a filas que luego
+ * se descartan.
+ *
+ * La base NO cambia: `agent_messages` sigue guardando el mensaje tal como lo
+ * vio el cliente. Historial ≠ contexto, y esta es la diferencia.
  */
 export function buildWorkingContext(
   messages: readonly ContextMessage[],
@@ -78,14 +149,23 @@ export function buildWorkingContext(
   const max = options.maxMessages ?? CONTEXT_MAX_MESSAGES;
   if (max <= 0) return [];
 
-  const usable = messages.filter(
-    (m): m is ContextMessage & { content: string } =>
-      typeof m.content === 'string' && m.content.trim() !== '',
-  );
+  const projected = messages
+    .map((m): AgentModelMessage | null => {
+      // Un automatismo entra por lo que HIZO, no por lo que decía: su contenido
+      // no se mira, así que tampoco se le exige tener texto.
+      if (m.actor === 'automation') {
+        const evento = automationEventLine(m.automationAction);
+        return evento === null ? null : { role: 'system', content: evento };
+      }
+      // Sin texto no hay nada que contar: un pin de GPS, un sticker o un audio
+      // se omiten, nunca se sustituyen por un marcador inventado.
+      return typeof m.content === 'string' && m.content.trim() !== ''
+        ? { role: actorToModelRole(m.actor), content: m.content }
+        : null;
+    })
+    .filter((m): m is AgentModelMessage => m !== null);
 
-  return usable
-    .slice(-max)
-    .map((m) => ({ role: actorToModelRole(m.actor), content: m.content }));
+  return projected.slice(-max);
 }
 
 /** Instante a partir del cual se lee historial, en ISO. */

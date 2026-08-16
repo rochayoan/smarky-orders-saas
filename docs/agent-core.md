@@ -214,6 +214,50 @@ herramientas fueron no cabe en la tabla, así que va al log estructurado
 (`agent_tools_used`) con los nombres y nada más — nunca argumentos ni
 resultados. Añadir una columna sería una migración, y esta fase no la necesita.
 
+## Historial ≠ contexto
+
+La base guarda el historial completo; el modelo recibe una ventana. Y esa
+ventana no es una copia: **lo que alguien dijo viaja con su texto; lo que el
+sistema hizo, no**.
+
+| Actor | Rol para el modelo | Contenido |
+|---|---|---|
+| `customer` | `user` | su texto real |
+| `ai` | `assistant` | su texto real |
+| `human` | `assistant` | su texto real — así el agente no repite lo que ya contestó una persona |
+| `automation` (acción conocida) | **`system`** | una **línea de evento**, nunca el contenido de la fila |
+| `automation` (acción desconocida) | — | **se omite** del contexto |
+
+La línea, literal y completa:
+
+> Evento del canal: el sistema envió un menú interactivo al cliente.
+
+Es **factual y nada más**. No dice "no hace falta repetirlo" ni "ya fue
+atendido": eso sería el cooldown otra vez, escrito en prosa, justo después de
+haberlo quitado. Un mensaje nuevo del cliente puede necesitar el menú otra vez,
+y eso lo decide el turno actual.
+
+`ContextMessage` no lleva metadata: el repositorio lee `metadata.action` y lo
+reduce en el sitio a una **lista blanca** (`toAutomationAction`, hoy solo
+`send_menu`). Lo que sale hacia el core es un valor de un conjunto cerrado, y es
+**fail-closed**: una acción que no esté en la lista **no llega al modelo**.
+Describir en genérico algo que no sabemos interpretar sería inventar, y un
+automatismo futuro no debería aparecer en la conversación hasta que alguien
+decida cómo se cuenta. La fila sigue en la base.
+
+El recorte de `maxMessages` se aplica **después** de proyectar: una fila
+descartada no le roba sitio a un mensaje real.
+
+**Por qué.** El 16-08-2026, ante `"Que opciones tienen?"`, el turno terminó sin
+llamar a `send_menu` y con un texto que reproducía el mensaje del menú: mismo
+copy, mismo emoji, sin botón. El copy estaba a mano porque la memoria del
+automatismo guarda el cuerpo real del CTA —correcto para la base— y el contexto
+lo proyectaba como si fuera una frase del asistente. Con el hecho, el agente no
+vuelve a ofrecer un menú ya enviado; sin el copy, no lo puede imitar.
+
+Esto corrige la **imitación**. No garantiza por sí solo que una pregunta amplia
+acabe en `send_menu`: eso es selección de herramienta y se mide aparte.
+
 ## Fail-closed
 
 Ninguna combinación parcial amplía el alcance:

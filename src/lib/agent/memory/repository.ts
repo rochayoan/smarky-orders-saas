@@ -1,6 +1,6 @@
 import 'server-only';
 import type { PostgrestError, SupabaseClient } from '@supabase/supabase-js';
-import type { ContextMessage } from '@/lib/agent/core/context';
+import { toAutomationAction, type ContextMessage } from '@/lib/agent/core/context';
 import type {
   AgentConversationRef,
   AgentPauseState,
@@ -296,13 +296,19 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
       sinceIso: string,
       limit: number,
     ): Promise<ContextMessage[]> {
-      // SELECT deliberadamente estrecho: sin metadata, sin provider ids, sin
-      // payload. La higiene del prompt se garantiza no leyendo, no filtrando.
+      // SELECT deliberadamente estrecho: sin provider ids y sin payload. La
+      // higiene del prompt se garantiza no leyendo, no filtrando.
+      //
+      // `metadata` se lee SOLO para saber qué acción ejecutó un automatismo, y
+      // no sale de esta función: se reduce inmediatamente a la lista blanca de
+      // `toAutomationAction`. Lo que viaja a `ContextMessage` es un valor de un
+      // conjunto cerrado, nunca el objeto.
+      //
       // El orden desc + limit usa `ix_agent_messages_recent`; se invierte en
       // memoria para entregar el contexto en orden cronológico.
       const { data, error } = await supabase
         .from('agent_messages')
-        .select('actor, role, content, message_timestamp')
+        .select('actor, role, content, message_timestamp, metadata')
         .eq('agent_conversation_id', agentConversationId)
         .gte('message_timestamp', sinceIso)
         .order('message_timestamp', { ascending: false })
@@ -314,12 +320,20 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
       // El orden desc + limit se queda con los MÁS RECIENTES; el reverse los
       // devuelve en orden cronológico, que es como debe leerlos el modelo.
       return (data ?? [])
-        .map((row) => ({
-          actor: row.actor as ContextMessage['actor'],
-          role: row.role as ContextMessage['role'],
-          content: (row.content as string | null) ?? null,
-          messageTimestamp: row.message_timestamp as string,
-        }))
+        .map((row) => {
+          const actor = row.actor as ContextMessage['actor'];
+          const metadata = row.metadata as Record<string, unknown> | null;
+          return {
+            actor,
+            role: row.role as ContextMessage['role'],
+            content: (row.content as string | null) ?? null,
+            messageTimestamp: row.message_timestamp as string,
+            // Solo los automatismos lo traen. Para el resto ni se mira: un
+            // mensaje de una persona no tiene "acción" que proyectar.
+            automationAction:
+              actor === 'automation' ? toAutomationAction(metadata?.action) : null,
+          };
+        })
         .reverse();
     },
 

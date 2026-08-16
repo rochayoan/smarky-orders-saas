@@ -145,6 +145,24 @@ customer → automation (menú enviado) → customer
 Sin esto veía dos mensajes del cliente seguidos, como si en medio no hubiera
 pasado nada, y podía ofrecer el menú que se acababa de enviar.
 
+### El copy no viaja al modelo
+
+La fila guarda el texto real; el **contexto del modelo, no**. `agent_messages`
+es la evidencia de lo que el cliente vio y no se toca, pero
+`buildWorkingContext` proyecta los `actor='automation'` como un **evento del
+sistema** (`role: 'system'`) construido a partir de una acción de lista blanca,
+nunca copiando el contenido de la fila.
+
+El motivo es un fallo real del 16-08-2026: ante `"Que opciones tienen?"` el
+turno terminó **sin llamar a `send_menu`** y con un texto que reproducía el
+mensaje del menú — mismo copy, mismo emoji, sin botón. El modelo tenía el copy
+delante porque el contexto se lo pasaba como si fuera una frase del asistente.
+
+La línea es **factual**: *"Evento del canal: el sistema envió un menú
+interactivo al cliente."* Y nada más — sin "no hace falta repetirlo", que sería
+reintroducir el cooldown en prosa. Si el cliente vuelve a pedirlo, se vuelve a
+mandar. Detalle en `docs/agent-core.md`.
+
 ## Token y URL
 
 No aparecen en `menu_send_deliveries`, ni en `agent_messages.metadata`, ni en

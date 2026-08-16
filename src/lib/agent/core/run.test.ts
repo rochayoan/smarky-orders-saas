@@ -574,6 +574,33 @@ describe('run — contexto enviado al modelo', () => {
     ]);
   });
 
+  it('el copy del CTA NO viaja al modelo, pero el hecho sí (6D.2F.5B)', async () => {
+    // El fallo de Production del 16-08-2026: el modelo tenía delante el texto
+    // exacto del menú —lo guarda la memoria del automatismo— y lo copió como si
+    // fuera suyo, sin llamar a send_menu. El cliente vio un CTA sin botón.
+    const CTA = '🍔 Mira nuestro menú, elige tus productos y arma tu pedido.';
+    store.seedConversation();
+    store.history = [
+      { actor: 'customer', role: 'user', content: 'q tienen?', messageTimestamp: '2026-08-15T11:58:00.000Z' },
+      {
+        actor: 'automation',
+        role: 'assistant',
+        content: CTA,
+        messageTimestamp: '2026-08-15T11:59:00.000Z',
+        automationAction: 'send_menu',
+      },
+    ];
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    await runAgentTurn(inbound(), deps({ model: model.model }));
+
+    const dump = JSON.stringify(model.calls[0]);
+    expect(dump).not.toContain(CTA);
+    expect(dump).not.toContain('Mira nuestro menú');
+    // Y el hecho llega igual: sin esto volvería a ofrecer un menú ya enviado.
+    expect(dump).toContain('el sistema envió un menú interactivo al cliente');
+  });
+
   it('los mensajes fuera de la ventana no llegan al modelo', async () => {
     store.seedConversation();
     store.history = [
