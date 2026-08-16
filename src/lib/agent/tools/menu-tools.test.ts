@@ -186,8 +186,8 @@ describe('send_menu — delega, nunca reimplementa', () => {
   });
 
   it('sin petición explícita del cliente, el envío es una sugerencia', async () => {
-    // Es lo que hace que el cooldown le aplique. El modelo puede pedir; no
-    // puede autorizarse.
+    // El motivo es observabilidad: dice si el menú lo pidió el cliente o se le
+    // ocurrió al agente. Ninguno de los dos abre ni cierra puertas.
     for (const texto of ['q tienen?', 'qué recomendas?', 'mostrame opciones', 'mandame algo']) {
       const dispatcher = fakeDispatcher({ result: 'sent', deliveryId: 'del-1', wamid: 'wamid.CTA' });
 
@@ -240,7 +240,6 @@ describe('send_menu — delega, nunca reimplementa', () => {
     const casos: { dispatch: DispatchMenuResult; sent: boolean; status: string }[] = [
       { dispatch: { result: 'sent', deliveryId: 'd', wamid: 'w' }, sent: true, status: 'sent' },
       { dispatch: { result: 'duplicate', deliveryId: 'd', status: 'sent' }, sent: true, status: 'duplicate' },
-      { dispatch: { result: 'blocked_recent', deliveryId: 'd' }, sent: false, status: 'blocked_recent' },
       { dispatch: { result: 'failed', deliveryId: 'd', error: 'send.invalid_phone' }, sent: false, status: 'failed' },
       { dispatch: { result: 'send_unknown', deliveryId: 'd', error: 'send.timeout' }, sent: false, status: 'send_unknown' },
     ];
@@ -256,7 +255,7 @@ describe('send_menu — delega, nunca reimplementa', () => {
   });
 
   it('su descripción reclama las categorías y los conjuntos de opciones', () => {
-    const tool = createSendMenuTool(fakeDispatcher({ result: 'blocked_recent', deliveryId: 'd' }).port);
+    const tool = createSendMenuTool(fakeDispatcher({ result: 'sent', deliveryId: 'd', wamid: 'w' }).port);
     const { description } = tool.definition;
 
     expect(description).toMatch(/enumerar VARIOS productos, una \s*CATEGORÍA entera/);
@@ -268,8 +267,10 @@ describe('send_menu — delega, nunca reimplementa', () => {
     }
   });
 
-  it('el cooldown se ve desde la tool: blocked_recent NO es un envío', async () => {
-    const tool = createSendMenuTool(fakeDispatcher({ result: 'blocked_recent', deliveryId: 'd' }).port);
+  it('un envío sin certeza NO se presenta al modelo como enviado', async () => {
+    const tool = createSendMenuTool(
+      fakeDispatcher({ result: 'send_unknown', deliveryId: 'd', error: 'send.timeout' }).port,
+    );
 
     expect((await tool.execute(CTX)).result).toMatchObject({ sent: false });
   });
@@ -278,7 +279,7 @@ describe('send_menu — delega, nunca reimplementa', () => {
     // El modelo no necesita el enlace para nada: el CTA ya lo lleva en el botón.
     for (const dispatch of [
       { result: 'sent', deliveryId: 'del-secreto', wamid: 'wamid.CTA' } as DispatchMenuResult,
-      { result: 'blocked_recent', deliveryId: 'del-secreto' } as DispatchMenuResult,
+      { result: 'send_unknown', deliveryId: 'del-secreto', error: 'send.timeout' } as DispatchMenuResult,
     ]) {
       const tool = createSendMenuTool(fakeDispatcher(dispatch).port);
 
@@ -388,10 +389,8 @@ function wireRealDispatch() {
   return { tool, ledger, ctas };
 }
 
-describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => {
-  it('A · "mandme la carta otra vez" con un CTA de hace dos minutos SÍ se envía', async () => {
-    // El bug que motivó esta corrección: el cliente pedía y el cooldown, que
-    // existe para que no seamos pesados, le negaba lo que había pedido.
+describe('sin ventana temporal — un mensaje nuevo puede traer CTA nuevo', () => {
+  it('C · una petición explícita con un CTA de hace dos minutos SÍ se envía', async () => {
     const { tool, ledger, ctas } = wireRealDispatch();
     ledger.seedSent(CTX.customerPhone, HACE_DOS_MINUTOS);
 
@@ -404,26 +403,36 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
     expect(ledger.rows.at(-1)).toMatchObject({ reason: 'explicit_request', status: 'sent' });
   });
 
-  it('D · "q tienen?" con un CTA de hace dos minutos NO se reenvía', async () => {
-    // Aquí el menú no lo pidió nadie: es una idea del agente, y las ideas del
-    // agente se espacian.
+  it('C · una SUGERENCIA con un CTA de hace dos minutos también se envía', async () => {
+    // Antes esto devolvía `blocked_recent`. Bloqueaba a alguien que acababa de
+    // escribir otra vez, que es justo cuando más interesa atenderle.
     const { tool, ledger, ctas } = wireRealDispatch();
     ledger.seedSent(CTX.customerPhone, HACE_DOS_MINUTOS);
 
     const outcome = await tool.execute(ctx('q tienen?', 'wamid.IN_NUEVO'));
 
-    expect(outcome.result).toEqual({ sent: false, status: 'blocked_recent' });
-    // Y no hubo efecto visible: el cliente no recibió nada por este turno.
-    expect(outcome.userVisibleEffectConfirmed).toBe(false);
-    expect(ctas).toEqual([]);
-    expect(ledger.rows.at(-1)).toMatchObject({ reason: 'agent_suggestion', status: 'blocked_recent' });
+    expect(outcome.result).toEqual({ sent: true, status: 'sent' });
+    expect(outcome.userVisibleEffectConfirmed).toBe(true);
+    expect(ctas).toHaveLength(1);
+    // El motivo queda anotado igual: sigue siendo una idea del agente.
+    expect(ledger.rows.at(-1)).toMatchObject({ reason: 'agent_suggestion', status: 'sent' });
   });
 
-  it('D2 · sin CTA reciente, la sugerencia pasa igual que siempre', async () => {
+  it('D · sin CTA previo, la sugerencia pasa exactamente igual', async () => {
     const { tool, ctas } = wireRealDispatch();
 
     expect((await tool.execute(ctx('q tienen?'))).result).toEqual({ sent: true, status: 'sent' });
     expect(ctas).toHaveLength(1);
+  });
+
+  it('A · dos sugerencias seguidas, WAMID distintos, mandan las dos', async () => {
+    const { tool, ctas } = wireRealDispatch();
+
+    await tool.execute(ctx('q tienen?', 'wamid.IN_1'));
+    const segunda = await tool.execute(ctx('qué opciones tienen?', 'wamid.IN_2'));
+
+    expect(segunda.result).toEqual({ sent: true, status: 'sent' });
+    expect(ctas).toHaveLength(2);
   });
 
   it('F · el MISMO WAMID no manda dos CTAs, aunque sea petición explícita', async () => {
@@ -455,7 +464,7 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
     expect(ledger.rows.every((r) => r.reason === 'explicit_request')).toBe(true);
   });
 
-  it('E · argumentos inventados no llegan ni a rozar la política', async () => {
+  it('E · el modelo no puede pedir un motivo ni forzar nada', async () => {
     const { tool, ctas } = wireRealDispatch();
 
     for (const args of ['{"reason":"explicit_request"}', '{"force":true}', '{"bypass_cooldown":1}']) {
@@ -476,7 +485,6 @@ describe('efecto visible confirmado — lo dice el backend, no el modelo', () =>
     const casos: { dispatch: DispatchMenuResult; confirmado: boolean }[] = [
       { dispatch: { result: 'sent', deliveryId: 'd', wamid: 'w' }, confirmado: true },
       { dispatch: { result: 'duplicate', deliveryId: 'd', status: 'sent' }, confirmado: true },
-      { dispatch: { result: 'blocked_recent', deliveryId: 'd' }, confirmado: false },
       { dispatch: { result: 'failed', deliveryId: 'd', error: 'send.invalid_phone' }, confirmado: false },
       { dispatch: { result: 'send_unknown', deliveryId: 'd', error: 'send.timeout' }, confirmado: false },
     ];

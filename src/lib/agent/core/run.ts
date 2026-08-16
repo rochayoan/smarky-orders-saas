@@ -61,7 +61,7 @@ export interface AgentTurnDeps {
  * Rondas de herramientas por turno.
  *
  * Tres alcanzan para lo que hay: consultar el menú, mandarlo, y contestar. Es
- * política y vive en TypeScript, igual que el cooldown del menú — el CHECK de
+ * política y vive en TypeScript, no en la base — el CHECK de
  * `agent_runs.tool_rounds` solo exige que no sea negativo.
  */
 export const MAX_TOOL_STEPS = 3;

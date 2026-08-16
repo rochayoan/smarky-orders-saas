@@ -12,7 +12,7 @@ import type { DispatchMenuResult, MenuSendReason } from '@/lib/menu/dispatch';
  *
  * Ninguna recibe argumentos. No es una simplificación temporal: es la forma de
  * que el modelo no pueda pedir lo que no le corresponde. Sin parámetros no hay
- * `force`, no hay `bypass_cooldown`, no hay filtros inventados y no hay nada
+ * `force`, no hay `reason`, no hay filtros inventados y no hay nada
  * que validar más allá de "vino vacío".
  */
 
@@ -110,28 +110,29 @@ export interface SendMenuToolResult {
 /**
  * Envía el menú delegando en el Shared Menu Dispatch de 5A.
  *
- * No duplica NADA: ni sesión, ni token, ni CTA, ni idempotencia, ni cooldown,
- * ni ledger, ni memoria del automatismo. Esta función solo traduce una
- * intención del modelo a una llamada del backend.
+ * No duplica NADA: ni sesión, ni token, ni CTA, ni idempotencia, ni ledger,
+ * ni memoria del automatismo. Esta función solo traduce una intención del
+ * modelo a una llamada del backend.
  *
  * ── Quién decide el motivo ──────────────────────────────────────────────────
  *
  * El modelo NO. La tool no tiene argumentos, así que no hay `force`, ni
- * `bypass_cooldown`, ni `reason`: aunque los mandara, la llamada se rechaza
- * antes de ejecutarse. Lo único que el modelo hace es pedir el envío.
+ * `reason`: aunque los mandara, la llamada se rechaza antes de ejecutarse. Lo
+ * único que el modelo hace es pedir el envío.
  *
  * El motivo lo pone aquí el backend leyendo el entrante REAL del turno:
  *
- *   el cliente nombró el menú  →  `explicit_request`  → sin cooldown
- *   no lo nombró               →  `agent_suggestion`  → cooldown de 15 min
+ *   el cliente nombró el menú  →  `explicit_request`
+ *   no lo nombró               →  `agent_suggestion`
  *
- * Es la diferencia entre atender una petición y no ser pesados. Quien escribe
- * "mandme la carta otra vez" recibe la carta aunque acabe de recibirla; quien
- * escribe "q tienen?" recibe una sugerencia, y las sugerencias se espacian.
+ * Desde que se quitó el cooldown, esa etiqueta ya no abre ni cierra ninguna
+ * puerta: es OBSERVABILIDAD. Sigue valiendo la pena distinguirlo porque
+ * responde a "¿lo pidió el cliente o se le ocurrió al agente?", que es el dato
+ * con el que se calibrará el Conversation Guard. Los dos envían igual.
  *
- * La idempotencia técnica es otra cosa y no se toca: el mismo WAMID nunca
- * produce dos CTAs, sea cual sea el motivo. Eso lo garantiza el UNIQUE de 0015,
- * no esta función.
+ * La única protección contra duplicados es la idempotencia técnica: el mismo
+ * WAMID nunca produce dos CTAs. La garantiza el UNIQUE de 0015, no esta
+ * función.
  */
 export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
   return {
@@ -161,10 +162,10 @@ export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
       // `duplicate` significa que ESTE mismo mensaje del cliente ya provocó un
       // envío: para el cliente el menú está, así que cuenta como enviado.
       //
-      // `blocked_recent`, `failed` y `send_unknown` NO cuentan. El último es el
-      // que más importa: ahí el proveedor no nos dio certeza, y cerrar el turno
-      // como éxito silencioso dejaría al cliente sin nada y sin rastro de que
-      // faltó algo. La incertidumbre la sigue custodiando el ledger del menú.
+      // `failed` y `send_unknown` NO cuentan. El segundo es el que más importa:
+      // ahí el proveedor no nos dio certeza, y cerrar el turno como éxito
+      // silencioso dejaría al cliente sin nada y sin rastro de que faltó algo.
+      // La incertidumbre la sigue custodiando el ledger del menú.
       const sent = result.result === 'sent' || result.result === 'duplicate';
 
       const toolResult: SendMenuToolResult = { sent, status: result.result };

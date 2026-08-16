@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   dispatchMenu,
-  MENU_SUGGESTION_COOLDOWN_MINUTES,
   type ClaimMenuDeliveryInput,
   type ClaimMenuDeliveryResult,
   type DispatchMenuInput,
@@ -73,14 +72,6 @@ class FakeLedger {
     row.providerMessageId = input.providerMessageId ?? null;
     row.errorCode = input.errorCode ?? null;
     assertCoherence(row);
-  }
-
-  async lastSentAt(customerPhone: string): Promise<string | null> {
-    const sent = this.rows
-      .filter((r) => r.customerPhone === customerPhone && r.status === 'sent')
-      .map((r) => r.completedAt!)
-      .sort();
-    return sent.length > 0 ? sent[sent.length - 1] : null;
   }
 }
 
@@ -368,11 +359,20 @@ describe('dispatch — memoria del automatismo', () => {
   });
 });
 
-describe('dispatch — cooldown de la sugerencia', () => {
+describe('dispatch — sin ventana temporal (6D.2F.5B)', () => {
+  /**
+   * El cooldown de quince minutos para `agent_suggestion` se eliminó: bloqueaba
+   * interacciones legítimas. Que a alguien le acabe de llegar el menú no lo
+   * descalifica para volver a pedirlo — el enlace no le cargó, cerró la
+   * ventana, cambió de idea— y adivinar cuál de esas cosas pasó con un reloj es
+   * adivinar mal.
+   *
+   * Lo único que impide un segundo CTA es el mismo WAMID.
+   */
   async function seedSentAt(completedAt: string) {
     const claim = await ledger.claim({
       customerPhone: PHONE,
-      sourceMessageId: 'wamid.PREVIO',
+      sourceMessageId: `wamid.PREVIO_${completedAt}`,
       reason: 'explicit_request',
       claimedAt: completedAt,
     });
@@ -384,23 +384,8 @@ describe('dispatch — cooldown de la sugerencia', () => {
     });
   }
 
-  it('bloquea una sugerencia del agente dentro de la ventana', async () => {
-    await seedSentAt('2026-08-15T11:55:00.000Z'); // hace 5 minutos
-    const send = fakeSend();
-
-    const result = await dispatchMenu(
-      input({ sourceMessageId: 'wamid.NUEVO', reason: 'agent_suggestion' }),
-      deps({ send: send.port }),
-    );
-
-    expect(result).toMatchObject({ result: 'blocked_recent' });
-    expect(send.calls).toEqual([]);
-    // La decisión queda registrada: no es un no-evento.
-    expect(ledger.rows.at(-1)).toMatchObject({ status: 'blocked_recent', completedAt: NOW });
-  });
-
-  it('6 · con el cooldown vencido la sugerencia vuelve a pasar', async () => {
-    await seedSentAt('2026-08-15T11:40:00.000Z'); // hace 20 minutos
+  it('C · una sugerencia pasa aunque el CTA anterior sea de hace segundos', async () => {
+    await seedSentAt('2026-08-15T11:59:30.000Z'); // hace 30 segundos
     const send = fakeSend();
 
     const result = await dispatchMenu(
@@ -410,13 +395,15 @@ describe('dispatch — cooldown de la sugerencia', () => {
 
     expect(result).toMatchObject({ result: 'sent' });
     expect(send.calls).toHaveLength(1);
-    expect(MENU_SUGGESTION_COOLDOWN_MINUTES).toBe(15);
   });
 
-  it('NUNCA bloquea lo que el cliente pide explícitamente', async () => {
-    await seedSentAt('2026-08-15T11:59:30.000Z'); // hace 30 segundos
-
-    for (const reason of ['explicit_request', 'explicit_resend', 'qa_trigger'] as const) {
+  it('D · los cuatro motivos envían igual: ninguno abre ni cierra puertas', async () => {
+    for (const reason of [
+      'agent_suggestion',
+      'explicit_request',
+      'explicit_resend',
+      'qa_trigger',
+    ] as const) {
       ledger = new FakeLedger();
       await seedSentAt('2026-08-15T11:59:30.000Z');
       const send = fakeSend();
@@ -428,46 +415,53 @@ describe('dispatch — cooldown de la sugerencia', () => {
 
       expect(result, reason).toMatchObject({ result: 'sent' });
       expect(send.calls, reason).toHaveLength(1);
+      // El motivo sigue quedando anotado: es observabilidad, no permiso.
+      expect(ledger.rows.at(-1), reason).toMatchObject({ reason });
     }
   });
 
-  it('un envío que NO salió no gasta cooldown', async () => {
-    // Negarle el menú a alguien por un envío fallido sería castigarle por un
-    // fallo nuestro.
-    const claim = await ledger.claim({
-      customerPhone: PHONE,
-      sourceMessageId: 'wamid.FALLIDO',
-      reason: 'agent_suggestion',
-      claimedAt: '2026-08-15T11:59:00.000Z',
-    });
-    await ledger.finish({
-      deliveryId: (claim as { deliveryId: string }).deliveryId,
-      status: 'send_unknown',
-      completedAt: '2026-08-15T11:59:00.000Z',
-      errorCode: 'send.timeout',
-    });
+  it('A · dos WAMID distintos seguidos producen dos CTAs', async () => {
     const send = fakeSend();
+    const d = deps({ send: send.port });
 
-    const result = await dispatchMenu(
-      input({ sourceMessageId: 'wamid.NUEVO', reason: 'agent_suggestion' }),
-      deps({ send: send.port }),
+    const primera = await dispatchMenu(
+      input({ sourceMessageId: 'wamid.UNO', reason: 'agent_suggestion' }),
+      d,
+    );
+    const segunda = await dispatchMenu(
+      input({ sourceMessageId: 'wamid.DOS', reason: 'agent_suggestion' }),
+      d,
     );
 
-    expect(result).toMatchObject({ result: 'sent' });
+    expect(primera).toMatchObject({ result: 'sent' });
+    expect(segunda).toMatchObject({ result: 'sent' });
+    expect(send.calls).toHaveLength(2);
+  });
+
+  it('B · el MISMO WAMID sigue sin producir dos CTAs', async () => {
+    const send = fakeSend();
+    const d = deps({ send: send.port });
+
+    await dispatchMenu(input({ sourceMessageId: 'wamid.IGUAL' }), d);
+    const segunda = await dispatchMenu(input({ sourceMessageId: 'wamid.IGUAL' }), d);
+
+    expect(segunda).toMatchObject({ result: 'duplicate' });
     expect(send.calls).toHaveLength(1);
   });
 
-  it('el cooldown de un teléfono no afecta a otro', async () => {
-    await seedSentAt('2026-08-15T11:59:00.000Z');
-    const send = fakeSend();
+  it('E · no queda ninguna lectura temporal: el reloj no decide nada', async () => {
+    // `dispatchMenu` ya no consulta cuándo fue el último envío, así que el
+    // ledger no necesita ni exponer esa pregunta. Si alguien reintrodujera un
+    // cooldown, tendría que volver a añadir el método — y este test lo vería.
+    expect('lastSentAt' in ledger).toBe(false);
 
-    const result = await dispatchMenu(
-      input({ customerPhone: '59170000002', sourceMessageId: 'wamid.OTRO', reason: 'agent_suggestion' }),
-      deps({ send: send.port }),
-    );
+    const fuente = readFileSync(new URL('./dispatch.ts', import.meta.url), 'utf8');
 
-    expect(result).toMatchObject({ result: 'sent' });
-    expect(send.calls).toHaveLength(1);
+    expect(fuente).not.toMatch(/cooldownMinutes/);
+    expect(fuente).not.toMatch(/COOLDOWN/);
+    expect(fuente).not.toMatch(/lastSentAt/);
+    // Y ninguna ejecución puede escribir ya el estado que producía la ventana.
+    expect(fuente).not.toMatch(/status: 'blocked_recent'/);
   });
 });
 
@@ -548,26 +542,18 @@ describe('dispatch — la sesión conserva su contrato', () => {
     expect(send.calls[0]).toMatchObject({ menuUrl: MENU_URL, phoneNumberId: 'pnid-1' });
   });
 
-  it('no se toca la sesión si la política ya bloqueó', async () => {
-    const claim = await ledger.claim({
-      customerPhone: PHONE,
-      sourceMessageId: 'wamid.PREVIO',
-      reason: 'explicit_request',
-      claimedAt: '2026-08-15T11:58:00.000Z',
-    });
-    await ledger.finish({
-      deliveryId: (claim as { deliveryId: string }).deliveryId,
-      status: 'sent',
-      completedAt: '2026-08-15T11:58:00.000Z',
-      providerMessageId: 'wamid.X',
-    });
+  it('un WAMID ya reclamado no gasta un segundo envío', async () => {
+    // La sesión SÍ se crea —es idempotente por source_message_id y no produce
+    // nada visible— pero el claim corta antes de Kapso. Que la sesión corra
+    // primero es lo que evita que un fallo transitorio de base queme un WAMID.
     const session = fakeSession();
+    const send = fakeSend();
+    const d = deps({ session: session.port, send: send.port });
 
-    await dispatchMenu(
-      input({ sourceMessageId: 'wamid.NUEVO', reason: 'agent_suggestion' }),
-      deps({ session: session.port }),
-    );
+    await dispatchMenu(input({ sourceMessageId: 'wamid.REPE' }), d);
+    const segunda = await dispatchMenu(input({ sourceMessageId: 'wamid.REPE' }), d);
 
-    expect(session.calls).toEqual([]);
+    expect(segunda).toMatchObject({ result: 'duplicate' });
+    expect(send.calls).toHaveLength(1);
   });
 });

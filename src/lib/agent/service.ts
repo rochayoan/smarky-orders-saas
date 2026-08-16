@@ -66,7 +66,7 @@ export function createAgentChannel(): AgentChannelPort {
  * propio que pueda desincronizarse de los precios reales.
  *
  * `send_menu` delega en el Shared Menu Dispatch con las MISMAS dependencias que
- * usa la ruta determinística, así que hereda claim, cooldown, ledger y memoria
+ * usa la ruta determinística, así que hereda claim, ledger y memoria
  * sin reimplementar nada.
  */
 function createAgentTools(): AgentTool[] {

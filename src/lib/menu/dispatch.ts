@@ -9,22 +9,29 @@ import { classifyKapsoSendFailure } from '@/lib/kapso/send-outcome';
  * llevara su propia idempotencia acabarían discrepando justo el día en que un
  * cliente escriba dos veces.
  *
- * ── Dos protecciones que NO son la misma ────────────────────────────────────
+ * ── La ÚNICA protección contra duplicados ───────────────────────────────────
  *
  *   IDEMPOTENCIA TÉCNICA   mismo WAMID entrante → jamás dos CTAs.
- *   ANTI-REPEAT DE UX      WAMID nuevo → puede haber CTA nuevo.
  *
- * Confundirlas es el error caro: un bloqueo de 24 h "por idempotencia" dejaría
- * sin menú a quien lo pide otra vez porque no le cargó, que es de las cosas
- * más normales que pasan en WhatsApp.
+ * Un mensaje NUEVO del cliente es un evento nuevo y puede producir un CTA
+ * nuevo. No hay ventana temporal que lo impida: hasta 6D.2F.5B existió un
+ * cooldown de quince minutos para `agent_suggestion`, y se eliminó porque
+ * bloqueaba interacciones legítimas. Que alguien acabe de recibir el menú no
+ * lo descalifica para volver a pedirlo dos minutos después —el enlace no le
+ * cargó, cerró la ventana, cambió de idea— y adivinar cuál de esas cosas pasó
+ * con un reloj es adivinar mal.
+ *
+ * Contener ráfagas y bucles NO es trabajo de esta función: el buffering nativo
+ * de Kapso reduce varios mensajes seguidos a un turno lógico, y el Conversation
+ * Guard se ocupará del flood real. Mezclar eso aquí ya se probó y penalizaba a
+ * quien no había hecho nada.
  *
  * ── Por qué el orden es este ────────────────────────────────────────────────
  *
- *   1. política (lectura)   ← solo `agent_suggestion` puede quedar bloqueada
- *   2. sesión de menú       ← idempotente por `source_message_id`, sin efecto visible
- *   3. CLAIM                ← inmediatamente antes del envío
- *   4. Kapso                ← el único efecto irreversible
- *   5. cierre + memoria
+ *   1. sesión de menú       ← idempotente por `source_message_id`, sin efecto visible
+ *   2. CLAIM                ← inmediatamente antes del envío
+ *   3. Kapso                ← el único efecto irreversible
+ *   4. cierre + memoria
  *
  * El claim va lo más TARDE posible sin dejar de ir antes del envío. Así, si la
  * fila queda en `pending`, solo puede significar "nos caímos durante la llamada
@@ -33,35 +40,39 @@ import { classifyKapsoSendFailure } from '@/lib/kapso/send-outcome';
  * dejaría ese mensaje del cliente sin menú para siempre.
  */
 
-/** Quién pide el menú y con qué autoridad. Lo decide el BACKEND, nunca el modelo. */
+/**
+ * Por qué se mandó el menú. Lo decide el BACKEND, nunca el modelo.
+ *
+ * Desde la eliminación del cooldown es **observabilidad pura**: ya no abre ni
+ * cierra ninguna puerta. Se conserva porque responde una pregunta que seguirá
+ * importando —¿lo pidió el cliente o se le ocurrió al agente?— y es el dato con
+ * el que se calibrará el Conversation Guard. Ningún camino del código se
+ * ramifica por este valor.
+ */
 export type MenuSendReason =
   /** El cliente lo pidió en este mensaje. */
   | 'explicit_request'
   /** El cliente pide que se lo manden otra vez ("no me llegó"). */
   | 'explicit_resend'
-  /** Nadie lo pidió: al agente le pareció útil. ÚNICO motivo con cooldown. */
+  /** Nadie lo pidió: al agente le pareció útil. */
   | 'agent_suggestion'
   /** Trigger interno de QA (TESTMENU9842). */
   | 'qa_trigger';
 
+/**
+ * Estados que admite la columna `status` de 0015.
+ *
+ * `blocked_recent` sigue en la lista porque sigue en el CHECK de la migración,
+ * y una fila vieja puede traerlo al leerse. Lo que ya NO existe es un camino
+ * que lo produzca: ver `DispatchMenuResult`.
+ */
 export type MenuDeliveryStatus =
   | 'pending'
   | 'sent'
   | 'failed'
   | 'send_unknown'
+  /** LEGACY. Ninguna ejecución lo escribe desde que se quitó el cooldown. */
   | 'blocked_recent';
-
-/**
- * Cooldown del envío NO solicitado, en minutos.
- *
- * Política, no invariante: vive aquí y no en un CHECK de la base, igual que el
- * tope de rondas de `agent_runs`. Cambiarlo no debe exigir una migración.
- *
- * Quince minutos cubren el ciclo "abro el enlace, miro, pido o pregunto" sin
- * convertirse en un bloqueo: quien vuelve después de comer recibe sugerencia
- * fresca. NO aplica a lo que el cliente pide explícitamente.
- */
-export const MENU_SUGGESTION_COOLDOWN_MINUTES = 15;
 
 export interface ClaimMenuDeliveryInput {
   customerPhone: string;
@@ -87,8 +98,6 @@ export interface MenuDeliveryStore {
   /** INSERT ... ON CONFLICT DO NOTHING sobre `source_message_id`. */
   claim(input: ClaimMenuDeliveryInput): Promise<ClaimMenuDeliveryResult>;
   finish(input: FinishMenuDeliveryInput): Promise<void>;
-  /** `completed_at` del último envío CONFIRMADO a ese teléfono, o null. */
-  lastSentAt(customerPhone: string): Promise<string | null>;
 }
 
 export interface MenuSessionPort {
@@ -131,7 +140,6 @@ export interface MenuDispatchDeps {
   /** Ausente = no se persiste el saliente automático. */
   memory?: MenuAutomationMemoryPort;
   now?: () => string;
-  cooldownMinutes?: number;
 }
 
 export interface DispatchMenuInput {
@@ -143,34 +151,17 @@ export interface DispatchMenuInput {
   reason: MenuSendReason;
 }
 
+/**
+ * Desenlaces posibles. NO incluye `blocked_recent`: ninguna ejecución puede
+ * producirlo desde que se quitó el cooldown, y dejarlo aquí obligaría a todos
+ * los que consumen este resultado a manejar una rama muerta.
+ */
 export type DispatchMenuResult =
   | { result: 'sent'; deliveryId: string; wamid: string }
   /** Este WAMID ya fue procesado. Nunca se reenvía. */
   | { result: 'duplicate'; deliveryId: string; status: MenuDeliveryStatus }
-  | { result: 'blocked_recent'; deliveryId: string }
   | { result: 'failed'; deliveryId: string; error: string }
   | { result: 'send_unknown'; deliveryId: string; error: string };
-
-function minutesBetween(fromIso: string, toIso: string): number {
-  return (Date.parse(toIso) - Date.parse(fromIso)) / 60_000;
-}
-
-/** ¿La política deja pasar este envío? Solo la sugerencia del agente enfría. */
-async function isBlockedByCooldown(
-  input: DispatchMenuInput,
-  deps: MenuDispatchDeps,
-  nowIso: string,
-): Promise<boolean> {
-  if (input.reason !== 'agent_suggestion') return false;
-
-  const lastSentAt = await deps.deliveries.lastSentAt(input.customerPhone);
-  if (lastSentAt === null) return false;
-
-  const cooldown = deps.cooldownMinutes ?? MENU_SUGGESTION_COOLDOWN_MINUTES;
-  const elapsed = minutesBetween(lastSentAt, nowIso);
-  // Un `elapsed` negativo (reloj hacia atrás) no bloquea: ante la duda, atender.
-  return elapsed >= 0 && elapsed < cooldown;
-}
 
 export async function dispatchMenu(
   input: DispatchMenuInput,
@@ -178,28 +169,7 @@ export async function dispatchMenu(
 ): Promise<DispatchMenuResult> {
   const now = deps.now ?? (() => new Date().toISOString());
 
-  // ── 1. Política ───────────────────────────────────────────────────────────
-  if (await isBlockedByCooldown(input, deps, now())) {
-    // Se reclama igual para dejar constancia: una decisión no es un no-evento,
-    // y sin fila no habría forma de auditar por qué el cliente no recibió nada.
-    const claim = await deps.deliveries.claim({
-      customerPhone: input.customerPhone,
-      sourceMessageId: input.sourceMessageId,
-      reason: input.reason,
-      claimedAt: now(),
-    });
-    if (claim.result === 'exists') {
-      return { result: 'duplicate', deliveryId: claim.deliveryId, status: claim.status };
-    }
-    await deps.deliveries.finish({
-      deliveryId: claim.deliveryId,
-      status: 'blocked_recent',
-      completedAt: now(),
-    });
-    return { result: 'blocked_recent', deliveryId: claim.deliveryId };
-  }
-
-  // ── 2. Sesión ─────────────────────────────────────────────────────────────
+  // ── 1. Sesión ─────────────────────────────────────────────────────────────
   // Antes del claim a propósito: es idempotente por `source_message_id` y no
   // produce ningún efecto que el cliente pueda ver. Si falla, no queda fila
   // reclamada y el reintento del webhook puede volver a intentarlo.
@@ -209,7 +179,7 @@ export async function dispatchMenu(
     phoneNumberIdFromEvent: input.phoneNumberId,
   });
 
-  // ── 3. Claim ──────────────────────────────────────────────────────────────
+  // ── 2. Claim ──────────────────────────────────────────────────────────────
   const claim = await deps.deliveries.claim({
     customerPhone: input.customerPhone,
     sourceMessageId: input.sourceMessageId,
@@ -223,7 +193,7 @@ export async function dispatchMenu(
   }
   const deliveryId = claim.deliveryId;
 
-  // ── 4. Envío ──────────────────────────────────────────────────────────────
+  // ── 3. Envío ──────────────────────────────────────────────────────────────
   const sent = await deps.send.sendCta({
     customerPhone: input.customerPhone,
     menuUrl: sessionUrl,
@@ -239,7 +209,7 @@ export async function dispatchMenu(
       : { result: 'send_unknown', deliveryId, error: errorCode };
   }
 
-  // ── 5. Cierre y memoria ───────────────────────────────────────────────────
+  // ── 4. Cierre y memoria ───────────────────────────────────────────────────
   // El ledger PRIMERO: es la evidencia del efecto. La memoria conversacional
   // es contabilidad nuestra y no puede provocar un reenvío si falla.
   const sentAt = now();

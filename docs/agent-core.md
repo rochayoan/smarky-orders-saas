@@ -78,7 +78,7 @@ demostrar que el real no inventa.
 ## Herramientas (Fase 6D.2F.5B)
 
 Dos, y ninguna recibe argumentos. No es una simplificación temporal: sin
-parámetros no hay `force`, no hay `bypass_cooldown`, no hay filtros inventados y
+parámetros no hay `force`, no hay `reason`, no hay filtros inventados y
 no queda nada que validar más allá de "vino vacío".
 
 | Tool | Qué hace | Autoridad |
@@ -141,16 +141,23 @@ la entrega. El enlace vive en el botón del CTA, no en la conversación con
 OpenAI.
 
 El **motivo** del envío lo decide el backend leyendo el entrante real del turno:
-si el cliente nombró el menú va como `explicit_request` (sin cooldown) y si no,
-como `agent_suggestion` (cooldown de 15 min). El detalle está en
-`docs/menu-dispatch.md`; lo que importa aquí es que el modelo no participa en
-esa decisión, ni siquiera indirectamente: la tool no acepta argumentos y el
-texto que se clasifica no es suyo.
+si el cliente nombró el menú va como `explicit_request` y si no, como
+`agent_suggestion`. Es **observabilidad**: desde que se quitó el cooldown de
+quince minutos, los dos motivos envían igual y ningún camino del código se
+ramifica por ese valor. El detalle está en `docs/menu-dispatch.md`; lo que
+importa aquí es que el modelo no participa en esa decisión, ni siquiera
+indirectamente: la tool no acepta argumentos y el texto que se clasifica no es
+suyo.
+
+**No hay ventana temporal que bloquee `send_menu`.** Un mensaje nuevo del
+cliente puede producir un CTA nuevo; lo único que lo impide es el mismo WAMID.
+Contener ráfagas es trabajo del buffering de Kapso y del Conversation Guard,
+no de esta herramienta.
 
 ### Tool loop
 
-`MAX_TOOL_STEPS = 3` rondas por turno. Política en TypeScript, como el cooldown
-del menú: el CHECK de `agent_runs.tool_rounds` solo exige que no sea negativo.
+`MAX_TOOL_STEPS = 3` rondas por turno. Política en TypeScript, no en la base:
+el CHECK de `agent_runs.tool_rounds` solo exige que no sea negativo.
 
 Pasado el tope, el run se cierra en `failed` con `tool.max_steps_exceeded`
 **sin volver a llamar al modelo** y sin enviar nada.
@@ -187,7 +194,7 @@ dentro del core lo ataría a este negocio. La decide la tool desde el resultado
 |---|---|
 | `sent` | **sí** |
 | `duplicate` | **sí** — el menú está en el chat |
-| `blocked_recent` · `failed` · `send_unknown` | no |
+| `failed` · `send_unknown` | no |
 | `get_menu_items` (cualquier caso) | no — el cliente no ve una consulta |
 | `unknown_tool` · `invalid_arguments` · `tool_failed` | no — no se ejecutó nada |
 

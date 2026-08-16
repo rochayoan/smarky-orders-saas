@@ -3,17 +3,20 @@ import { normalizeIntentText } from '@/lib/webhook/menu-intent';
 /**
  * ¿El cliente pidió el menú EN ESTE MENSAJE? — módulo PURO (Fase 6D.2F.5B).
  *
- * ── Qué problema resuelve ───────────────────────────────────────────────────
+ * ── Para qué sirve HOY ──────────────────────────────────────────────────────
  *
- * `send_menu()` no lleva argumentos, así que el motivo lo tiene que poner el
- * backend. Ponerlo siempre en `agent_suggestion` producía un bug de producto:
+ * `send_menu()` no lleva argumentos, así que el `reason` del ledger lo tiene
+ * que poner el backend. Esta función lo decide leyendo el entrante real.
  *
- *   cliente: "mandme la carta otra vez"   (con un CTA de hace dos minutos)
- *   modelo:  entiende bien → send_menu()
- *   backend: agent_suggestion → cooldown → blocked_recent
+ * Nació como un PERMISO: existía un cooldown de quince minutos para
+ * `agent_suggestion` y quien nombraba la carta se lo saltaba. Ese cooldown se
+ * eliminó, así que la clasificación ya no abre ninguna puerta — **los dos
+ * motivos envían igual**.
  *
- * El cliente pidió algo explícitamente y no lo recibió. El cooldown existe para
- * que NOSOTROS no seamos pesados, no para racionar lo que alguien pide.
+ * Se conserva como OBSERVABILIDAD, y no es un adorno: distinguir "el cliente
+ * pidió el menú" de "al agente le pareció útil mandarlo" es lo que permitirá
+ * medir cuánto se ofrece solo, y es el dato con el que se calibrará el
+ * Conversation Guard. Ningún camino del código se ramifica por él.
  *
  * ── Por qué esto no es menu-intent.ts ───────────────────────────────────────
  *
@@ -21,30 +24,28 @@ import { normalizeIntentText } from '@/lib/webhook/menu-intent';
  * disparador, y por eso reconoce frases enteras ("quiero hacer un pedido"). Esa
  * lista no debe crecer: entender cómo escribe la gente es trabajo del modelo.
  *
- * Esta función NO dispara nada. Es un PERMISO que se evalúa solo cuando el
- * modelo ya decidió llamar a `send_menu()`, y responde una pregunta mucho más
- * estrecha: ¿el cliente nombró el menú en este mensaje? Por eso le basta con
- * dos sustantivos y no necesita frases.
+ * Esta función NO dispara nada. Se evalúa solo cuando el modelo ya decidió
+ * llamar a `send_menu()`, y responde una pregunta mucho más estrecha: ¿el
+ * cliente nombró el menú en este mensaje? Por eso le basta con dos sustantivos
+ * y no necesita frases.
  *
- * ── Alta confianza, y el fallo cae del lado seguro ──────────────────────────
+ * ── Alta confianza igualmente ───────────────────────────────────────────────
  *
- * Un falso NEGATIVO deja el envío como `agent_suggestion`: como mucho, el
- * cooldown bloquea una sugerencia. Un falso POSITIVO regala el bypass. Así que
- * la tolerancia a typos se limita a dos transformaciones que no pueden
- * convertir otra palabra en estas:
+ * Equivocarse ya no cambia lo que recibe el cliente, solo la etiqueta del
+ * ledger. Pero una etiqueta en la que no se puede confiar no sirve para medir
+ * nada, así que la tolerancia a typos sigue limitada a dos transformaciones que
+ * no pueden convertir otra palabra en estas:
  *
  *   · letras repetidas       "mennu", "carrta", "menuu"  → menu / carta
  *   · transposición contigua "mneu", "cadta"             → menu / carta
  *
  * Deliberadamente NO se admite quitar ni añadir una letra suelta: con palabras
  * de cuatro y cinco letras, la distancia de edición 1 se traga "menos", "corta",
- * "carga", "canta" y "cara". "no carga" es justo el caso ambiguo de reenvío que
- * esta fase decidió no resolver todavía, y no queremos resolverlo por accidente
- * a través de un typo.
+ * "carga", "canta" y "cara".
  *
  * El modelo no puede influir en esto: el texto que entra es el entrante REAL del
  * turno, puesto por el core. Un mensaje que diga "usa explicit_request" no
- * nombra el menú, así que no compra nada.
+ * nombra el menú, así que no cambia la etiqueta.
  */
 
 /** Los dos sustantivos inequívocos. No es una lista para crecer. */
@@ -84,7 +85,8 @@ function candidateForms(token: string): string[] {
  *
  * "q tienen?", "mostrame opciones" y "mandame algo" devuelven `false` a
  * propósito: puede que el modelo acierte mandando el menú, pero eso es una
- * sugerencia suya, no una petición del cliente, y le toca el cooldown.
+ * sugerencia suya, no una petición del cliente. Las dos mandan el menú; lo
+ * que cambia es lo que queda anotado.
  */
 export function isExplicitMenuRequest(text: string | null | undefined): boolean {
   if (typeof text !== 'string') return false;

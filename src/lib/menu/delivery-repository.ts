@@ -72,21 +72,5 @@ export function createMenuDeliveryStore(supabase: SupabaseClient): MenuDeliveryS
 
       if (error) throw new Error(`menu.finishDelivery: ${error.message}`);
     },
-
-    async lastSentAt(customerPhone: string): Promise<string | null> {
-      // Solo los envíos CONFIRMADOS gastan cooldown: uno que no llegó a salir
-      // no puede ser motivo para negarle el menú a nadie.
-      const { data, error } = await supabase
-        .from('menu_send_deliveries')
-        .select('completed_at')
-        .eq('customer_phone', customerPhone)
-        .eq('status', 'sent')
-        .order('completed_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (error) throw new Error(`menu.lastSentAt: ${error.message}`);
-      return (data?.completed_at as string | undefined) ?? null;
-    },
   };
 }

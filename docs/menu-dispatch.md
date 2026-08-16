@@ -23,26 +23,33 @@ Desde 6D.2F.5B las dos puertas están conectadas y comparten dependencias:
 webhook como la tool. Si cada una armara las suyas, "una sola autoridad sobre el
 efecto" duraría hasta el primer despiste.
 
-## Las dos protecciones, que no son la misma
+## La única protección
 
 | | Qué protege | Mecanismo |
 |---|---|---|
 | **Idempotencia técnica** | el mismo WAMID entrante jamás produce dos CTAs | `UNIQUE (source_message_id)` |
-| **Anti-repeat de UX** | no spamear a quien no lo pidió | cooldown en TypeScript |
 
-Un WAMID **nuevo** sí puede producir un CTA nuevo. Confundir ambas cosas es el
-error caro: un bloqueo de 24 h "por idempotencia" dejaría sin menú a quien lo
-pide otra vez porque no le cargó, que es de las cosas más normales que pasan en
-WhatsApp.
+Un WAMID **nuevo** sí puede producir un CTA nuevo, sin excepciones ni ventanas.
+
+Hubo una segunda protección —un cooldown de quince minutos para
+`agent_suggestion`— y se eliminó en 6D.2F.5B. La idea era "no spamear a quien no
+lo pidió", pero lo que hacía en la práctica era negarle el menú a alguien que
+acababa de escribir otra vez, que es justo cuando más interesa atenderle. Las
+razones para volver a pedirlo son de lo más normal —el enlace no cargó, cerró la
+ventana, cambió de idea— y un reloj no distingue ninguna de ellas.
+
+**Contener ráfagas y bucles no es trabajo de este módulo.** El buffering nativo
+de Kapso reduce varios mensajes seguidos a un turno lógico, y el Conversation
+Guard se ocupará del flood real. Ese es el sitio donde esa preocupación tiene
+el contexto para decidir bien; aquí solo tenía un reloj.
 
 ## Orden de las operaciones
 
 ```
-1. política (lectura)   ← solo `agent_suggestion` puede quedar bloqueada
-2. sesión de menú       ← idempotente por source_message_id, sin efecto visible
-3. CLAIM                ← inmediatamente antes del envío
-4. Kapso                ← el único efecto irreversible
-5. ledger → memoria
+1. sesión de menú       ← idempotente por source_message_id, sin efecto visible
+2. CLAIM                ← inmediatamente antes del envío
+3. Kapso                ← el único efecto irreversible
+4. ledger → memoria
 ```
 
 El claim va lo más **tarde** posible sin dejar de ir **antes** del envío. Así,
@@ -59,68 +66,53 @@ ese mensaje del cliente sin menú para siempre.
 | `sent` | consta que salió: hay WAMID del proveedor |
 | `failed` | consta que **no** salió (rechazo determinístico, 4xx) |
 | `send_unknown` | pudo salir (timeout, red, 5xx, 2xx ilegible) |
-| `blocked_recent` | la política dijo que no — una decisión, no un fallo |
+| `blocked_recent` | **LEGACY**: lo escribía el cooldown. Ninguna ejecución lo produce ya |
 
 El criterio `failed` vs `send_unknown` es el mismo que usa Agent Core y vive en
 un solo sitio: `@/lib/kapso/send-outcome`.
 
 ## Motivos
 
-| `reason` | Origen | ¿Cooldown? |
-|---|---|---|
-| `explicit_request` | el cliente lo pidió: `isMenuIntent` (ruta determinística) o `isExplicitMenuRequest` (ruta del agente) | no |
-| `explicit_resend` | "no me llegó", "mandámelo otra vez" | no |
-| `agent_suggestion` | nadie lo pidió; al agente le pareció útil | **sí, 15 min** |
-| `qa_trigger` | `TESTMENU9842` | no |
+| `reason` | Origen |
+|---|---|
+| `explicit_request` | el cliente lo pidió: `isMenuIntent` (ruta determinística) o `isExplicitMenuRequest` (ruta del agente) |
+| `explicit_resend` | "no me llegó", "mandámelo otra vez" |
+| `agent_suggestion` | nadie lo pidió; al agente le pareció útil |
+| `qa_trigger` | `TESTMENU9842` |
 
 **El motivo lo decide el backend**, a partir de qué detector disparó. La tool
-`send_menu()` no lleva `force`, `bypass_cooldown` ni `explicit_resend`: no
-acepta **ningún** argumento, y el `reason` se fija dentro de la propia tool. El
-modelo puede pedir; no puede autorizarse.
+`send_menu()` no lleva `force` ni `reason`: no acepta **ningún** argumento, y el
+motivo se fija dentro de la propia tool.
 
-### Quién compra el bypass del cooldown
+Desde que se quitó el cooldown, `reason` es **observabilidad pura**: ningún
+camino del código se ramifica por él y los cuatro motivos envían igual. Se
+conserva porque responde una pregunta que seguirá importando —¿lo pidió el
+cliente o se le ocurrió al agente?— y es el dato con el que se calibrará el
+Conversation Guard.
 
-Fijar el motivo en `agent_suggestion` para **toda** llamada del agente producía
-un bug de producto:
+### Cómo se decide en la ruta del agente
 
-```
-cliente: "mandme la carta otra vez"   (con un CTA de hace dos minutos)
-modelo:  entiende bien → send_menu()
-backend: agent_suggestion → cooldown → blocked_recent
-```
+El backend clasifica el **entrante real del turno** —no la salida del modelo—
+con `isExplicitMenuRequest` (`src/lib/agent/business/menu-request.ts`):
 
-El cliente pidió algo explícitamente y no lo recibió. El cooldown existe para
-que **nosotros** no seamos pesados, no para racionar lo que alguien pide.
-
-Así que el backend clasifica el **entrante real del turno** —no la salida del
-modelo— con `isExplicitMenuRequest` (`src/lib/agent/business/menu-request.ts`):
-
-| El cliente… | `reason` | Cooldown |
-|---|---|---|
-| nombra el menú o la carta | `explicit_request` | no |
-| pregunta cualquier otra cosa | `agent_suggestion` | sí |
+| El cliente… | `reason` |
+|---|---|
+| nombra el menú o la carta | `explicit_request` |
+| pregunta cualquier otra cosa | `agent_suggestion` |
 
 No es `menu-intent.ts` y no debe convertirse en él. `isMenuIntent` **dispara**
-el pipeline determinístico y por eso reconoce frases enteras; esto es un
-**permiso** que solo se evalúa cuando el modelo ya decidió enviar, así que le
-basta con dos sustantivos. Entender "mandme la carta" sigue siendo trabajo del
-modelo — de hecho `isMenuIntent` no la reconoce, y por eso el mensaje llega al
-agente.
+el pipeline determinístico y por eso reconoce frases enteras; esto solo se
+evalúa cuando el modelo ya decidió enviar, así que le basta con dos sustantivos.
+Entender "mandme la carta" sigue siendo trabajo del modelo — de hecho
+`isMenuIntent` no la reconoce, y por eso el mensaje llega al agente.
 
 La tolerancia a typos se limita a dos transformaciones que no pueden convertir
 otra palabra en estas: **letras repetidas** (`mennu`, `carrta`) y
 **transposición contigua** (`mneu`, `acrta`), más el plural. Se descarta la
 distancia de edición 1, que con palabras de cuatro y cinco letras se traga
-`menos`, `corta`, `carga` y `cara`. Y `no carga` es justo el reenvío ambiguo
-que esta fase decidió no resolver: no queremos resolverlo de rebote por un typo.
-
-El fallo cae del lado seguro: un falso negativo solo hace que el envío cuente
-como sugerencia; un falso positivo regalaría el bypass.
-
-`MENU_SUGGESTION_COOLDOWN_MINUTES` es política y vive en TypeScript, no en un
-CHECK — mismo precedente que `tool_rounds` en 0014. Cambiarlo no debe exigir
-una migración. Un envío que **no** salió no gasta cooldown: negarle el menú a
-alguien por un fallo nuestro sería castigarle por algo que no hizo.
+`menos`, `corta`, `carga` y `cara`. Equivocarse ya no cambia lo que recibe el
+cliente, solo la etiqueta — pero una etiqueta en la que no se puede confiar no
+sirve para medir nada.
 
 ## Memoria del automatismo
 
@@ -149,14 +141,20 @@ en el botón del CTA y en `menu_sessions` (hasheado). La fila del ledger dice
 ## Pendientes conocidos
 
 - **Reenvío ambiguo**: "mandámelo otra vez", "no me llegó" y "no abre" sin un
-  referente claro. Hoy caen en `agent_suggestion` y por tanto en el cooldown.
-  Resolverlos pide mirar el contexto (la memoria del automatismo ya deja la
-  huella del CTA), y eso es un clasificador aparte, no un typo más.
+  referente claro. Hoy quedan etiquetados como `agent_suggestion` — envían
+  igual, así que ya no es un problema de producto, solo de precisión del dato.
 - Reconciliar un `send_unknown` que sí salió: llegará su
   `whatsapp.message.sent` con `origin=cloud_api`.
 - Una fila `sent` cuya memoria conversacional falló queda sin mensaje en
   `agent_messages`. El ledger conserva la verdad; reconciliarlo es trabajo
   futuro.
-- Dos envíos exactamente simultáneos con `reason='agent_suggestion'` y WAMIDs
-  distintos pueden pasar los dos: la lectura del cooldown no es transaccional.
-  El límite aceptado es el mismo que se documentó para el resume.
+- `blocked_recent` sigue en el CHECK de 0015 y en el tipo `MenuDeliveryStatus`,
+  porque una fila vieja puede traerlo al leerse. Quitarlo del esquema exigiría
+  una migración que no compensa. Lo que ya no existe es un camino que lo
+  escriba, y el índice parcial `ix_menu_send_deliveries_recent` —creado para la
+  consulta del cooldown— queda como vestigio útil para cualquier consulta por
+  teléfono y recencia.
+- El **buffering nativo de Kapso** y el **Conversation Guard** son los que
+  tienen que contener ráfagas, bucles y flood. No pertenecen a `send_menu` ni a
+  este módulo: aquí no hay contexto para distinguir un cliente insistente de un
+  bucle.

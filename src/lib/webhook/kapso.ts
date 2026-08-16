@@ -352,8 +352,8 @@ async function processMessage(
       throw new MenuCtaSendError(sent.error);
     }
 
-    // `duplicate` = este WAMID ya se procesó. `blocked_recent` = la política lo
-    // detuvo. Ninguno es un fallo del webhook: el evento queda procesado.
+    // `duplicate` = este WAMID ya se procesó, así que no es un fallo del
+    // webhook: el evento queda procesado y no sale un segundo CTA.
     return { ok: true, handled: 'menu_cta', result: sent.result };
   }
 
