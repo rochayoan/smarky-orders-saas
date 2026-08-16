@@ -1,42 +1,67 @@
 import 'server-only';
 import { getKapsoClient } from './client';
+import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { createMenuSessionWithUrl } from '@/lib/menu/session-service';
+import { createMenuDeliveryStore } from '@/lib/menu/delivery-repository';
+import { dispatchMenu } from '@/lib/menu/dispatch';
+import { createMenuAutomationMemory } from '@/lib/agent/service';
 import type { SendMenuCta } from '@/lib/webhook/kapso';
 
 /**
- * Envío real del CTA URL "Ver menú" (server-only, Fase 5.2B).
+ * Cableado real del envío del CTA "Ver menú" (server-only).
  *
- * Orquesta:
- * 1. Crear sesión segura:
- *    - Resolver phone_number_id efectivo (evento → env → error)
- *    - Token reproducible via HMAC
- *    - INSERT con validación de integridad
- * 2. Construir URL con token opaco
- * 3. Enviar vía Kapso con el phone_number_id resuelto
+ * Desde 6D.2F.5A este archivo ya no orquesta nada: solo conecta las piezas al
+ * Shared Menu Dispatch, que es la única autoridad sobre el efecto. La secuencia
+ * —política, sesión, claim, envío, cierre, memoria— vive en `menu/dispatch`,
+ * probada sin red y sin Supabase.
  *
- * Idempotencia: reintento = mismo source_message_id + mismos datos → misma sesión y URL.
- * Error si datos inconsistentes: phone_number_id o customer_phone distintos.
+ * Cuando en 6D.2F.5B exista `send_menu()`, entrará por esta misma función de
+ * despacho con `reason: 'agent_suggestion'`. No habrá un segundo camino.
+ *
+ * REQUISITO OPERATIVO: la migración 0015 debe estar aplicada. Sin la tabla
+ * `menu_send_deliveries` el claim lanza y el evento queda `failed`
+ * (reintentable): se prefiere no enviar el menú antes que enviarlo sin control
+ * de idempotencia.
  */
 export const sendMenuCtaMessage: SendMenuCta = async ({
   toDigits,
   phoneNumberId,
   sourceMessageId,
+  reason,
 }) => {
   if (!sourceMessageId) {
     throw new Error('sendMenuCta: sourceMessageId required for idempotence');
   }
 
-  // 1. Crear sesión segura con phone_number_id efectivo resuelto.
-  const { session_url, effective_phone_number_id } = await createMenuSessionWithUrl({
-    source_message_id: sourceMessageId,
-    customer_phone: toDigits,
-    phone_number_id_from_event: phoneNumberId,
-  });
+  return dispatchMenu(
+    { customerPhone: toDigits, sourceMessageId, phoneNumberId, reason },
+    {
+      deliveries: createMenuDeliveryStore(getSupabaseAdmin()),
 
-  // 2. Enviar el CTA con la URL que incluye el token opaco.
-  // Usar el phone_number_id resuelto (mismo que se persistió en menu_sessions).
-  return getKapsoClient().sendMenuCtaUrl(toDigits, {
-    phoneNumberId: effective_phone_number_id,
-    menuUrl: session_url,
-  });
+      session: {
+        async createUrl({ sourceMessageId: id, customerPhone, phoneNumberIdFromEvent }) {
+          // Comportamiento intacto (6D.2E): reutiliza la sesión vigente no
+          // consumida y, si no la hay, crea una con token reproducible.
+          const created = await createMenuSessionWithUrl({
+            source_message_id: id,
+            customer_phone: customerPhone,
+            phone_number_id_from_event: phoneNumberIdFromEvent,
+          });
+          return {
+            sessionUrl: created.session_url,
+            effectivePhoneNumberId: created.effective_phone_number_id,
+          };
+        },
+      },
+
+      send: {
+        // El phone_number_id resuelto es el mismo que se persistió en
+        // `menu_sessions`: se envía por el número por el que llegó.
+        sendCta: ({ customerPhone, menuUrl, phoneNumberId: from }) =>
+          getKapsoClient().sendMenuCtaUrl(customerPhone, { phoneNumberId: from, menuUrl }),
+      },
+
+      memory: createMenuAutomationMemory(),
+    },
+  );
 };

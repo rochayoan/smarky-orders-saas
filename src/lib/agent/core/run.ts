@@ -1,3 +1,4 @@
+import { classifyKapsoSendFailure, type SendOutcome } from '@/lib/kapso/send-outcome';
 import { buildWorkingContext, contextWindowStart, CONTEXT_MAX_MESSAGES } from './context';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
 import type { AgentModel, AgentModelMessage } from './model';
@@ -63,23 +64,15 @@ export interface AgentTurnDeps {
  *   · http_error 5xx              → sin certeza suficiente sobre el resultado.
  *   · invalid_response            → 2xx ilegible: sin certeza.
  *   · timeout / network_error     → sin respuesta: sin certeza.
+ *
+ * El criterio vive en `@/lib/kapso/send-outcome` desde 6D.2F.5A: el envío del
+ * menú hace exactamente la misma pregunta, y tener dos copias de "cuándo es
+ * seguro reintentar" sería tener dos criterios.
  */
 export function classifySendFailure(
   result: Extract<AgentSendResult, { ok: false }>,
-): 'failed' | 'send_unknown' {
-  switch (result.error) {
-    case 'invalid_phone':
-    case 'invalid_text':
-    case 'invalid_body_text':
-    case 'invalid_image':
-      return 'failed';
-    case 'http_error':
-      return result.status !== undefined && result.status < 500 ? 'failed' : 'send_unknown';
-    default:
-      // invalid_response, timeout, network_error y cualquier error nuevo del
-      // transporte: sin certeza, se asume que PUDO salir.
-      return 'send_unknown';
-  }
+): SendOutcome {
+  return classifyKapsoSendFailure(result.error, result.status);
 }
 
 export async function runAgentTurn(

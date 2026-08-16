@@ -3,6 +3,8 @@ import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { getServerEnv } from '@/lib/env/env';
 import { normalizePhone } from '@/lib/phone';
 import { getKapsoClient } from '@/lib/kapso/client';
+import { MENU_CTA_BODY_TEXT } from '@/lib/kapso/messages';
+import type { MenuAutomationMemoryPort } from '@/lib/menu/dispatch';
 import { createAgentStore } from './memory/repository';
 import { handleHumanTakeover } from './control/takeover';
 import { resumeAgentConversation } from './control/resume';
@@ -91,6 +93,45 @@ function createKapsoSendPort(): AgentSendPort {
       return result.ok
         ? { ok: true, wamid: result.wamid }
         : { ok: false, error: result.error, status: result.status };
+    },
+  };
+}
+
+/**
+ * Memoria conversacional de los automatismos (Fase 6D.2F.5A).
+ *
+ * Cuando el backend manda el menú, el cliente VE un mensaje. Sin esto, el
+ * agente miraba el historial y encontraba dos mensajes del cliente seguidos,
+ * como si en medio no hubiera pasado nada — y podía ofrecer el menú que se
+ * acababa de enviar.
+ *
+ * Se persiste el texto REAL del CTA, no un marcador interno: el principio 4 de
+ * 0014 dice que `agent_messages` solo contiene mensajes reales del canal. La
+ * URL y el token NO se guardan; el enlace vive en el botón, no en la memoria.
+ */
+export function createMenuAutomationMemory(): MenuAutomationMemoryPort {
+  const store = createAgentStore(getSupabaseAdmin());
+
+  return {
+    async recordMenuSent({ customerPhone, providerMessageId, phoneNumberId, sentAt }) {
+      const conversation = await store.upsertConversation({
+        customerPhone,
+        providerConversationId: null,
+        providerPhoneNumberId: phoneNumberId,
+      });
+
+      await store.insertMessage({
+        agentConversationId: conversation.id,
+        providerMessageId,
+        providerConversationId: null,
+        direction: 'outbound',
+        role: 'assistant',
+        actor: 'automation',
+        content: MENU_CTA_BODY_TEXT,
+        contentType: 'interactive',
+        metadata: { action: 'send_menu', resource_type: 'menu' },
+        messageTimestamp: sentAt,
+      });
     },
   };
 }

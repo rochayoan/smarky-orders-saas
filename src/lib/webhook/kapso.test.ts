@@ -798,7 +798,7 @@ function textMessage(body: string, overrides: Record<string, unknown> = {}) {
 
 /** sendMenuCta falso: captura las llamadas y devuelve el resultado indicado. */
 function fakeSendCta(
-  result: Awaited<ReturnType<SendMenuCta>> = { ok: true, wamid: 'wamid.CTA' },
+  result: Awaited<ReturnType<SendMenuCta>> = { result: 'sent', deliveryId: 'del-cta', wamid: 'wamid.CTA' },
 ) {
   const calls: SendMenuCtaInput[] = [];
   const fn: SendMenuCta = async (input) => {
@@ -851,6 +851,18 @@ describe('handleKapsoWebhook — CTA "Ver menú" (Fase 5.2A)', () => {
     const sender = fakeSendCta();
     await callTrigger(store, sender);
     expect(sender.calls[0].toDigits).toBe(CUSTOMER_PHONE);
+  });
+
+  it('el motivo lo decide el webhook: QA y petición real se distinguen (6D.2F.5A)', async () => {
+    // El `reason` no viaja nunca desde fuera: se deduce de QUÉ detector
+    // disparó. Es lo que permite que el cooldown se aplique solo donde debe.
+    const qa = fakeSendCta();
+    await callTrigger(new FakeStore(), qa, MENU_TRIGGER_TEXT);
+    expect(qa.calls[0].reason).toBe('qa_trigger');
+
+    const cliente = fakeSendCta();
+    await callTrigger(new FakeStore(), cliente, 'menu');
+    expect(cliente.calls[0].reason).toBe('explicit_request');
   });
 
   it('usa el phone_number_id del evento entrante', async () => {
@@ -929,7 +941,7 @@ describe('handleKapsoWebhook — CTA "Ver menú" (Fase 5.2A)', () => {
 
   it('si Kapso falla: evento failed, 500 y reintentable', async () => {
     const store = new FakeStore();
-    const sender = fakeSendCta({ ok: false, error: 'http_error', status: 503 });
+    const sender = fakeSendCta({ result: 'send_unknown', deliveryId: 'del-cta', error: 'send.http_error' });
 
     const res = await callTrigger(store, sender);
 
@@ -937,11 +949,16 @@ describe('handleKapsoWebhook — CTA "Ver menú" (Fase 5.2A)', () => {
     expect(res.outcome).toBe('failed');
     const row = [...store.rows.values()][0];
     expect(row.status).toBe('failed');
-    // El motivo no filtra teléfono, API key ni URL.
-    expect(row.error).toBe('menu_cta_send_failed:http_error');
+    // El motivo no filtra teléfono, API key ni URL. Desde 6D.2F.5A el código
+    // viene del despacho y conserva su prefijo `send.`, igual que en
+    // `agent_runs.error_code`.
+    expect(row.error).toBe('menu_cta_send_failed:send.http_error');
     expect(row.error).not.toContain(CUSTOMER_PHONE);
 
-    // Reintento con la misma key: el claim atómico permite reprocesar y enviar.
+    // Reintento con la misma key: el claim de `webhook_events` permite
+    // reprocesar el evento. Si vuelve a enviarse o no ya no lo decide el
+    // webhook sino el ledger del despacho — en producción encontraría el claim
+    // y respondería `duplicate` (ver menu/dispatch.test.ts).
     const retrySender = fakeSendCta();
     const retry = await callTrigger(store, retrySender);
     expect(retry.status).toBe(200);

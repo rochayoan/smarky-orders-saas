@@ -712,7 +712,7 @@ describe('webhook + agent — historial entrante', () => {
     const sent: string[] = [];
     const sendMenuCta: SendMenuCta = async (input) => {
       sent.push(input.sourceMessageId);
-      return { ok: true, wamid: 'wamid.CTA' } as Awaited<ReturnType<SendMenuCta>>;
+      return { result: 'sent', deliveryId: 'del-cta', wamid: 'wamid.CTA' } as Awaited<ReturnType<SendMenuCta>>;
     };
 
     const res = await call(raw, headers(raw), { store: events, sendMenuCta, agentChannel: channel });
@@ -740,7 +740,7 @@ describe('webhook + agent — historial entrante', () => {
     // Después el cliente escribe el trigger del menú.
     const raw = inboundBody({ id: 'wamid.IN_2', text: { body: MENU_TRIGGER_TEXT } });
     const sendMenuCta: SendMenuCta = async () =>
-      ({ ok: true, wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
+      ({ result: 'sent', deliveryId: 'del-cta', wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
 
     const res = await call(raw, headers(raw, { idempotencyKey: 'in-2' }), {
       store: events,
@@ -806,7 +806,7 @@ describe('webhook + agent — un fallo de historial NO pierde el mensaje', () =>
     const raw = inboundBody({ text: { body: MENU_TRIGGER_TEXT } });
     const hdrs = headers(raw, { idempotencyKey: 'retry-1' });
     const sendMenuCta: SendMenuCta = async () =>
-      ({ ok: true, wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
+      ({ result: 'sent', deliveryId: 'del-cta', wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
 
     const failed = await call(raw, hdrs, {
       store: events,
@@ -876,7 +876,7 @@ describe('webhook + agent — P: sin agentChannel el comportamiento es el de ant
   it('entrante sin Agent Core: cuerpo sin agent_history y sin escrituras agent_*', async () => {
     const raw = inboundBody({ text: { body: MENU_TRIGGER_TEXT } });
     const sendMenuCta: SendMenuCta = async () =>
-      ({ ok: true, wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
+      ({ result: 'sent', deliveryId: 'del-cta', wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
 
     const res = await call(raw, headers(raw), { store: events, sendMenuCta });
 
@@ -961,7 +961,7 @@ describe('webhook + agent — O: los caminos determinísticos no cambian', () =>
 
 describe('webhook + agent core — el agente no toca las rutas determinísticas', () => {
   const CTA_OK: SendMenuCta = async () =>
-    ({ ok: true, wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
+    ({ result: 'sent', deliveryId: 'del-cta', wamid: 'wamid.CTA' }) as Awaited<ReturnType<SendMenuCta>>;
 
   it('TESTMENU9842 se atiende por la ruta determinística, con CERO agente', async () => {
     const raw = inboundBody({ text: { body: MENU_TRIGGER_TEXT } });

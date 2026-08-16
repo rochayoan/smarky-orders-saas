@@ -16,7 +16,7 @@ import type { AgentChannelPort, HumanTakeoverResult } from '@/lib/agent/core/typ
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
 import type { EnsureLocationResult } from '@/lib/orders/location';
 import type { AttachLocationInput, AttachLocationResult } from '@/lib/orders/attach-location';
-import type { KapsoSendResult } from '@/lib/kapso/transport';
+import type { DispatchMenuResult, MenuSendReason } from '@/lib/menu/dispatch';
 
 /**
  * Webhook de Kapso — seguridad, idempotencia y procesamiento de `nfm_reply`
@@ -73,10 +73,19 @@ export interface SendMenuCtaInput {
   phoneNumberId: string | null;
   /** wamid del mensaje entrante (source_message_id), para idempotencia. */
   sourceMessageId: string;
+  /**
+   * Con qué autoridad se pide el menú (Fase 6D.2F.5A). Lo decide ESTE módulo a
+   * partir de qué detector disparó, nunca un parámetro que venga de fuera.
+   */
+  reason: MenuSendReason;
 }
 
-/** Envío del CTA "Ver menú" inyectado (la implementación real usa Kapso). */
-export type SendMenuCta = (input: SendMenuCtaInput) => Promise<KapsoSendResult>;
+/**
+ * Envío del CTA "Ver menú" inyectado. La implementación real es el Shared Menu
+ * Dispatch, que reclama el envío en `menu_send_deliveries` antes de llamar a
+ * Kapso; por eso el resultado ya no es el del transporte sino el del despacho.
+ */
+export type SendMenuCta = (input: SendMenuCtaInput) => Promise<DispatchMenuResult>;
 
 /**
  * Cotización de delivery dinámico inyectada (Fase 6D.2C). La implementación real
@@ -120,9 +129,10 @@ export class LocationAttachRetryError extends Error {
  * responde 500, para que Kapso reintente. El mensaje solo lleva el código
  * de error tipado (nunca teléfono, API key ni body).
  *
- * Garantía: "at least once" — la sesión se creó y se persistió. Si el envío
- * a Kapso falla, el reintento reutilizará la misma sesión y URL (idempotente).
- * No hay garantía de "exactly once" a nivel de entrega HTTP a Kapso.
+ * Desde 6D.2F.5A el reintento ya no vuelve a enviar: `menu_send_deliveries`
+ * guarda un claim por `source_message_id`, así que el reproceso encuentra la
+ * fila y responde `duplicate`. El 500 sigue existiendo para que el evento
+ * quede reintentable y termine cerrándose, no para repetir el efecto.
  */
 export class MenuCtaSendError extends Error {
   constructor(code: string) {
@@ -330,13 +340,21 @@ async function processMessage(
       toDigits,
       phoneNumberId: ctx.phoneNumberId,
       sourceMessageId,
+      // El trigger de QA se distingue de la petición real del cliente: misma
+      // acción, distinta procedencia, y en el ledger se ve cuál fue cuál.
+      reason: isMenuTriggerMessage(message) ? 'qa_trigger' : 'explicit_request',
     });
-    if (!sent.ok) {
-      // Fallo de envío: evento failed + 500 para permitir reintento de Kapso.
+
+    if (sent.result === 'failed' || sent.result === 'send_unknown') {
+      // Igual que antes: evento failed + 500 para permitir el reintento de
+      // Kapso. Lo que cambia es que ahora ese reintento es SEGURO — encuentra
+      // el claim y responde `duplicate` en vez de mandar un segundo CTA.
       throw new MenuCtaSendError(sent.error);
     }
 
-    return { ok: true, handled: 'menu_cta', result: 'sent' };
+    // `duplicate` = este WAMID ya se procesó. `blocked_recent` = la política lo
+    // detuvo. Ninguno es un fallo del webhook: el evento queda procesado.
+    return { ok: true, handled: 'menu_cta', result: sent.result };
   }
 
   // Ubicación entrante (Fase 3.3B): se comprueba antes que nfm_reply porque
