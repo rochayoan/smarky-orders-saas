@@ -101,24 +101,54 @@ describe('prompt — explorar vs. preguntar un dato', () => {
    * la obedezca: eso solo lo puede demostrar el modelo real. Un fake model
    * contestaría lo que el test le dictara.
    */
-  it('separa las dos herramientas por lo que el cliente necesita', () => {
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Cuál de las dos herramientas usar/);
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Si el cliente quiere VER lo que hay/);
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Si el cliente pregunta un DATO CONCRETO/);
-  });
-
-  it('una pregunta amplia se contesta con el menú, no reescribiéndolo', () => {
-    // El CTA es una experiencia visual mejor que un muro de texto en WhatsApp,
-    // y además no gasta tokens en repetir lo que ya existe.
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/se ve muchísimo mejor en el botón/);
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no lo enumeres: mándalo/);
-  });
-
-  it('la regla es semántica: no depende de las palabras que use el cliente', () => {
-    // Si esto se leyera como una lista de frases, acabaríamos con el zoo de
-    // keywords que toda la fase evita.
+  it('el criterio es CUÁNTOS productos habría que nombrar, no la formulación', () => {
+    // La versión anterior separaba "explorar" de "preguntar un dato", y
+    // "¿qué hamburguesas tienen?" cae en los dos lados. Contar productos sí
+    // tiene una respuesta única.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/cuenta cuántos productos tendrías que/);
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
-      /qué necesita el cliente, no las\s+palabras que usó/,
+      /VARIOS productos, una categoría entera o "lo que hay" ⇒ send_menu/,
+    );
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/UNO o DOS productos concretos ⇒ get_menu_items/);
+  });
+
+  it('nombra las preguntas de categoría que fallaron en Production', () => {
+    // "q hamburguesas tienen?" se contestó enumerando el catálogo. Estas
+    // formulaciones quedan resueltas explícitamente del lado del menú.
+    for (const pregunta of [
+      'qué tienen?',
+      'qué hamburguesas',
+      'qué bebidas manejan?',
+      'qué opciones hay?',
+      'qué puedo pedir?',
+    ]) {
+      expect(LA_FIJA_SYSTEM_PROMPT, pregunta).toContain(pregunta);
+    }
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/MANDANDO el menú, no escribiéndolo/);
+  });
+
+  it('la regla anti-enumeración es explícita y se puede autoaplicar', () => {
+    // Redactada como algo que el modelo puede comprobar sobre su propio
+    // borrador: "si te descubres enumerando, elegiste mal".
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/REGLA DURA: nunca reescribas el catálogo/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /Si te descubres\s+enumerando productos, la respuesta correcta era mandar el menú/,
+    );
+  });
+
+  it('una categoría no cuenta como pregunta puntual, aunque lo parezca', () => {
+    // El error concreto que la versión anterior inducía: "qué extras hay"
+    // estaba puesto como EJEMPLO de dato concreto, y el modelo generalizó a
+    // "qué hamburguesas hay".
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /Preguntar por una categoría NO es una pregunta puntual/,
+    );
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/"qué extras hay" o "qué bebidas tienen"/);
+  });
+
+  it('la decisión sigue siendo semántica, no una lista de frases', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /cuántos productos tendría que nombrar la respuesta, no las/,
     );
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/con faltas o a medias/);
   });
@@ -129,16 +159,26 @@ describe('prompt — explorar vs. preguntar un dato', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no mandes el menú entero en vez de\s+contestarlo/);
   });
 
-  it('tras el CTA, una frase corta o ninguna — nunca el menú otra vez', () => {
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/una\s+frase corta basta si aporta algo/);
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/quedarte callado también vale/);
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/repetir el contenido del\s+menú/);
+  it('tras el CTA, una frase que empuje al botón — o silencio', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/una frase corta que empuje al botón/);
+    // La etiqueta real del botón, para no mandar a nadie a uno que no existe.
+    expect(LA_FIJA_SYSTEM_PROMPT).toContain('Ver');
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/quedarte callado también vale/i);
+  });
+
+  it('prohíbe la coletilla exacta que apareció en Production', () => {
+    // La respuesta real terminó en "¿Querés que te cuente precios o algo más?",
+    // que después de mandar el menú deshace justo lo que se acaba de hacer.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /ni preguntar si quiere que le cuentes los precios/,
+    );
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/volver a ofrecerlos deshace lo que acabas de/);
   });
 
   it('el dato concreto sigue exigiendo la herramienta: el grounding no se afloja', () => {
     // El ajuste es de UX. Si el agente afirma un precio, sigue teniendo que
     // haberlo consultado.
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/usa get_menu_items y contesta ese dato/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/get_menu_items, y contestas ese dato/);
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No contestes de\s+memoria/);
   });
 });

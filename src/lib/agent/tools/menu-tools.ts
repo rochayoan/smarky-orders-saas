@@ -56,10 +56,11 @@ export function createGetMenuItemsTool(catalog: MenuCatalogPort): AgentTool {
       name: GET_MENU_ITEMS,
       description:
         'Consulta el menú real de La Fija: nombre, precio y categoría de cada ' +
-        'producto disponible. Úsala para responder una pregunta CONCRETA: ' +
-        'cuánto cuesta algo, si existe un producto, qué extras hay. No ' +
-        'respondas de memoria. Si lo que el cliente quiere es ver las opciones, ' +
-        'usa send_menu en vez de enumerárselas.',
+        'producto disponible. Úsala SOLO para una pregunta PUNTUAL sobre uno o ' +
+        'dos productos concretos: cuánto cuesta algo, si existe tal producto. ' +
+        'NO la uses para responder qué hay, qué opciones existen ni qué ' +
+        'contiene una categoría entera (hamburguesas, bebidas, extras): eso se ' +
+        'responde con send_menu. Nunca respondas de memoria.',
       parameters: NO_ARGUMENTS,
     },
     async execute() {
@@ -135,9 +136,11 @@ export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
       name: SEND_MENU,
       description:
         'Envía al cliente el menú interactivo de La Fija por WhatsApp. Úsala ' +
-        'cuando quiera VER o EXPLORAR lo que hay ("qué tienen?", "qué ' +
-        'hamburguesas hay?", "mostrame las opciones") o elegir productos para ' +
-        'pedir. Se ve mejor que enumerar el catálogo en texto.',
+        'SIEMPRE que la respuesta tendría que enumerar VARIOS productos, una ' +
+        'CATEGORÍA entera o lo que hay disponible: "qué tienen?", "qué ' +
+        'hamburguesas hay?", "qué bebidas tienen?", "qué extras hay?", "qué ' +
+        'opciones hay?". También cuando el cliente quiera elegir para pedir. ' +
+        'Mandar el menú es mejor que reescribir el catálogo en el chat.',
       parameters: NO_ARGUMENTS,
     },
     async execute(context: AgentToolContext): Promise<AgentToolOutcome> {

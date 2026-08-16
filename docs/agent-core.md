@@ -88,10 +88,12 @@ no queda nada que validar más allá de "vino vacío".
 
 ### Cuál se usa para qué
 
-| El cliente… | Herramienta |
+El criterio es **cuántos productos tendría que nombrar la respuesta**:
+
+| La respuesta nombraría… | Herramienta |
 |---|---|
-| quiere **ver** lo que hay ("qué tienen?", "qué hamburguesas hay?") | `send_menu` |
-| pregunta un **dato concreto** ("cuánto cuesta La Fija?", "tienen gaseosa de dos litros?") | `get_menu_items` |
+| varios productos, una categoría entera, "lo que hay" | `send_menu` |
+| uno o dos productos concretos | `get_menu_items` |
 
 Reescribir el catálogo entero en un chat es peor experiencia que el CTA, que ya
 existe y se ve mucho mejor — y encima gasta tokens en repetir algo que el
@@ -99,13 +101,25 @@ cliente puede abrir de un toque. Las dos juntas en el mismo turno son ruido:
 CTA **o** dato, no ambos, salvo que el cliente pidiera las dos cosas.
 
 La regla es **semántica y vive en el prompt y en las descripciones de las
-tools**, no en una lista de frases: sale de qué necesita el cliente, no de qué
-palabras usó. Nada de esto toca `menu-intent.ts` ni añade keywords.
+tools**, no en una lista de frases. Nada de esto toca `menu-intent.ts` ni añade
+keywords.
 
-Es un ajuste posterior al primer smoke de producción, así que queda dicho: la
-pregunta `"q hamburguesas tienen?"` se resolvió entonces con `get_menu_items` y
-eso demostró la infraestructura, pero con esta política **debería preferir
-`send_menu`**. La validación semántica va contra el modelo real, no con un fake.
+**Por qué se formula contando productos.** La primera versión separaba
+"explorar" de "preguntar un dato", y `"q hamburguesas tienen?"` cae honestamente
+en los dos lados: es una pregunta, y su respuesta es una lista. En el smoke de
+producción el modelo la leyó como dato y enumeró las cuatro hamburguesas.
+Contribuyó un error propio: la descripción de `get_menu_items` traía **"qué
+extras hay"** como ejemplo de pregunta concreta — una categoría disfrazada de
+dato puntual—, y generalizar de ahí a "qué hamburguesas hay" es exactamente lo
+que un modelo debe hacer. Contar productos no tiene ese doble filo: la respuesta
+es una y el propio modelo puede comprobarla sobre su borrador.
+
+Se refuerza con una regla que el modelo puede autoaplicar: *si te descubres
+enumerando productos, la respuesta correcta era mandar el menú*.
+
+Y una prohibición nacida del caso real: después del CTA, **no volver a ofrecer
+los precios**. La respuesta de producción terminó en *"¿Querés que te cuente
+precios o algo más?"*, que deshace justo lo que el CTA acaba de resolver.
 
 El grounding no se afloja: si el agente afirma un precio o un producto, tiene
 que haberlo consultado. Recomendaciones subjetivas, ingredientes, dieta y

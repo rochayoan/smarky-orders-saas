@@ -125,14 +125,21 @@ describe('get_menu_items — datos reales y mínimos', () => {
     expect(executed.output).not.toContain('connection refused');
   });
 
-  it('su descripción manda las preguntas amplias a send_menu', () => {
-    // La descripción de la tool viaja al modelo en CADA turno, igual que el
-    // prompt: si aquí siguiera diciendo "úsala siempre que pregunten qué hay",
-    // la política de UX nueva pelearía contra su propia herramienta.
+  it('su descripción la limita a uno o dos productos, y excluye categorías', () => {
+    // La descripción viaja al modelo en CADA turno, igual que el prompt. La
+    // versión anterior ponía "qué extras hay" como ejemplo de pregunta
+    // concreta — una CATEGORÍA presentada como dato puntual — y el modelo
+    // generalizó a "qué hamburguesas hay". El ejemplo enseñaba lo contrario de
+    // lo que la regla pretendía.
     const tool = createGetMenuItemsTool({ listForModel: async () => ITEMS });
+    const { description } = tool.definition;
 
-    expect(tool.definition.description).toMatch(/pregunta CONCRETA/);
-    expect(tool.definition.description).toMatch(/usa send_menu en vez de enumerárselas/);
+    expect(description).toMatch(/pregunta PUNTUAL sobre uno o \s*dos productos concretos/);
+    expect(description).toMatch(/NO la uses para responder qué hay/);
+    expect(description).toMatch(/categoría entera \(hamburguesas, bebidas, extras\)/);
+    expect(description).toMatch(/eso se \s*responde con send_menu/);
+    // Y ya no queda ningún ejemplo de categoría del lado equivocado.
+    expect(description).not.toMatch(/qué extras hay\b(?!\?")/);
   });
 
   it('el catálogo vacío se entrega vacío, sin rellenar con nada', async () => {
@@ -246,11 +253,17 @@ describe('send_menu — delega, nunca reimplementa', () => {
     }
   });
 
-  it('su descripción dice que explorar se resuelve con el CTA', () => {
+  it('su descripción reclama las categorías y los conjuntos de opciones', () => {
     const tool = createSendMenuTool(fakeDispatcher({ result: 'blocked_recent', deliveryId: 'd' }).port);
+    const { description } = tool.definition;
 
-    expect(tool.definition.description).toMatch(/VER o EXPLORAR/);
-    expect(tool.definition.description).toMatch(/mejor que enumerar el catálogo/);
+    expect(description).toMatch(/enumerar VARIOS productos, una \s*CATEGORÍA entera/);
+    expect(description).toMatch(/mejor que reescribir el catálogo/);
+    // Las formulaciones de categoría, nombradas una por una: son las que en
+    // Production se fueron por el camino equivocado.
+    for (const pregunta of ['qué hamburguesas hay?', 'qué bebidas tienen?', 'qué extras hay?']) {
+      expect(description, pregunta).toContain(pregunta);
+    }
   });
 
   it('el cooldown se ve desde la tool: blocked_recent NO es un envío', async () => {
