@@ -1,0 +1,122 @@
+import type { AgentToolCall, AgentToolDefinition } from '@/lib/agent/core/model';
+
+/**
+ * Registro y ejecución de herramientas — módulo PURO (Fase 6D.2F.5B).
+ *
+ * El modelo entiende la intención; las herramientas consultan y solicitan; el
+ * BACKEND conserva la autoridad. Esa última parte es lo que este archivo
+ * protege: el modelo elige QUÉ herramienta llamar, y nada más. No decide
+ * parámetros que no existan, no alcanza Supabase, no construye URLs y no puede
+ * pedir que se salte una política.
+ *
+ * Todo fallo es FAIL-SAFE: una tool desconocida o unos argumentos inválidos no
+ * tumban el turno, devuelven un resultado de error que el modelo puede leer y
+ * con el que puede disculparse. Lanzar aquí convertiría una alucinación del
+ * modelo en un 500 del webhook.
+ */
+
+/** Contexto del turno. Lo pone el core, NUNCA el modelo. */
+export interface AgentToolContext {
+  /** Dígitos normalizados del cliente. */
+  customerPhone: string;
+  /** WAMID del entrante que abrió el turno: la idempotencia cuelga de aquí. */
+  sourceMessageId: string;
+  phoneNumberId: string | null;
+  /**
+   * Texto REAL del entrante que abrió el turno.
+   *
+   * Viene del payload del proveedor, no de la salida del modelo: es lo que hace
+   * que una clasificación hecha en backend siga siendo del backend. El modelo
+   * puede escribir lo que quiera en su respuesta; esto no lo puede tocar.
+   */
+  inboundText: string;
+}
+
+export interface AgentTool {
+  definition: AgentToolDefinition;
+  /** Devuelve algo serializable a JSON. Nunca secretos. */
+  execute(context: AgentToolContext): Promise<unknown>;
+}
+
+export type AgentToolRegistry = readonly AgentTool[];
+
+/** Resultado saneado que se devuelve al modelo como `function_call_output`. */
+export interface ExecutedTool {
+  callId: string;
+  name: string;
+  /** JSON serializado. Es lo único que el modelo llega a ver. */
+  output: string;
+  /** `false` cuando la llamada ni siquiera pudo ejecutarse (fail-safe). */
+  ok: boolean;
+}
+
+/** Esquema de una tool SIN argumentos, en la forma que exige `strict: true`. */
+export const NO_ARGUMENTS = {
+  type: 'object',
+  properties: {},
+  required: [],
+  additionalProperties: false,
+} as const;
+
+/**
+ * ¿Los argumentos son aceptables?
+ *
+ * Las tools de esta fase no reciben ninguno, así que se admite lo vacío en sus
+ * formas razonables y se rechaza cualquier otra cosa. Que el modelo mande
+ * campos inventados es señal de que entendió mal, y seguir adelante con ellos
+ * sería darle una autoridad que no tiene.
+ */
+export function hasNoArguments(rawArguments: string): boolean {
+  const trimmed = rawArguments.trim();
+  if (trimmed === '' || trimmed === '{}') return true;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  return Object.keys(parsed as Record<string, unknown>).length === 0;
+}
+
+export async function executeToolCall(
+  call: AgentToolCall,
+  registry: AgentToolRegistry,
+  context: AgentToolContext,
+): Promise<ExecutedTool> {
+  const tool = registry.find((t) => t.definition.name === call.name);
+
+  // Tool inexistente: el modelo se inventó un nombre. Se le dice, y sigue.
+  if (!tool) {
+    return {
+      callId: call.callId,
+      name: call.name,
+      ok: false,
+      output: JSON.stringify({ error: 'unknown_tool' }),
+    };
+  }
+
+  if (!hasNoArguments(call.arguments)) {
+    return {
+      callId: call.callId,
+      name: call.name,
+      ok: false,
+      output: JSON.stringify({ error: 'invalid_arguments' }),
+    };
+  }
+
+  try {
+    const result = await tool.execute(context);
+    return { callId: call.callId, name: call.name, ok: true, output: JSON.stringify(result) };
+  } catch {
+    // El detalle del fallo se queda aquí: puede llevar el mensaje de Supabase,
+    // y eso no viaja a OpenAI.
+    return {
+      callId: call.callId,
+      name: call.name,
+      ok: false,
+      output: JSON.stringify({ error: 'tool_failed' }),
+    };
+  }
+}

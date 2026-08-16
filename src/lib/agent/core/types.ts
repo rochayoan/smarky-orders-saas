@@ -172,6 +172,12 @@ export interface FinishAgentRunInput {
   /** Obligatorio en `skipped_paused`. */
   skippedAtBarrier?: AgentRunBarrier | null;
   model?: string | null;
+  /**
+   * Rondas de herramientas gastadas (Fase 6D.2F.5B). La columna existe desde
+   * 0014, así que esto NO necesita migración. Es un CONTADOR: qué herramientas
+   * fueron no cabe en `agent_runs` y va al log estructurado, saneado.
+   */
+  toolRounds?: number;
 }
 
 /**

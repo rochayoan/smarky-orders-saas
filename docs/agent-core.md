@@ -75,6 +75,57 @@ El comportamiento semántico se mide con `docs/agent-eval-grounded.md` contra el
 modelo real. **No se ejecuta desde `npm test`**: un modelo falso no puede
 demostrar que el real no inventa.
 
+## Herramientas (Fase 6D.2F.5B)
+
+Dos, y ninguna recibe argumentos. No es una simplificación temporal: sin
+parámetros no hay `force`, no hay `bypass_cooldown`, no hay filtros inventados y
+no queda nada que validar más allá de "vino vacío".
+
+| Tool | Qué hace | Autoridad |
+|---|---|---|
+| `get_menu_items` | nombre, precio y categoría de los productos activos | lee `menu_items`, la misma fuente que el resto del sistema |
+| `send_menu` | envía el CTA del menú | delega en `dispatchMenu`; el `reason` lo pone el backend |
+
+Lo que el modelo ve de cada producto es **más pobre** que la fila de base: sin
+`id`, sin `code`, sin `is_active`, sin `sort_order`, sin timestamps. Y el
+resultado incluye una nota explícita de que **no hay ingredientes ni alérgenos**
+— porque una ausencia implícita el modelo la rellena deduciendo del nombre.
+
+La `description` es el **copy de vitrina** que el cliente ya lee en `/menu`
+(`PRODUCT_DESCRIPTIONS`), no una ficha técnica. Puede repetirse tal cual; de
+ella **no** se concluye vegetariano, vegano, sin carne, sin gluten, libre de
+alérgenos ni seguro para una alergia. La regla dura de alérgenos no la afloja
+nada de esto.
+
+`send_menu` devuelve solo `{sent, status}`: ni URL, ni token, ni WAMID, ni id de
+la entrega. El enlace vive en el botón del CTA, no en la conversación con
+OpenAI.
+
+El **motivo** del envío lo decide el backend leyendo el entrante real del turno:
+si el cliente nombró el menú va como `explicit_request` (sin cooldown) y si no,
+como `agent_suggestion` (cooldown de 15 min). El detalle está en
+`docs/menu-dispatch.md`; lo que importa aquí es que el modelo no participa en
+esa decisión, ni siquiera indirectamente: la tool no acepta argumentos y el
+texto que se clasifica no es suyo.
+
+### Tool loop
+
+`MAX_TOOL_STEPS = 3` rondas por turno. Política en TypeScript, como el cooldown
+del menú: el CHECK de `agent_runs.tool_rounds` solo exige que no sea negativo.
+
+Pasado el tope, el run se cierra en `failed` con `tool.max_steps_exceeded`
+**sin volver a llamar al modelo** y sin enviar nada.
+
+Fail-safe en las dos formas en que el modelo puede equivocarse: una tool que no
+existe devuelve `{error:'unknown_tool'}` y unos argumentos inventados
+`{error:'invalid_arguments'}`, sin ejecutar nada. Lanzar convertiría una
+alucinación en un 500 del webhook.
+
+Observabilidad: `agent_runs.tool_rounds` guarda el contador. **Qué**
+herramientas fueron no cabe en la tabla, así que va al log estructurado
+(`agent_tools_used`) con los nombres y nada más — nunca argumentos ni
+resultados. Añadir una columna sería una migración, y esta fase no la necesita.
+
 ## Fail-closed
 
 Ninguna combinación parcial amplía el alcance:

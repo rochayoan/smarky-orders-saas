@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import type {
   AgentModel,
-  AgentModelMessage,
+  AgentModelInput,
   AgentModelOptions,
   AgentModelResult,
+  AgentToolCall,
 } from '@/lib/agent/core/model';
 
 /**
@@ -84,6 +85,10 @@ const responsesSchema = z.object({
     .array(
       z.object({
         type: z.string(),
+        // Presentes solo en los items `function_call`.
+        call_id: z.string().optional(),
+        name: z.string().optional(),
+        arguments: z.string().optional(),
         content: z
           .array(
             z.object({
@@ -100,14 +105,39 @@ const responsesSchema = z.object({
 
 type ParsedResponse = z.infer<typeof responsesSchema>;
 
-/** Recorre la estructura completa: nunca asume posiciones. */
-function extractOutput(parsed: ParsedResponse): { text: string; refused: boolean } {
+/**
+ * Recorre la estructura completa: nunca asume posiciones.
+ *
+ * `output[]` mezcla items de tipos distintos —`reasoning`, `message`,
+ * `function_call`, y lo que el proveedor añada mañana— y el orden no está
+ * garantizado. Se clasifica POR TIPO y se ignora en silencio lo desconocido.
+ */
+function extractOutput(parsed: ParsedResponse): {
+  text: string;
+  refused: boolean;
+  toolCalls: AgentToolCall[];
+} {
   const chunks: string[] = [];
+  const toolCalls: AgentToolCall[] = [];
   let refused = false;
 
   for (const item of parsed.output ?? []) {
+    if (item.type === 'function_call') {
+      // Sin `call_id` no hay forma de devolver el resultado al modelo, así que
+      // un item incompleto se descarta en vez de inventarle un id.
+      if (typeof item.call_id === 'string' && typeof item.name === 'string') {
+        toolCalls.push({
+          callId: item.call_id,
+          name: item.name,
+          // Ausente = sin argumentos. El validador de cada tool decide.
+          arguments: typeof item.arguments === 'string' ? item.arguments : '{}',
+        });
+      }
+      continue;
+    }
+
     // Solo los items de mensaje llevan texto para el cliente. `reasoning` y
-    // las llamadas a herramientas se ignoran a propósito.
+    // cualquier otro tipo se ignoran a propósito.
     if (item.type !== 'message') continue;
 
     for (const part of item.content ?? []) {
@@ -119,7 +149,7 @@ function extractOutput(parsed: ParsedResponse): { text: string; refused: boolean
     }
   }
 
-  return { text: chunks.join('').trim(), refused };
+  return { text: chunks.join('').trim(), refused, toolCalls };
 }
 
 export interface OpenAiAdapterConfig {
@@ -154,7 +184,7 @@ export function createOpenAiModel(cfg: OpenAiAdapterConfig): AgentModel {
     model,
 
     async complete(
-      messages: readonly AgentModelMessage[],
+      messages: readonly AgentModelInput[],
       options: AgentModelOptions = {},
     ): Promise<AgentModelResult> {
       if (!cfg.apiKey || messages.length === 0) {
@@ -174,6 +204,20 @@ export function createOpenAiModel(cfg: OpenAiAdapterConfig): AgentModel {
       };
       if (tunable && reasoningEffort) body.reasoning = { effort: reasoningEffort };
       if (tunable && verbosity) body.text = { verbosity };
+
+      // Formato PLANO de la Responses API: `{type, name, description,
+      // parameters}`, sin el envoltorio `function: {...}` de Chat Completions.
+      // `strict` obliga al modelo a respetar el schema en vez de improvisar
+      // argumentos que luego habría que rechazar.
+      if (options.tools && options.tools.length > 0) {
+        body.tools = options.tools.map((tool) => ({
+          type: 'function',
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+          strict: true,
+        }));
+      }
 
       try {
         const res = await fetchImpl(OPENAI_RESPONSES_URL, {
@@ -203,13 +247,20 @@ export function createOpenAiModel(cfg: OpenAiAdapterConfig): AgentModel {
           return { ok: false, error: 'provider_failed' };
         }
 
-        const { text, refused } = extractOutput(parsed.data);
+        const { text, refused, toolCalls } = extractOutput(parsed.data);
 
         // Truncado: el texto existe pero está cortado a media frase. Se descarta
         // ANTES de mirar si hay contenido, porque un fragmento parece válido.
         if (parsed.data.status === 'incomplete') {
           return { ok: false, error: 'incomplete_response' };
         }
+
+        // Pedir una herramienta ES una respuesta válida: aquí el texto vacío no
+        // es un fallo, es un paso intermedio del turno.
+        if (toolCalls.length > 0) {
+          return { ok: true, text, model: parsed.data.model ?? model, toolCalls };
+        }
+
         // Negativa sin texto alternativo: no hay nada que enviar.
         if (text === '' && refused) return { ok: false, error: 'refused' };
         // Sin texto utilizable NO se rellena con una frase inventada.

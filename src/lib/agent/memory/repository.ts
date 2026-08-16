@@ -283,6 +283,9 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
         skipped_at_barrier: input.skippedAtBarrier ?? null,
       };
       if (input.model !== undefined && input.model !== null) payload.model = input.model;
+      // Columna existente desde 0014: se rellena sin migración. Ausente = no se
+      // toca, para no pisar con 0 un run que sí gastó herramientas.
+      if (input.toolRounds !== undefined) payload.tool_rounds = input.toolRounds;
 
       const { error } = await supabase.from('agent_runs').update(payload).eq('id', input.runId);
       if (error) throw new Error(`agent.finishRun: ${error.message}`);

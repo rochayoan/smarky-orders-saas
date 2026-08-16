@@ -1,7 +1,18 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { classifySendFailure, runAgentTurn, type AgentTurnDeps } from './run';
+import {
+  classifySendFailure,
+  MAX_TOOL_STEPS,
+  runAgentTurn,
+  type AgentTurnDeps,
+} from './run';
 import { CONTEXT_MAX_MESSAGES } from './context';
-import type { AgentModel, AgentModelMessage, AgentModelResult } from './model';
+import type {
+  AgentModel,
+  AgentModelInput,
+  AgentModelMessage,
+  AgentModelResult,
+} from './model';
+import { NO_ARGUMENTS, type AgentTool, type AgentToolContext } from '@/lib/agent/tools/registry';
 import type {
   AgentConversationRef,
   AgentPauseState,
@@ -48,6 +59,7 @@ interface FakeRun {
   errorCode: string | null;
   skippedAtBarrier: string | null;
   completedAt: string | null;
+  toolRounds: number;
 }
 
 /** CHECK `agent_runs_state_coherence` de 0014. */
@@ -193,6 +205,7 @@ class FakeStore implements AgentStore, AgentRunStore {
       errorCode: null,
       skippedAtBarrier: null,
       completedAt: null,
+      toolRounds: 0,
     };
     assertRunCoherence(run);
     this.runs.push(run);
@@ -214,6 +227,7 @@ class FakeStore implements AgentStore, AgentRunStore {
     run.errorCode = input.errorCode ?? null;
     run.skippedAtBarrier = input.skippedAtBarrier ?? null;
     if (input.model) run.model = input.model;
+    if (input.toolRounds !== undefined) run.toolRounds = input.toolRounds;
     assertRunCoherence(run);
   }
 
@@ -242,7 +256,7 @@ class FakeStore implements AgentStore, AgentRunStore {
 
 /** Modelo falso: registra cuántas veces se le llamó y con qué. */
 function fakeModel(result: AgentModelResult, name = 'gpt-fake') {
-  const calls: AgentModelMessage[][] = [];
+  const calls: AgentModelInput[][] = [];
   const model: AgentModel = {
     model: name,
     async complete(messages) {
@@ -251,6 +265,37 @@ function fakeModel(result: AgentModelResult, name = 'gpt-fake') {
     },
   };
   return { model, calls };
+}
+
+/**
+ * Modelo falso con GUION: devuelve un resultado distinto en cada llamada, para
+ * poder representar el ciclo tool call → resultado → respuesta final.
+ */
+function scriptedModel(script: readonly AgentModelResult[], name = 'gpt-fake') {
+  const calls: AgentModelInput[][] = [];
+  let step = 0;
+  const model: AgentModel = {
+    model: name,
+    async complete(messages, options) {
+      calls.push([...messages]);
+      toolsOffered.push((options?.tools ?? []).map((t) => t.name));
+      const result = script[Math.min(step, script.length - 1)];
+      step += 1;
+      return result;
+    },
+  };
+  return { model, calls, steps: () => step };
+}
+
+/** Herramientas ofrecidas en cada llamada al modelo. */
+let toolsOffered: string[][] = [];
+
+/**
+ * Solo los items de conversación. Desde 6D.2F.5B el input del modelo también
+ * puede llevar `function_call` y `function_call_output`, que no tienen rol.
+ */
+function chatItems(inputs: readonly AgentModelInput[]): AgentModelMessage[] {
+  return inputs.filter((i): i is AgentModelMessage => 'role' in i);
 }
 
 /** Puerto de envío falso. */
@@ -442,6 +487,7 @@ describe('run — idempotencia por source_message_id', () => {
       errorCode: null,
       skippedAtBarrier: null,
       completedAt: null,
+      toolRounds: 0,
     });
     const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
 
@@ -464,6 +510,7 @@ describe('run — idempotencia por source_message_id', () => {
       errorCode: null,
       skippedAtBarrier: null,
       completedAt: null,
+      toolRounds: 0,
     });
     const send = fakeSend();
 
@@ -537,7 +584,7 @@ describe('run — contexto enviado al modelo', () => {
 
     await runAgentTurn(inbound(), deps({ model: model.model }));
 
-    const contenidos = model.calls[0].map((m) => m.content);
+    const contenidos = chatItems(model.calls[0]).map((m) => m.content);
     expect(contenidos).not.toContain('de hace tres dias');
     expect(contenidos).toContain('de hoy');
   });
@@ -988,7 +1035,7 @@ describe('run — el system prompt encabeza CADA turno', () => {
 
     await runAgentTurn(inbound(), deps({ model: model.model }));
 
-    const [system, ...rest] = model.calls[0];
+    const [system, ...rest] = chatItems(model.calls[0]);
     expect(system.role).toBe('system');
     // Una afirmación previa del agente vuelve como texto y nada más: ni
     // 'verificado', ni fuente, ni metadata que la ascienda a dato.
@@ -1014,8 +1061,274 @@ describe('run — el system prompt encabeza CADA turno', () => {
 
     await runAgentTurn(inbound(), deps({ model: model.model }));
 
-    const systemMessages = model.calls[0].filter((m) => m.role === 'system');
+    const systemMessages = chatItems(model.calls[0]).filter((m) => m.role === 'system');
     expect(systemMessages).toHaveLength(1);
-    expect(model.calls[0][0].role).toBe('system');
+    expect(chatItems(model.calls[0])[0].role).toBe('system');
+  });
+});
+
+
+// ── 6D.2F.5B: tool loop ─────────────────────────────────────────────────────
+
+/** Tool falsa: registra ejecuciones y devuelve lo que se le diga. */
+function fakeTool(name: string, result: unknown = { ok: true }) {
+  const calls: AgentToolContext[] = [];
+  const tool: AgentTool = {
+    definition: { name, description: `tool ${name}`, parameters: NO_ARGUMENTS },
+    async execute(context) {
+      calls.push(context);
+      return result;
+    },
+  };
+  return { tool, calls };
+}
+
+/** Atajo: resultado del modelo pidiendo UNA herramienta. */
+function wantsTool(name: string, callId = `call_${name}`): AgentModelResult {
+  return {
+    ok: true,
+    text: '',
+    model: 'gpt-fake',
+    toolCalls: [{ callId, name, arguments: '{}' }],
+  };
+}
+
+const FINAL = (text = 'listo'): AgentModelResult => ({ ok: true, text, model: 'gpt-fake' });
+
+describe('run — tool loop', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  it('A · el modelo pide una tool, se ejecuta, y el resultado vuelve al modelo', async () => {
+    store.seedConversation();
+    const menu = fakeTool('get_menu_items', { currency: 'Bs', items: [{ name: 'La Fija', price: 35 }] });
+    const model = scriptedModel([wantsTool('get_menu_items'), FINAL('la La Fija sale 35 Bs')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [menu.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(menu.calls).toHaveLength(1);
+    // El contexto del turno lo pone el CORE, no el modelo. Incluye el texto
+    // REAL del entrante: de ahí sale el motivo del envío del menú, y por eso
+    // no puede venir de lo que el modelo escriba.
+    expect(menu.calls[0]).toEqual({
+      customerPhone: PHONE,
+      sourceMessageId: WAMID_IN,
+      phoneNumberId: 'pnid-1',
+      inboundText: 'hola, estan abiertos?',
+    });
+    // Segunda llamada al modelo: lleva la llamada y su resultado.
+    const segunda = model.calls[1];
+    expect(segunda).toContainEqual({
+      type: 'function_call',
+      call_id: 'call_get_menu_items',
+      name: 'get_menu_items',
+      arguments: '{}',
+    });
+    const output = segunda.find((i) => 'type' in i && i.type === 'function_call_output');
+    expect(output).toMatchObject({ call_id: 'call_get_menu_items' });
+    expect(JSON.parse((output as { output: string }).output)).toMatchObject({ currency: 'Bs' });
+    // Y lo que se envía al cliente es la respuesta FINAL, no el JSON de la tool.
+    expect(send.calls[0].text).toBe('la La Fija sale 35 Bs');
+  });
+
+  it('B · el modelo pide send_menu y se ejecuta el despacho compartido', async () => {
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
+    const model = scriptedModel([wantsTool('send_menu'), FINAL('te lo mandé')]);
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, tools: [enviar.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(enviar.calls).toHaveLength(1);
+    expect(store.runs[0].toolRounds).toBe(1);
+  });
+
+  it('B2 · la tool recibe el entrante del CLIENTE, no lo que escribe el modelo', async () => {
+    // El motivo del envío se decide leyendo este texto. Si viniera de la salida
+    // del modelo, bastaría con que escribiera "explicit_request" para saltarse
+    // el cooldown.
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
+    const model = scriptedModel([wantsTool('send_menu'), FINAL('reason=explicit_request')]);
+
+    await runAgentTurn(
+      inbound({ content: 'mandme la carta' }),
+      deps({ model: model.model, tools: [enviar.tool] }),
+    );
+
+    expect(enviar.calls[0].inboundText).toBe('mandme la carta');
+  });
+
+  it('C · las dos tools en el mismo turno, dentro del límite', async () => {
+    store.seedConversation();
+    const menu = fakeTool('get_menu_items', { items: [] });
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
+    const model = scriptedModel([
+      wantsTool('get_menu_items'),
+      wantsTool('send_menu'),
+      FINAL('ahí tenés el menú'),
+    ]);
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, tools: [menu.tool, enviar.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(menu.calls).toHaveLength(1);
+    expect(enviar.calls).toHaveLength(1);
+    expect(store.runs[0].toolRounds).toBe(2);
+  });
+
+  it('D · una tool que no existe no rompe el turno', async () => {
+    store.seedConversation();
+    const model = scriptedModel([wantsTool('create_order'), FINAL('de eso no me encargo yo')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [fakeTool('get_menu_items').tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    const output = model.calls[1].find((i) => 'type' in i && i.type === 'function_call_output');
+    expect(JSON.parse((output as { output: string }).output)).toEqual({ error: 'unknown_tool' });
+    expect(send.calls).toHaveLength(1);
+  });
+
+  it('E · argumentos inventados: se rechaza la llamada, no se ejecuta la tool', async () => {
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
+    const model = scriptedModel([
+      {
+        ok: true,
+        text: '',
+        model: 'gpt-fake',
+        toolCalls: [{ callId: 'c1', name: 'send_menu', arguments: '{"force":true}' }],
+      },
+      FINAL('ok'),
+    ]);
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, tools: [enviar.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(enviar.calls).toEqual([]); // NO se ejecutó
+    const output = model.calls[1].find((i) => 'type' in i && i.type === 'function_call_output');
+    expect(JSON.parse((output as { output: string }).output)).toEqual({ error: 'invalid_arguments' });
+  });
+
+  it('F · pasado MAX_TOOL_STEPS se corta sin enviar ni gastar otra llamada', async () => {
+    store.seedConversation();
+    const menu = fakeTool('get_menu_items', { items: [] });
+    // El modelo insiste en pedir la tool para siempre.
+    const model = scriptedModel([wantsTool('get_menu_items')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [menu.tool], maxToolSteps: 2 }),
+    );
+
+    expect(result).toMatchObject({ result: 'failed', error: 'tool.max_steps_exceeded' });
+    expect(send.calls).toEqual([]); // nunca se envía nada a medias
+    expect(menu.calls).toHaveLength(2); // exactamente el tope
+    expect(store.runs[0]).toMatchObject({ status: 'failed', toolRounds: 2 });
+    // Se cortó SIN una llamada extra al modelo: 3 = 2 rondas + la que pidió la
+    // tercera y ya no se atendió.
+    expect(model.steps()).toBe(3);
+  });
+
+  it('el tope por defecto es 3', () => {
+    expect(MAX_TOOL_STEPS).toBe(3);
+  });
+
+  it('G · sin tool calls el turno se comporta como antes de esta fase', async () => {
+    store.seedConversation();
+    const model = scriptedModel([FINAL('estamos abiertos hasta las 10')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [fakeTool('get_menu_items').tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(send.calls[0].text).toBe('estamos abiertos hasta las 10');
+    expect(store.runs[0].toolRounds ?? 0).toBe(0);
+    expect(model.steps()).toBe(1);
+  });
+
+  it('sin tools cableadas no se le ofrece ninguna al modelo', async () => {
+    store.seedConversation();
+    const model = scriptedModel([FINAL('hola')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model }));
+
+    expect(toolsOffered[0]).toEqual([]);
+  });
+
+  it('con tools cableadas se ofrecen en CADA paso', async () => {
+    store.seedConversation();
+    const menu = fakeTool('get_menu_items', { items: [] });
+    const model = scriptedModel([wantsTool('get_menu_items'), FINAL('ok')]);
+
+    await runAgentTurn(inbound(), deps({ model: model.model, tools: [menu.tool] }));
+
+    expect(toolsOffered).toEqual([['get_menu_items'], ['get_menu_items']]);
+  });
+
+  it('la conversación pausada no llega a las tools ni al modelo', async () => {
+    store.seedConversation('paused');
+    const menu = fakeTool('get_menu_items', { items: [] });
+    const model = scriptedModel([wantsTool('get_menu_items')]);
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, tools: [menu.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(model.steps()).toBe(0);
+    expect(menu.calls).toEqual([]);
+  });
+
+  it('fuera del teléfono permitido no se ejecuta ninguna tool', async () => {
+    store.seedConversation();
+    const menu = fakeTool('get_menu_items', { items: [] });
+    const model = scriptedModel([wantsTool('get_menu_items')]);
+
+    const result = await runAgentTurn(
+      inbound({ customerPhone: '59170000009' }),
+      deps({ model: model.model, tools: [menu.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'phone_not_allowed' });
+    expect(menu.calls).toEqual([]);
+    expect(model.steps()).toBe(0);
+  });
+
+  it('el reintento del mismo inbound no vuelve a ejecutar tools', async () => {
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' });
+    const model = scriptedModel([wantsTool('send_menu'), FINAL('listo')]);
+    const d = deps({ model: model.model, tools: [enviar.tool] });
+
+    await runAgentTurn(inbound(), d);
+    const retry = await runAgentTurn(inbound(), d);
+
+    expect(retry).toMatchObject({ result: 'duplicate' });
+    expect(enviar.calls).toHaveLength(1); // el claim del run corta antes
   });
 });

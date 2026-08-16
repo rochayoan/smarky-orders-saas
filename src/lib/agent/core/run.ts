@@ -1,7 +1,9 @@
+import { log } from '@/lib/log';
 import { classifyKapsoSendFailure, type SendOutcome } from '@/lib/kapso/send-outcome';
 import { buildWorkingContext, contextWindowStart, CONTEXT_MAX_MESSAGES } from './context';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
-import type { AgentModel, AgentModelMessage } from './model';
+import type { AgentModel, AgentModelInput, AgentModelResult } from './model';
+import { executeToolCall, type AgentTool } from '@/lib/agent/tools/registry';
 import type {
   AgentRunStore,
   AgentSendPort,
@@ -45,8 +47,24 @@ export interface AgentTurnDeps {
   /** Identidad del negocio. Viene del Business Adapter, no del core. */
   systemPrompt: string;
   maxOutputTokens?: number;
+  /**
+   * Herramientas disponibles (Fase 6D.2F.5B). Ausentes = el modelo solo
+   * escribe, exactamente como antes de esta fase. Es el interruptor de apagado.
+   */
+  tools?: readonly AgentTool[];
+  /** Tope de rondas de herramientas. Por defecto `MAX_TOOL_STEPS`. */
+  maxToolSteps?: number;
   now?: () => string;
 }
+
+/**
+ * Rondas de herramientas por turno.
+ *
+ * Tres alcanzan para lo que hay: consultar el menú, mandarlo, y contestar. Es
+ * política y vive en TypeScript, igual que el cooldown del menú — el CHECK de
+ * `agent_runs.tool_rounds` solo exige que no sea negativo.
+ */
+export const MAX_TOOL_STEPS = 3;
 
 /**
  * ¿Consta que el mensaje NO salió, o simplemente no lo sabemos?
@@ -155,32 +173,107 @@ export async function runAgentTurn(
     contextWindowStart(now()),
     CONTEXT_MAX_MESSAGES,
   );
-  const messages: AgentModelMessage[] = [
+  const messages: AgentModelInput[] = [
     { role: 'system', content: deps.systemPrompt },
     ...buildWorkingContext(history),
   ];
 
-  // 7. Modelo. Una llamada, sin herramientas, sin streaming.
-  const completion = await deps.model.complete(messages, {
-    maxOutputTokens: deps.maxOutputTokens,
-  });
+  // 7. Modelo, con tool loop acotado (Fase 6D.2F.5B).
+  //
+  // El ciclo es: el modelo pide herramientas → el backend las ejecuta → el
+  // resultado vuelve como `function_call_output` → el modelo responde. El tope
+  // no es una precaución teórica: sin él, dos herramientas que se llaman en
+  // círculo gastarían tokens hasta el timeout.
+  const tools = deps.tools ?? [];
+  const maxToolSteps = deps.maxToolSteps ?? MAX_TOOL_STEPS;
+  let toolRounds = 0;
+  let finalText = '';
+  let resolvedModel = deps.model.model;
+  const toolsUsed: string[] = [];
 
-  if (!completion.ok) {
-    // El status del HTTP se conserva en el código (429, 503…): distinguir un
-    // límite de cuota de una caída del proveedor sin abrir los logs.
-    const errorCode =
-      completion.error === 'http_error' && completion.status !== undefined
-        ? `model.http_error.${completion.status}`
-        : `model.${completion.error}`;
+  for (;;) {
+    const completion: AgentModelResult = await deps.model.complete(messages, {
+      maxOutputTokens: deps.maxOutputTokens,
+      // Sin herramientas cableadas el modelo solo escribe: el turno se comporta
+      // exactamente como antes de esta fase.
+      ...(tools.length > 0 ? { tools: tools.map((t) => t.definition) } : {}),
+    });
+
+    if (!completion.ok) {
+      // El status del HTTP se conserva en el código (429, 503…): distinguir un
+      // límite de cuota de una caída del proveedor sin abrir los logs.
+      const errorCode =
+        completion.error === 'http_error' && completion.status !== undefined
+          ? `model.http_error.${completion.status}`
+          : `model.${completion.error}`;
+      await deps.runs.finishRun({
+        runId,
+        status: 'failed',
+        completedAt: now(),
+        errorCode,
+        toolRounds,
+      });
+      // Sin respuesta del modelo NO se persiste ningún mensaje de IA: inventar
+      // uno sería escribir en el historial algo que el cliente nunca recibió.
+      return { result: 'failed', runId, error: errorCode };
+    }
+
+    const calls = completion.toolCalls ?? [];
+    if (calls.length === 0) {
+      finalText = completion.text;
+      resolvedModel = completion.model;
+      break;
+    }
+
+    if (toolRounds >= maxToolSteps) {
+      // Terminal seguro: se corta SIN volver a llamar al modelo. Nada de seguir
+      // gastando tokens con la esperanza de que la próxima vez conteste.
+      await deps.runs.finishRun({
+        runId,
+        status: 'failed',
+        completedAt: now(),
+        errorCode: 'tool.max_steps_exceeded',
+        toolRounds,
+      });
+      return { result: 'failed', runId, error: 'tool.max_steps_exceeded' };
+    }
+
+    for (const call of calls) {
+      const executed = await executeToolCall(call, tools, {
+        customerPhone: message.customerPhone,
+        sourceMessageId,
+        phoneNumberId: message.providerPhoneNumberId,
+        // El entrante REAL del turno. El paso 2b ya garantizó que es texto no
+        // vacío. Va aquí, y no como argumento de la tool, para que ninguna
+        // decisión de política pueda salir de lo que el modelo escriba.
+        inboundText: message.content,
+      });
+      toolsUsed.push(executed.name);
+      // Observabilidad saneada: NOMBRES de herramientas y si se ejecutaron.
+      // Nunca los argumentos ni el resultado — ahí viven la URL y el token.
+      log.info('agent_tool_call', { runId, tool: executed.name, ok: executed.ok, round: toolRounds });
+      // La llamada del modelo se devuelve tal cual junto a su resultado: la
+      // Responses API necesita ver las dos mitades para casar el `call_id`.
+      messages.push(
+        { type: 'function_call', call_id: call.callId, name: call.name, arguments: call.arguments },
+        { type: 'function_call_output', call_id: executed.callId, output: executed.output },
+      );
+    }
+    toolRounds += 1;
+  }
+
+  // Red de seguridad: el adaptador ya convierte "sin texto y sin herramientas"
+  // en `empty_response`, así que esto no debería ocurrir. Si algún día ocurre,
+  // que sea un run cerrado y no un mensaje en blanco en el WhatsApp de alguien.
+  if (finalText.trim() === '') {
     await deps.runs.finishRun({
       runId,
       status: 'failed',
       completedAt: now(),
-      errorCode,
+      errorCode: 'model.empty_response',
+      toolRounds,
     });
-    // Sin respuesta del modelo NO se persiste ningún mensaje de IA: inventar uno
-    // sería escribir en el historial algo que el cliente nunca recibió.
-    return { result: 'failed', runId, error: errorCode };
+    return { result: 'failed', runId, error: 'model.empty_response' };
   }
 
   // 8. `sending` antes del envío: si la invocación muere justo después, el run
@@ -191,14 +284,14 @@ export async function runAgentTurn(
   // 9. Envío.
   const sent = await deps.send.sendText(
     message.customerPhone,
-    completion.text,
+    finalText,
     message.providerPhoneNumberId,
   );
 
   if (!sent.ok) {
     const status = classifySendFailure(sent);
     const errorCode = `send.${sent.error}`;
-    await deps.runs.finishRun({ runId, status, completedAt: now(), errorCode });
+    await deps.runs.finishRun({ runId, status, completedAt: now(), errorCode, toolRounds });
     // En `send_unknown` tampoco se persiste el mensaje de IA: no consta que el
     // cliente lo recibiera. Si de verdad salió, llegará su `whatsapp.message.sent`
     // con origin=cloud_api y se reconciliará cuando exista esa microfase.
@@ -224,7 +317,7 @@ export async function runAgentTurn(
       direction: 'outbound',
       role: 'assistant',
       actor: 'ai',
-      content: completion.text,
+      content: finalText,
       contentType: 'text',
       metadata: null,
       messageTimestamp,
@@ -246,7 +339,8 @@ export async function runAgentTurn(
       status: 'send_unknown',
       completedAt: now(),
       errorCode: 'persist.ai_message_failed',
-      model: completion.model,
+      model: resolvedModel,
+      toolRounds,
     });
     return { result: 'send_unknown', runId, error: 'persist.ai_message_failed' };
   }
@@ -258,8 +352,15 @@ export async function runAgentTurn(
     status: 'completed',
     completedAt: now(),
     responseMessageId,
-    model: completion.model,
+    model: resolvedModel,
+    toolRounds,
   });
+
+  if (toolsUsed.length > 0) {
+    // La forma que pide 6D.2F.5B §8: ["get_menu_items", "send_menu"]. Solo
+    // nombres, sin argumentos ni resultados.
+    log.info('agent_tools_used', { runId, tools: [...new Set(toolsUsed)], rounds: toolRounds });
+  }
 
   return { result: 'replied', runId };
 }

@@ -290,6 +290,157 @@ describe('openai adapter — parseo RAW de la Responses API', () => {
   });
 });
 
+describe('openai adapter — herramientas (Fase 6D.2F.5B)', () => {
+  const TOOLS = [
+    { name: 'get_menu_items', description: 'trae el menú', parameters: { type: 'object', properties: {} } },
+  ];
+
+  it('las manda en el formato PLANO de la Responses API, con strict', async () => {
+    // Chat Completions anida bajo `function: {...}`; Responses no. Mandarlo con
+    // la forma equivocada es un 400 que solo se ve en producción.
+    const { model: m, calls } = model(json(rawResponse()));
+
+    await m.complete(MESSAGES, { tools: TOOLS });
+
+    const body = JSON.parse(calls[0].init.body as string);
+    expect(body.tools).toEqual([
+      {
+        type: 'function',
+        name: 'get_menu_items',
+        description: 'trae el menú',
+        parameters: { type: 'object', properties: {} },
+        strict: true,
+      },
+    ]);
+    expect(body.tools[0]).not.toHaveProperty('function');
+  });
+
+  it('sin herramientas no se manda la clave: el turno es idéntico al de antes', async () => {
+    const { model: m, calls } = model(json(rawResponse()));
+
+    await m.complete(MESSAGES);
+
+    expect(Object.keys(JSON.parse(calls[0].init.body as string))).not.toContain('tools');
+  });
+
+  it('H · reasoning + function_call: se clasifica por TIPO, no por posición', async () => {
+    const { model: m } = model(
+      json(
+        rawResponse({
+          output: [
+            { id: 'rs_1', type: 'reasoning', summary: [] },
+            {
+              id: 'fc_1',
+              type: 'function_call',
+              call_id: 'call_abc',
+              name: 'get_menu_items',
+              arguments: '{}',
+            },
+          ],
+        }),
+      ),
+    );
+
+    expect(await m.complete(MESSAGES, { tools: TOOLS })).toEqual({
+      ok: true,
+      text: '',
+      model: 'gpt-4o-mini-2024-07-18',
+      toolCalls: [{ callId: 'call_abc', name: 'get_menu_items', arguments: '{}' }],
+    });
+  });
+
+  it('pedir una herramienta con texto vacío NO es empty_response', async () => {
+    // Es el fallo que rompería el loop entero: pedir una tool ES la respuesta
+    // de ese paso.
+    const { model: m } = model(
+      json(
+        rawResponse({
+          output: [
+            { type: 'function_call', call_id: 'c1', name: 'send_menu', arguments: '{}' },
+          ],
+        }),
+      ),
+    );
+
+    expect(await m.complete(MESSAGES, { tools: TOOLS })).toMatchObject({ ok: true });
+  });
+
+  it('varias llamadas en un mismo output se recogen todas, en orden', async () => {
+    const { model: m } = model(
+      json(
+        rawResponse({
+          output: [
+            { type: 'function_call', call_id: 'c1', name: 'get_menu_items', arguments: '{}' },
+            { type: 'message', content: [{ type: 'output_text', text: 'un momento' }] },
+            { type: 'function_call', call_id: 'c2', name: 'send_menu', arguments: '{}' },
+          ],
+        }),
+      ),
+    );
+
+    const result = await m.complete(MESSAGES, { tools: TOOLS });
+
+    expect(result).toMatchObject({
+      ok: true,
+      text: 'un momento',
+      toolCalls: [
+        { callId: 'c1', name: 'get_menu_items' },
+        { callId: 'c2', name: 'send_menu' },
+      ],
+    });
+  });
+
+  it('una llamada sin call_id se descarta en vez de inventarle uno', async () => {
+    // Sin call_id el resultado no podría casar con su llamada, y la API
+    // rechazaría el siguiente paso.
+    const { model: m } = model(
+      json(
+        rawResponse({
+          output: [
+            { type: 'function_call', name: 'get_menu_items', arguments: '{}' },
+            { type: 'message', content: [{ type: 'output_text', text: 'igual te ayudo' }] },
+          ],
+        }),
+      ),
+    );
+
+    expect(await m.complete(MESSAGES, { tools: TOOLS })).toEqual({
+      ok: true,
+      text: 'igual te ayudo',
+      model: 'gpt-4o-mini-2024-07-18',
+    });
+  });
+
+  it('un turno normal NO trae la clave toolCalls', async () => {
+    // Así el resto del sistema no tiene que distinguir "sin tools" de "tools
+    // vacías": la forma es la misma que antes de esta fase.
+    const result = await model(json(rawResponse())).model.complete(MESSAGES);
+
+    expect(result).toEqual({
+      ok: true,
+      text: 'si, estamos abiertos hasta las 10',
+      model: 'gpt-4o-mini-2024-07-18',
+    });
+    expect(Object.keys(result)).not.toContain('toolCalls');
+  });
+
+  it('los items de conversación y los de herramienta viajan tal cual en input', async () => {
+    const { model: m, calls } = model(json(rawResponse()));
+
+    await m.complete([
+      { role: 'system', content: 'reglas' },
+      { type: 'function_call', call_id: 'c1', name: 'send_menu', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c1', output: '{"sent":true}' },
+    ]);
+
+    expect(JSON.parse(calls[0].init.body as string).input).toEqual([
+      { role: 'system', content: 'reglas' },
+      { type: 'function_call', call_id: 'c1', name: 'send_menu', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c1', output: '{"sent":true}' },
+    ]);
+  });
+});
+
 describe('openai adapter — respuestas no utilizables', () => {
   it('output vacío => empty_response', async () => {
     const { model: m } = model(json(rawResponse({ output: [] })));

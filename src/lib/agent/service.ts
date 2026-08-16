@@ -4,7 +4,12 @@ import { getServerEnv } from '@/lib/env/env';
 import { normalizePhone } from '@/lib/phone';
 import { getKapsoClient } from '@/lib/kapso/client';
 import { MENU_CTA_BODY_TEXT } from '@/lib/kapso/messages';
-import type { MenuAutomationMemoryPort } from '@/lib/menu/dispatch';
+import { createMenuDispatchDeps } from '@/lib/kapso/send-menu-cta';
+import { createMenuRepository } from '@/lib/menu/repository';
+import { categoryLabel, productDescription } from '@/lib/menu/catalog';
+import { dispatchMenu, type MenuAutomationMemoryPort } from '@/lib/menu/dispatch';
+import { createGetMenuItemsTool, createSendMenuTool } from './tools/menu-tools';
+import type { AgentTool } from './tools/registry';
 import { createAgentStore } from './memory/repository';
 import { handleHumanTakeover } from './control/takeover';
 import { resumeAgentConversation } from './control/resume';
@@ -48,8 +53,46 @@ export function createAgentChannel(): AgentChannelPort {
         // El prompt viene del Business Adapter: el core no sabe de La Fija.
         systemPrompt: LA_FIJA_SYSTEM_PROMPT,
         maxOutputTokens: LA_FIJA_MAX_OUTPUT_TOKENS,
+        tools: createAgentTools(),
       }),
   };
+}
+
+/**
+ * Herramientas de negocio del agente (Fase 6D.2F.5B).
+ *
+ * `get_menu_items` lee la MISMA fuente que el resto del sistema
+ * (`menu_items` vía `createMenuRepository`): el agente no tiene un catálogo
+ * propio que pueda desincronizarse de los precios reales.
+ *
+ * `send_menu` delega en el Shared Menu Dispatch con las MISMAS dependencias que
+ * usa la ruta determinística, así que hereda claim, cooldown, ledger y memoria
+ * sin reimplementar nada.
+ */
+function createAgentTools(): AgentTool[] {
+  const menu = createMenuRepository(getSupabaseAdmin());
+
+  return [
+    createGetMenuItemsTool({
+      async listForModel() {
+        const items = await menu.listActive();
+        // Proyección MÍNIMA: se descartan id, code, is_active, sort_order y
+        // timestamps. Lo que no se entrega no se puede repetir por WhatsApp.
+        return items.map((item) => {
+          const description = productDescription(item.code);
+          return {
+            name: item.name,
+            price: Number(item.price),
+            category: categoryLabel(item.category),
+            ...(description === null ? {} : { description }),
+          };
+        });
+      },
+    }),
+    createSendMenuTool({
+      dispatch: (input) => dispatchMenu(input, createMenuDispatchDeps()),
+    }),
+  ];
 }
 
 /** Configuración del agente leída del entorno. Nunca se registra ni se expone. */

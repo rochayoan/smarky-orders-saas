@@ -25,9 +25,62 @@ describe('prompt — hechos con respaldo', () => {
     );
   });
 
-  it('deja claro que hoy no tiene el menú delante', () => {
-    // Sin esto el modelo no sabe si "no sé" es humildad o es la verdad.
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No tienes delante el menú, la carta ni la lista de precios/);
+  it('manda consultar la herramienta en vez de contestar de memoria (6D.2F.5B)', () => {
+    // Ya NO dice "no tienes el menú delante": desde 5B sí lo tiene, vía tool.
+    // Lo que se le exige ahora es que lo consulte cada vez.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/usa get_menu_items/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No contestes de\s+memoria/);
+    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/No tienes delante el menú/);
+  });
+
+  it('el resultado fresco de la tool gana a lo dicho antes', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /Lo que devuelve la herramienta manda sobre cualquier cosa dicha antes/,
+    );
+  });
+
+  it('la tool del menú no trae ingredientes, y el prompt lo dice', () => {
+    // El dato ausente se declara EXPLÍCITAMENTE: si no, el modelo lo deduce
+    // del nombre, que es exactamente lo prohibido.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /get_menu_items NO trae ingredientes, alérgenos ni atributos dietéticos/,
+    );
+  });
+
+  it('no puede decir que envió el menú si el envío no salió', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Mira el resultado antes de hablar/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Solo si dice que se envió/);
+  });
+
+  it('ya no se contradice a sí mismo sobre el envío del menú', () => {
+    // Hasta esta corrección el prompt daba las dos órdenes a la vez: "puedes
+    // decir que lo mandaste si el resultado lo confirma" y, más abajo, "no
+    // digas que enviaste el menú". Con tools, la segunda quedó falsa.
+    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/No digas que enviaste el menú/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /Del menú solo puedes decir que se lo mandaste si llamaste a send_menu/,
+    );
+    // Lo que sigue sin poder afirmar, porque no tiene forma de hacerlo.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No digas que enviaste un enlace, un QR ni una ubicación/);
+  });
+
+  it('la descripción es copy de vitrina, no una ficha técnica', () => {
+    // Se acepta repetirla —el cliente ya la lee en la web— pero no concluir
+    // nada de ella. Sin esta línea, "Doble carne, doble queso" acabaría
+    // respondiendo a "¿tienen algo vegetariano?".
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/copy de vitrina/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/puedes repetirlo tal cual/);
+    for (const conclusion of [
+      'vegetariano',
+      'vegano',
+      'sin carne',
+      'sin gluten',
+      'libre de alérgenos',
+      'seguro para una alergia',
+    ]) {
+      expect(LA_FIJA_SYSTEM_PROMPT, conclusion).toContain(conclusion);
+    }
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/lo que no menciona no es lo que no lleva/);
   });
 
   it('NO contiene datos del negocio: ni precios, ni catálogo, ni horarios', () => {

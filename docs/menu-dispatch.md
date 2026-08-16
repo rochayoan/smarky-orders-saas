@@ -15,8 +15,13 @@ fiarse de la otra:
 ```
 ruta determinística ─┐
                      ├→ dispatchMenu() → menu_send_deliveries → Kapso
-send_menu() (5B) ────┘
+send_menu() (agente) ┘
 ```
+
+Desde 6D.2F.5B las dos puertas están conectadas y comparten dependencias:
+`createMenuDispatchDeps()` se construye en un solo sitio y lo usan tanto el
+webhook como la tool. Si cada una armara las suyas, "una sola autoridad sobre el
+efecto" duraría hasta el primer despiste.
 
 ## Las dos protecciones, que no son la misma
 
@@ -63,15 +68,54 @@ un solo sitio: `@/lib/kapso/send-outcome`.
 
 | `reason` | Origen | ¿Cooldown? |
 |---|---|---|
-| `explicit_request` | el cliente lo pidió (`isMenuIntent`) | no |
+| `explicit_request` | el cliente lo pidió: `isMenuIntent` (ruta determinística) o `isExplicitMenuRequest` (ruta del agente) | no |
 | `explicit_resend` | "no me llegó", "mandámelo otra vez" | no |
 | `agent_suggestion` | nadie lo pidió; al agente le pareció útil | **sí, 15 min** |
 | `qa_trigger` | `TESTMENU9842` | no |
 
-**El motivo lo decide el backend**, a partir de qué detector disparó. Cuando
-exista `send_menu()`, la tool no llevará `force`, `bypass_cooldown` ni
-`explicit_resend=true`: toda llamada del modelo entra como `agent_suggestion`.
-El modelo puede pedir; no puede autorizarse.
+**El motivo lo decide el backend**, a partir de qué detector disparó. La tool
+`send_menu()` no lleva `force`, `bypass_cooldown` ni `explicit_resend`: no
+acepta **ningún** argumento, y el `reason` se fija dentro de la propia tool. El
+modelo puede pedir; no puede autorizarse.
+
+### Quién compra el bypass del cooldown
+
+Fijar el motivo en `agent_suggestion` para **toda** llamada del agente producía
+un bug de producto:
+
+```
+cliente: "mandme la carta otra vez"   (con un CTA de hace dos minutos)
+modelo:  entiende bien → send_menu()
+backend: agent_suggestion → cooldown → blocked_recent
+```
+
+El cliente pidió algo explícitamente y no lo recibió. El cooldown existe para
+que **nosotros** no seamos pesados, no para racionar lo que alguien pide.
+
+Así que el backend clasifica el **entrante real del turno** —no la salida del
+modelo— con `isExplicitMenuRequest` (`src/lib/agent/business/menu-request.ts`):
+
+| El cliente… | `reason` | Cooldown |
+|---|---|---|
+| nombra el menú o la carta | `explicit_request` | no |
+| pregunta cualquier otra cosa | `agent_suggestion` | sí |
+
+No es `menu-intent.ts` y no debe convertirse en él. `isMenuIntent` **dispara**
+el pipeline determinístico y por eso reconoce frases enteras; esto es un
+**permiso** que solo se evalúa cuando el modelo ya decidió enviar, así que le
+basta con dos sustantivos. Entender "mandme la carta" sigue siendo trabajo del
+modelo — de hecho `isMenuIntent` no la reconoce, y por eso el mensaje llega al
+agente.
+
+La tolerancia a typos se limita a dos transformaciones que no pueden convertir
+otra palabra en estas: **letras repetidas** (`mennu`, `carrta`) y
+**transposición contigua** (`mneu`, `acrta`), más el plural. Se descarta la
+distancia de edición 1, que con palabras de cuatro y cinco letras se traga
+`menos`, `corta`, `carga` y `cara`. Y `no carga` es justo el reenvío ambiguo
+que esta fase decidió no resolver: no queremos resolverlo de rebote por un typo.
+
+El fallo cae del lado seguro: un falso negativo solo hace que el envío cuente
+como sugerencia; un falso positivo regalaría el bypass.
 
 `MENU_SUGGESTION_COOLDOWN_MINUTES` es política y vive en TypeScript, no en un
 CHECK — mismo precedente que `tool_rounds` en 0014. Cambiarlo no debe exigir
@@ -104,7 +148,10 @@ en el botón del CTA y en `menu_sessions` (hasheado). La fila del ledger dice
 
 ## Pendientes conocidos
 
-- `send_menu()` como tool del agente (6D.2F.5B).
+- **Reenvío ambiguo**: "mandámelo otra vez", "no me llegó" y "no abre" sin un
+  referente claro. Hoy caen en `agent_suggestion` y por tanto en el cooldown.
+  Resolverlos pide mirar el contexto (la memoria del automatismo ya deja la
+  huella del CTA), y eso es un clasificador aparte, no un typo más.
 - Reconciliar un `send_unknown` que sí salió: llegará su
   `whatsapp.message.sent` con `origin=cloud_api`.
 - Una fila `sent` cuya memoria conversacional falló queda sin mensaje en

@@ -19,6 +19,35 @@ export interface AgentModelMessage {
 }
 
 /**
+ * Herramienta ofrecida al modelo (Fase 6D.2F.5B).
+ *
+ * `parameters` es JSON Schema. Las de esta fase no reciben argumentos: cuanto
+ * menos pueda escribir el modelo, menos hay que validar.
+ */
+export interface AgentToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+/** Petición del modelo de ejecutar una herramienta. `arguments` es JSON crudo. */
+export interface AgentToolCall {
+  callId: string;
+  name: string;
+  arguments: string;
+}
+
+/**
+ * Un turno puede llevar más que mensajes: también la llamada a herramienta que
+ * hizo el modelo y el resultado que le devolvimos. Los tres son items de la
+ * Responses API, y se envían tal cual — sin traducir a otro formato.
+ */
+export type AgentModelInput =
+  | AgentModelMessage
+  | { type: 'function_call'; call_id: string; name: string; arguments: string }
+  | { type: 'function_call_output'; call_id: string; output: string };
+
+/**
  * Errores del modelo, ya saneados. NUNCA llevan el cuerpo de la respuesta, ni
  * la clave, ni el prompt: van a `agent_runs.error_code`, cuyo CHECK solo admite
  * `[A-Za-z0-9._:-]{1,64}`.
@@ -42,21 +71,31 @@ export type AgentModelError =
   /** `status='failed'` reportado por el propio proveedor. */
   | 'provider_failed';
 
+/**
+ * `toolCalls` solo aparece cuando el modelo pidió herramientas; se omite en
+ * caso contrario para que un turno normal siga teniendo exactamente la misma
+ * forma que antes de esta fase.
+ *
+ * Con `toolCalls`, `text` puede venir vacío: pedir una herramienta ES la
+ * respuesta de ese paso.
+ */
 export type AgentModelResult =
-  | { ok: true; text: string; model: string }
+  | { ok: true; text: string; model: string; toolCalls?: readonly AgentToolCall[] }
   | { ok: false; error: AgentModelError; status?: number };
 
 export interface AgentModelOptions {
   /** Techo de tokens de la respuesta. WhatsApp premia lo breve. */
   maxOutputTokens?: number;
   timeoutMs?: number;
+  /** Herramientas disponibles en este paso. Sin ellas, el modelo solo escribe. */
+  tools?: readonly AgentToolDefinition[];
 }
 
 export interface AgentModel {
   /** Nombre del modelo configurado; se persiste en `agent_runs.model`. */
   readonly model: string;
   complete(
-    messages: readonly AgentModelMessage[],
+    messages: readonly AgentModelInput[],
     options?: AgentModelOptions,
   ): Promise<AgentModelResult>;
 }

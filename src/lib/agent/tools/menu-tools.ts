@@ -1,0 +1,150 @@
+import { NO_ARGUMENTS, type AgentTool, type AgentToolContext } from './registry';
+import { isExplicitMenuRequest } from '@/lib/agent/business/menu-request';
+import type { DispatchMenuResult, MenuSendReason } from '@/lib/menu/dispatch';
+
+/**
+ * Las dos primeras herramientas de negocio — módulo PURO (Fase 6D.2F.5B).
+ *
+ * Ninguna recibe argumentos. No es una simplificación temporal: es la forma de
+ * que el modelo no pueda pedir lo que no le corresponde. Sin parámetros no hay
+ * `force`, no hay `bypass_cooldown`, no hay filtros inventados y no hay nada
+ * que validar más allá de "vino vacío".
+ */
+
+// ── get_menu_items ──────────────────────────────────────────────────────────
+
+/**
+ * Lo que el modelo llega a ver de un producto.
+ *
+ * Deliberadamente MÁS POBRE que la fila de `menu_items`: sin `id`, sin `code`,
+ * sin `is_active` (si llega aquí, está activo), sin `sort_order`, sin
+ * timestamps. Nada de eso ayuda a contestarle a un cliente, y todo lo que se
+ * entrega es superficie que el modelo puede repetir por WhatsApp.
+ */
+export interface MenuItemForModel {
+  name: string;
+  price: number;
+  category: string;
+  /** Copy de vitrina, la MISMA que el cliente ve en /menu. Puede faltar. */
+  description?: string;
+}
+
+export interface MenuCatalogPort {
+  /** Productos ACTIVOS, en el orden en que se muestran. */
+  listForModel(): Promise<MenuItemForModel[]>;
+}
+
+export const GET_MENU_ITEMS = 'get_menu_items';
+
+/**
+ * `currency` viaja explícito para que el modelo no tenga que deducirlo del
+ * contexto ni inventarse un símbolo.
+ *
+ * El campo `note` es la parte importante: `menu_items` NO tiene ingredientes ni
+ * atributos dietéticos, así que sin decirlo el modelo intentaría deducirlos del
+ * nombre —"Veggie" ⇒ sin carne— que es justo lo que el prompt prohíbe. Que la
+ * ausencia de dato sea EXPLÍCITA es más seguro que dejarla implícita.
+ */
+export function createGetMenuItemsTool(catalog: MenuCatalogPort): AgentTool {
+  return {
+    definition: {
+      name: GET_MENU_ITEMS,
+      description:
+        'Devuelve el menú real de La Fija: nombre, precio y categoría de cada ' +
+        'producto disponible. Úsala SIEMPRE que el cliente pregunte por ' +
+        'productos, precios o qué hay disponible. No respondas de memoria.',
+      parameters: NO_ARGUMENTS,
+    },
+    async execute() {
+      const items = await catalog.listForModel();
+      return {
+        currency: 'Bs',
+        items,
+        note:
+          'No hay datos de ingredientes, alérgenos ni atributos dietéticos. ' +
+          'No deduzcas de qué está hecho un producto por su nombre ni por su ' +
+          'descripción. La descripción es copy de vitrina, el mismo texto que ' +
+          'el cliente ya ve en la web: puedes repetirlo tal cual, pero de él no ' +
+          'se concluye que algo sea vegetariano, vegano, sin carne, sin gluten, ' +
+          'libre de alérgenos ni seguro para una alergia.',
+      };
+    },
+  };
+}
+
+// ── send_menu ───────────────────────────────────────────────────────────────
+
+export const SEND_MENU = 'send_menu';
+
+export interface MenuDispatchPort {
+  dispatch(input: {
+    customerPhone: string;
+    sourceMessageId: string;
+    phoneNumberId: string | null;
+    reason: MenuSendReason;
+  }): Promise<DispatchMenuResult>;
+}
+
+/** Lo que el modelo recibe tras pedir el envío. Sin URL, sin token, sin WAMID. */
+export interface SendMenuToolResult {
+  sent: boolean;
+  status: DispatchMenuResult['result'];
+}
+
+/**
+ * Envía el menú delegando en el Shared Menu Dispatch de 5A.
+ *
+ * No duplica NADA: ni sesión, ni token, ni CTA, ni idempotencia, ni cooldown,
+ * ni ledger, ni memoria del automatismo. Esta función solo traduce una
+ * intención del modelo a una llamada del backend.
+ *
+ * ── Quién decide el motivo ──────────────────────────────────────────────────
+ *
+ * El modelo NO. La tool no tiene argumentos, así que no hay `force`, ni
+ * `bypass_cooldown`, ni `reason`: aunque los mandara, la llamada se rechaza
+ * antes de ejecutarse. Lo único que el modelo hace es pedir el envío.
+ *
+ * El motivo lo pone aquí el backend leyendo el entrante REAL del turno:
+ *
+ *   el cliente nombró el menú  →  `explicit_request`  → sin cooldown
+ *   no lo nombró               →  `agent_suggestion`  → cooldown de 15 min
+ *
+ * Es la diferencia entre atender una petición y no ser pesados. Quien escribe
+ * "mandme la carta otra vez" recibe la carta aunque acabe de recibirla; quien
+ * escribe "q tienen?" recibe una sugerencia, y las sugerencias se espacian.
+ *
+ * La idempotencia técnica es otra cosa y no se toca: el mismo WAMID nunca
+ * produce dos CTAs, sea cual sea el motivo. Eso lo garantiza el UNIQUE de 0015,
+ * no esta función.
+ */
+export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
+  return {
+    definition: {
+      name: SEND_MENU,
+      description:
+        'Envía al cliente el menú interactivo de La Fija por WhatsApp. Úsala ' +
+        'cuando el cliente pida ver el menú o cuando necesite elegir productos ' +
+        'para hacer un pedido.',
+      parameters: NO_ARGUMENTS,
+    },
+    async execute(context: AgentToolContext): Promise<SendMenuToolResult> {
+      const reason: MenuSendReason = isExplicitMenuRequest(context.inboundText)
+        ? 'explicit_request'
+        : 'agent_suggestion';
+
+      const result = await dispatcher.dispatch({
+        customerPhone: context.customerPhone,
+        sourceMessageId: context.sourceMessageId,
+        phoneNumberId: context.phoneNumberId,
+        reason,
+      });
+
+      // `duplicate` significa que ESTE mismo mensaje del cliente ya provocó un
+      // envío: para el cliente el menú está, así que cuenta como enviado.
+      return {
+        sent: result.result === 'sent' || result.result === 'duplicate',
+        status: result.result,
+      };
+    },
+  };
+}
