@@ -103,6 +103,8 @@ class FakeStore implements AgentStore, AgentRunStore {
     id: string;
     customer_phone: string;
     state: AgentConversationState;
+    /** Vencimiento de la pausa. Ausente = indefinida (6D.2F.5C.1). */
+    pause_expires_at?: string | null;
     first_ai_message_at: string | null;
     last_ai_message_at: string | null;
   }[] = [];
@@ -114,12 +116,16 @@ class FakeStore implements AgentStore, AgentRunStore {
 
   private seq = 0;
 
-  seedConversation(state: AgentConversationState = 'active'): string {
+  seedConversation(
+    state: AgentConversationState = 'active',
+    pauseExpiresAt: string | null = null,
+  ): string {
     const id = `conv-1`;
     this.conversations.push({
       id,
       customer_phone: PHONE,
       state,
+      pause_expires_at: pauseExpiresAt,
       first_ai_message_at: null,
       last_ai_message_at: null,
     });
@@ -163,6 +169,9 @@ class FakeStore implements AgentStore, AgentRunStore {
   async pauseConversation(): Promise<PauseConversationResult> {
     return 'already_paused';
   }
+  async renewPause(): Promise<'renewed' | 'not_extended' | 'not_renewable'> {
+    return 'not_renewable';
+  }
   async resumeConversation(): Promise<'resumed' | 'already_active'> {
     return 'already_active';
   }
@@ -170,6 +179,9 @@ class FakeStore implements AgentStore, AgentRunStore {
     return 'inserted';
   }
   async hasResumeEvent(): Promise<boolean> {
+    return false;
+  }
+  async hasPauseEventForMessage(): Promise<boolean> {
     return false;
   }
 
@@ -180,7 +192,7 @@ class FakeStore implements AgentStore, AgentRunStore {
       conversationId: row.id,
       state: row.state,
       pausedAt: row.state === 'paused' ? '2026-08-15T10:00:00.000Z' : null,
-      pauseExpiresAt: null,
+      pauseExpiresAt: row.pause_expires_at ?? null,
       pauseReason: row.state === 'paused' ? 'human_whatsapp_business_app' : null,
       pauseSource: row.state === 'paused' ? 'business_app' : null,
       resumedAt: null,
@@ -2100,5 +2112,115 @@ describe('run — un trabajo aceptado no da permiso permanente para hablar', () 
     expect(acciones.getItems.calls).toHaveLength(1);
     expect(send.calls).toHaveLength(1);
     expect(result).toMatchObject({ result: 'replied' });
+  });
+});
+
+// ── 6D.2F.5C.1: la pausa vence, y las barreras lo saben ─────────────────────
+
+/**
+ * El core no pregunta si la fila dice `paused`, pregunta si la pausa RIGE.
+ *
+ * Es la mitad de lectura del TTL: normalizar la fila es trabajo del plano de
+ * control (`resolveExpiredPause`), pero si esta mitad no existiera, una pausa
+ * caducada seguiría callando al agente hasta que alguien la reanimara a mano.
+ */
+describe('run — una pausa vencida ya no retiene al agente', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  it('4 · con la pausa VIGENTE el turno muere en pre_openai', async () => {
+    // `now` de los deps es 12:00:05; la pausa vence a las 12:30.
+    store.seedConversation('paused', '2026-08-15T12:30:00.000Z');
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, actions: acciones.all }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(store.runs[0]).toMatchObject({
+      status: 'skipped_paused',
+      skippedAtBarrier: 'pre_openai',
+    });
+    expect(model.steps()).toBe(0);
+    expect(acciones.sendMenu.calls).toEqual([]);
+    expect(send.calls).toEqual([]);
+  });
+
+  it('4 · y el turno NO toca el vencimiento: el reloj es de la persona', async () => {
+    // Un mensaje del cliente no extiende la pausa. El plazo mide actividad
+    // HUMANA del negocio, no impaciencia del cliente.
+    store.seedConversation('paused', '2026-08-15T12:30:00.000Z');
+
+    await runAgentTurn(inbound(), deps({ actions: laFija().all }));
+
+    expect(store.conversations[0].pause_expires_at).toBe('2026-08-15T12:30:00.000Z');
+    expect(store.conversations[0].state).toBe('paused');
+  });
+
+  it('5 · con la pausa VENCIDA el agente vuelve a atender', async () => {
+    // Venció a las 11:30; son las 12:00:05. Sin resume manual de por medio.
+    store.seedConversation('paused', '2026-08-15T11:30:00.000Z');
+    const acciones = laFija();
+    const model = scriptedModel([selects('send_menu')]);
+
+    const result = await runAgentTurn(
+      inbound({ content: 'Que opciones tiene ?' }),
+      deps({ model: model.model, actions: acciones.all }),
+    );
+
+    expect(result).toMatchObject({ result: 'completed_silent' });
+    expect(acciones.sendMenu.calls).toHaveLength(1);
+    expect(store.runs[0]).toMatchObject({ status: 'completed', skippedAtBarrier: null });
+  });
+
+  it('5 · la barrera PRE-SEND usa el mismo criterio que la primera', async () => {
+    // Si las dos no interpretasen igual una pausa vencida, el turno podría
+    // empezar y morir a mitad sin que nadie hubiera tomado el control.
+    store.seedConversation('paused', '2026-08-15T11:30:00.000Z');
+    const model = scriptedModel([selects('answer_directly'), FINAL('hasta las 22')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, actions: laFija().all }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(send.calls).toHaveLength(1);
+  });
+
+  it('una pausa INDEFINIDA sigue reteniendo, pase el tiempo que pase', async () => {
+    // Sin vencimiento no hay nada que expirar: eso es un "IA OFF" explícito.
+    store.seedConversation('paused', null);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: send.send, actions: laFija().all, now: () => '2099-01-01T00:00:00.000Z' }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(send.calls).toEqual([]);
+  });
+
+  it('una pausa que vence A MITAD del turno sí detiene el envío', async () => {
+    // Vence a las 12:00:04, un segundo antes del `now` del turno... pero el
+    // takeover llega DESPUÉS de arrancar: es la carrera de 5C.1, intacta.
+    store.seedConversation();
+    const model = modelThatTriggersTakeover([selects('answer_directly'), FINAL('claro')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, actions: laFija().all }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(send.calls).toEqual([]);
   });
 });

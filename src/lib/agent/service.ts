@@ -1,5 +1,6 @@
 import 'server-only';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
+import { log } from '@/lib/log';
 import { getServerEnv } from '@/lib/env/env';
 import { normalizePhone } from '@/lib/phone';
 import { getKapsoClient } from '@/lib/kapso/client';
@@ -12,7 +13,8 @@ import { createGetMenuItemsTool, createSendMenuTool } from './tools/menu-tools';
 import { createAnswerDirectlyAction } from './tools/answer-directly';
 import type { AgentTool } from './tools/registry';
 import { createAgentStore } from './memory/repository';
-import { handleHumanTakeover } from './control/takeover';
+import { handleHumanTakeover, humanTakeoverPauseMinutes } from './control/takeover';
+import { resolveExpiredPause } from './control/pause-expiry';
 import { resumeAgentConversation } from './control/resume';
 import { persistCustomerInbound } from './memory/persist-inbound';
 import { runAgentTurn } from './core/run';
@@ -39,10 +41,35 @@ export function createAgentChannel(): AgentChannelPort {
   const store = createAgentStore(getSupabaseAdmin());
 
   return {
-    handleHumanTakeover: (message) => handleHumanTakeover(message, store),
+    handleHumanTakeover: (message) =>
+      handleHumanTakeover(
+        message,
+        store,
+        undefined,
+        // El plazo es configuración de negocio; el dominio no lee el entorno.
+        humanTakeoverPauseMinutes(getServerEnv().HUMAN_TAKEOVER_PAUSE_MINUTES),
+      ),
     persistCustomerInbound: (message) => persistCustomerInbound(message, store),
-    runAgentTurn: (message) =>
-      runAgentTurn(message, {
+    runAgentTurn: async (message) => {
+      // Una pausa por takeover VENCIDA se normaliza aquí, justo antes del turno.
+      //
+      // Va fuera del core a propósito: el core decide si la pausa lo retiene
+      // —y `isPauseActive` ya trata una pausa caducada como inactiva—, mientras
+      // que dejar la FILA coherente y con su evento de auditoría es trabajo del
+      // plano de control.
+      //
+      // Y por eso un fallo aquí no puede impedir el turno: es contabilidad. El
+      // cliente no se queda sin respuesta porque no hayamos podido escribir el
+      // evento; simplemente la fila seguirá diciendo `paused` hasta el próximo
+      // mensaje, y el agente contestará igual.
+      try {
+        await resolveExpiredPause(message.customerPhone, store);
+      } catch {
+        // Sin `error.message`: puede traer detalle técnico de Supabase.
+        log.warn('agent.pause_expiry_failed');
+      }
+
+      return runAgentTurn(message, {
         store,
         runs: store,
         model: createOpenAiModel({
@@ -55,7 +82,8 @@ export function createAgentChannel(): AgentChannelPort {
         systemPrompt: LA_FIJA_SYSTEM_PROMPT,
         maxOutputTokens: LA_FIJA_MAX_OUTPUT_TOKENS,
         actions: createAgentActions(),
-      }),
+      });
+    },
   };
 }
 

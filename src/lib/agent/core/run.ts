@@ -7,6 +7,7 @@ import {
   CONTEXT_MAX_MESSAGES,
 } from './context';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
+import { isPauseActive } from '@/lib/agent/control/pause-gate';
 import type { AgentModel, AgentModelInput, AgentModelResult } from './model';
 import {
   executeToolCall,
@@ -208,7 +209,11 @@ export async function runAgentTurn(
 
   // 5. Barrera de pausa. El entrante ya quedó persistido antes de llegar aquí:
   // la pausa impide que hable la IA, nunca que se registre la conversación.
-  if (conversation.state === 'paused') {
+  //
+  // La pregunta es si la pausa RIGE ahora, no si la fila dice `paused`: desde
+  // 5C.1 el takeover humano vence solo. Una pausa caducada no retiene a nadie,
+  // y quien normaliza la fila es `resolveExpiredPause`, antes de llegar aquí.
+  if (isPauseActive(conversation, now())) {
     await deps.runs.finishRun({
       runId,
       status: 'skipped_paused',
@@ -288,7 +293,10 @@ export async function runAgentTurn(
    */
   const pausedNow = async (): Promise<boolean> => {
     const current = await deps.store.findPauseStateByPhone(message.customerPhone);
-    return current?.state === 'paused';
+    // Mismo criterio que la barrera del paso 5, y a propósito: si las dos no
+    // interpretasen igual una pausa vencida, el turno podría empezar y morir a
+    // mitad sin que nadie hubiera tomado el control.
+    return isPauseActive(current, now());
   };
 
   /**

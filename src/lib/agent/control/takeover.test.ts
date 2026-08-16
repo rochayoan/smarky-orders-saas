@@ -1,5 +1,14 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { handleHumanTakeover } from './takeover';
+import {
+  DEFAULT_HUMAN_TAKEOVER_PAUSE_MINUTES,
+  handleHumanTakeover,
+  humanTakeoverPauseMinutes,
+  MAX_HUMAN_TAKEOVER_PAUSE_MINUTES,
+  MIN_HUMAN_TAKEOVER_PAUSE_MINUTES,
+  pauseExpiryFrom,
+} from './takeover';
+import { resolveExpiredPause } from './pause-expiry';
+import { resumeAgentConversation } from './resume';
 import { PAUSE_REASON_HUMAN_BUSINESS_APP } from '@/lib/agent/core/types';
 import type {
   AgentConversationRef,
@@ -11,6 +20,8 @@ import type {
   InsertMessageResult,
   PauseConversationInput,
   PauseConversationResult,
+  RenewPauseInput,
+  RenewPauseResult,
   ResumeConversationInput,
   ResumeConversationResult,
   UpsertConversationInput,
@@ -152,12 +163,34 @@ class FakeAgentStore implements AgentStore {
     if (row.state !== 'active') return 'already_paused';
     row.state = 'paused';
     row.paused_at = input.pausedAt;
-    row.pause_expires_at = null;
+    row.pause_expires_at = input.pauseExpiresAt;
     row.pause_reason = input.reason;
     row.pause_source = input.source;
     row.resumed_at = null;
     assertStateInvariant(row);
     return 'paused';
+  }
+
+  async renewPause(input: RenewPauseInput): Promise<RenewPauseResult> {
+    this.calls.push('renewPause');
+    const row = this.byId(input.agentConversationId);
+    // Los tres guards del UPDATE real: pausada, y del MISMO tipo de pausa.
+    if (
+      row.state !== 'paused' ||
+      row.pause_reason !== input.reason ||
+      row.pause_source !== input.source
+    ) {
+      return 'not_renewable';
+    }
+    // Cuarto guard, el de monotonía: `pause_expires_at IS NULL OR < nuevo`. La
+    // comparación de cadenas ISO en UTC es la misma que hace Postgres sobre
+    // timestamptz, porque el formato está ordenado lexicográficamente.
+    if (row.pause_expires_at !== null && row.pause_expires_at >= input.pauseExpiresAt) {
+      return 'not_extended';
+    }
+    row.pause_expires_at = input.pauseExpiresAt;
+    assertStateInvariant(row);
+    return 'renewed';
   }
 
   async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
@@ -182,6 +215,16 @@ class FakeAgentStore implements AgentStore {
         e.agentConversationId === id &&
         e.action === 'resume' &&
         (e.metadata as { resumed_at?: string } | null)?.resumed_at === resumedAt,
+    );
+  }
+
+  async hasPauseEventForMessage(id: string, providerMessageId: string): Promise<boolean> {
+    this.calls.push('hasPauseEventForMessage');
+    return this.controlEvents.some(
+      (e) =>
+        e.agentConversationId === id &&
+        e.action === 'pause' &&
+        e.providerMessageId === providerMessageId,
     );
   }
 
@@ -254,6 +297,8 @@ function sentPayload(
     rootPhoneNumberId?: string | null;
     conversationPhoneNumberId?: string | null;
     text?: string;
+    /** Epoch en SEGUNDOS, como lo manda el proveedor. */
+    timestamp?: number;
   } = {},
 ): Record<string, unknown> {
   const kapso: Record<string, unknown> = {
@@ -266,7 +311,7 @@ function sentPayload(
     text: { body: overrides.text ?? 'Ya te lo mando, jefe' },
     to: overrides.phone === undefined ? PHONE_RAW : overrides.phone,
     from: '59177777777', // número del NEGOCIO: nunca es la identidad del cliente
-    timestamp: 1_760_000_000,
+    timestamp: overrides.timestamp ?? 1_760_000_000,
     kapso,
   };
   if (overrides.wamid !== null) message.id = overrides.wamid ?? WAMID;
@@ -308,10 +353,14 @@ async function route(
   eventName: string,
   payload: unknown,
   store: AgentStore,
+  pauseMinutes?: number,
 ): Promise<{ kind: string; takeover: Awaited<ReturnType<typeof handleHumanTakeover>> | null }> {
   const provenance = parseKapsoProvenance(eventName, payload);
   if (provenance.kind === 'human_outbound') {
-    return { kind: provenance.kind, takeover: await handleHumanTakeover(provenance.message, store) };
+    return {
+      kind: provenance.kind,
+      takeover: await handleHumanTakeover(provenance.message, store, undefined, pauseMinutes),
+    };
   }
   return { kind: provenance.kind, takeover: null };
 }
@@ -532,10 +581,12 @@ describe('takeover — idempotencia por WAMID (J)', () => {
       pause: 'paused',
       controlEvent: 'inserted',
     });
+    // `already_applied`, no `already_paused`: la segunda entrega ni siquiera
+    // intentó escribir. Ver la barrera de ejecución única del hardening.
     expect(second.takeover).toMatchObject({
       result: 'ok',
       message: 'duplicate',
-      pause: 'already_paused',
+      pause: 'already_applied',
       controlEvent: 'duplicate',
     });
     expect(store.messages).toHaveLength(1);
@@ -599,24 +650,26 @@ describe('takeover — idempotencia por WAMID (J)', () => {
 
 // ── K/L: forma exacta de la pausa ────────────────────────────────────────────
 
-describe('takeover — pausa indefinida (K/L)', () => {
+describe('takeover — forma de la pausa (K/L)', () => {
   it('K · state pasa a paused', async () => {
     await route('whatsapp.message.sent', sentPayload(), store);
 
     expect(store.conversations[0].state).toBe('paused');
   });
 
-  it('L · paused_at set, expires_at NULL, reason/source canónicos, resumed_at NULL', async () => {
+  it('L · paused_at set, expires_at con plazo, reason/source canónicos, resumed_at NULL', async () => {
+    // Desde 5C.1 la pausa es TEMPORAL: `pause_expires_at` deja de ser NULL.
+    // Una conversación que nadie reanuda ya no se queda muerta para siempre.
     await route('whatsapp.message.sent', sentPayload(), store);
 
     expect(store.conversations[0]).toMatchObject({
       state: 'paused',
-      pause_expires_at: null, // INDEFINIDA: nadie la reanuda por tiempo
+      paused_at: '2025-10-09T08:53:20.000Z',
+      pause_expires_at: '2025-10-09T09:23:20.000Z', // +30 min por defecto
       pause_reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
       pause_source: 'business_app',
       resumed_at: null,
     });
-    expect(store.conversations[0].paused_at).not.toBeNull();
     expect(PAUSE_REASON_HUMAN_BUSINESS_APP).toBe('human_whatsapp_business_app');
   });
 
@@ -629,6 +682,9 @@ describe('takeover — pausa indefinida (K/L)', () => {
       source: 'business_app',
       reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
       providerMessageId: WAMID,
+      // El historial dice hasta cuándo iba a durar ESTA intervención, no solo
+      // que ocurrió: sin eso no se puede reconstruir por qué el agente calló.
+      expiresAt: '2025-10-09T09:23:20.000Z',
       metadata: { trigger: 'whatsapp.message.sent' },
     });
     // El evento de control no arrastra el contenido del mensaje.
@@ -693,9 +749,12 @@ function failOnce(store: FakeAgentStore, step: keyof AgentStore): AgentStore {
     touchHumanMessageAt: (id, ts) =>
       guard('touchHumanMessageAt', () => store.touchHumanMessageAt(id, ts)),
     pauseConversation: (i) => guard('pauseConversation', () => store.pauseConversation(i)),
+    renewPause: (i) => guard('renewPause', () => store.renewPause(i)),
     resumeConversation: (i) => guard('resumeConversation', () => store.resumeConversation(i)),
     insertControlEvent: (i) => guard('insertControlEvent', () => store.insertControlEvent(i)),
     hasResumeEvent: (id, ts) => guard('hasResumeEvent', () => store.hasResumeEvent(id, ts)),
+    hasPauseEventForMessage: (id, wamid) =>
+      guard('hasPauseEventForMessage', () => store.hasPauseEventForMessage(id, wamid)),
     findPauseStateByPhone: (p) => guard('findPauseStateByPhone', () => store.findPauseStateByPhone(p)),
   };
 }
@@ -758,18 +817,21 @@ describe('takeover — convergencia ante fallos parciales', () => {
   it('CASO C · reejecución completa tras converger: ningún efecto nuevo', async () => {
     await route('whatsapp.message.sent', sentPayload(), store);
     const snapshot = { ...store.conversations[0] };
+    const antes = store.calls.length;
 
     const { takeover } = await route('whatsapp.message.sent', sentPayload(), store);
 
     expect(takeover).toMatchObject({
       result: 'ok',
       message: 'duplicate',
-      pause: 'already_paused',
+      pause: 'already_applied',
       controlEvent: 'duplicate',
     });
     expect(store.messages).toHaveLength(1);
     expect(store.controlEvents).toHaveLength(1);
     expect(store.conversations[0]).toEqual(snapshot);
+    // Ni una escritura: la barrera corta antes de `insertMessage`.
+    expect(store.calls.slice(antes)).toEqual(['upsertConversation', 'hasPauseEventForMessage']);
   });
 
   it('§3 · con la conversación YA pausada se sigue reparando el evento que falta', async () => {
@@ -784,6 +846,7 @@ describe('takeover — convergencia ante fallos parciales', () => {
     await store.pauseConversation({
       agentConversationId: conversation.id,
       pausedAt: '2026-08-13T09:00:00.000Z',
+      pauseExpiresAt: '2026-08-13T09:30:00.000Z',
       reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
       source: 'business_app',
     });
@@ -837,5 +900,544 @@ describe('takeover — convergencia ante fallos parciales', () => {
     expect(store.messages).toHaveLength(2);
     expect(store.controlEvents).toHaveLength(2);
     expect(store.conversations[0].paused_at).toBe(pausedAt);
+  });
+});
+
+// ── 6D.2F.5C.1: la pausa es TEMPORAL y RENOVABLE ────────────────────────────
+
+/**
+ * El cambio de producto: un takeover ya no deja la conversación muerta hasta que
+ * alguien se acuerde de reanudarla.
+ *
+ * El reloj cuenta desde la ÚLTIMA intervención humana, no desde la primera —
+ * mientras alguien atienda, la pausa no se agota. Y la renovación distingue una
+ * intervención nueva de una reentrega del mismo mensaje, que es lo que impide
+ * que tres entregas de Kapso alarguen la pausa a hora y media.
+ */
+
+/** 2025-10-09T08:53:20Z, el instante del payload por defecto. */
+const T0 = 1_760_000_000;
+const MINUTO = 60;
+
+describe('takeover — pausa temporal (6D.2F.5C.1)', () => {
+  it('1 · el primer mensaje humano fija el vencimiento a los 30 minutos', async () => {
+    await route('whatsapp.message.sent', sentPayload(), store);
+
+    const conv = store.conversations[0];
+    expect(conv.paused_at).toBe('2025-10-09T08:53:20.000Z');
+    expect(conv.pause_expires_at).toBe('2025-10-09T09:23:20.000Z');
+    // El CHECK `pause_expires_at > paused_at` de 0014, comprobado de verdad.
+    expect(Date.parse(conv.pause_expires_at!)).toBeGreaterThan(Date.parse(conv.paused_at!));
+  });
+
+  it('2 · un mensaje humano NUEVO diez minutos después mueve el vencimiento', async () => {
+    await route('whatsapp.message.sent', sentPayload(), store);
+    await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.SEGUNDO', timestamp: T0 + 10 * MINUTO }),
+      store,
+    );
+
+    const conv = store.conversations[0];
+    // El plazo cuenta desde el SEGUNDO mensaje: 09:03:20 + 30m.
+    expect(conv.pause_expires_at).toBe('2025-10-09T09:33:20.000Z');
+    // Pero `paused_at` NO se mueve: marca cuándo empezó el takeover, y moverlo
+    // borraría el dato de cuánto lleva la persona atendiendo.
+    expect(conv.paused_at).toBe('2025-10-09T08:53:20.000Z');
+  });
+
+  it('2 · el reloj se renueva desde la ÚLTIMA intervención, no desde la primera', async () => {
+    // Tres intervenciones espaciadas: el vencimiento persigue a la última.
+    for (const [i, offset] of [0, 10, 25].entries()) {
+      await route(
+        'whatsapp.message.sent',
+        sentPayload({ wamid: `wamid.H${i}`, timestamp: T0 + offset * MINUTO }),
+        store,
+      );
+    }
+
+    // Última a las 09:18:20 → vence a las 09:48:20.
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:48:20.000Z');
+  });
+
+  it('3 · la reentrega del MISMO wamid no renueva nada', async () => {
+    await route('whatsapp.message.sent', sentPayload(), store);
+    const trasPrimero = store.conversations[0].pause_expires_at;
+
+    // Misma entrega otra vez, y otra. Kapso reentrega hasta cuatro veces.
+    await route('whatsapp.message.sent', sentPayload(), store);
+    await route('whatsapp.message.sent', sentPayload(), store);
+
+    expect(store.conversations[0].pause_expires_at).toBe(trasPrimero);
+    // Ni mensaje duplicado, ni evento de control duplicado.
+    expect(store.messages).toHaveLength(1);
+    expect(store.controlEvents).toHaveLength(1);
+    // Y `renewPause` ni se llegó a llamar: la decisión la da el resultado de la
+    // inserción, no una comprobación aparte que pudiera desincronizarse.
+    expect(store.calls.filter((c) => c === 'renewPause')).toEqual([]);
+  });
+
+  it('3 · una reentrega TARDÍA tampoco alarga la pausa', async () => {
+    // El caso que más engaña: la reentrega llega media hora después, pero es el
+    // MISMO mensaje. Si renovase, un fallo de red le regalaría media hora extra.
+    await route('whatsapp.message.sent', sentPayload(), store);
+    const trasPrimero = store.conversations[0].pause_expires_at;
+
+    await route('whatsapp.message.sent', sentPayload({ timestamp: T0 + 29 * MINUTO }), store);
+
+    expect(store.conversations[0].pause_expires_at).toBe(trasPrimero);
+  });
+
+  it('la reentrega SÍ completa una pausa que la ejecución anterior no aplicó', async () => {
+    // Idempotencia por PASO, no por mensaje: si la primera ejecución murió tras
+    // insertar el mensaje, el reintento tiene que poder pausar.
+    const conversation = await store.upsertConversation({
+      customerPhone: PHONE_DIGITS,
+      providerConversationId: null,
+      providerPhoneNumberId: null,
+    });
+    await store.insertMessage({
+      agentConversationId: conversation.id,
+      providerMessageId: WAMID,
+      providerConversationId: null,
+      direction: 'outbound',
+      role: 'assistant',
+      actor: 'human',
+      content: 'Ya te lo mando, jefe',
+      contentType: 'text',
+      metadata: null,
+      messageTimestamp: '2025-10-09T08:53:20.000Z',
+    });
+
+    const { takeover } = await route('whatsapp.message.sent', sentPayload(), store);
+
+    expect(takeover).toMatchObject({ message: 'duplicate', pause: 'paused' });
+    // Y la pausa que se aplica trae su plazo, no queda indefinida.
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:23:20.000Z');
+  });
+
+  it('6 · renovar NO borra el historial: un evento por intervención real', async () => {
+    await route('whatsapp.message.sent', sentPayload(), store);
+    await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.SEGUNDO', timestamp: T0 + 10 * MINUTO }),
+      store,
+    );
+
+    // Append-only: dos intervenciones, dos eventos de pausa, cada uno con SU
+    // vencimiento. Nada se actualiza ni se borra — 0014 ni siquiera concede
+    // UPDATE sobre esa tabla.
+    expect(store.controlEvents).toHaveLength(2);
+    expect(store.controlEvents.map((e) => e.expiresAt)).toEqual([
+      '2025-10-09T09:23:20.000Z',
+      '2025-10-09T09:33:20.000Z',
+    ]);
+    expect(store.controlEvents.every((e) => e.action === 'pause')).toBe(true);
+  });
+
+  it('9 · el plazo es configurable: con 60 minutos, vence a los 60', async () => {
+    await route('whatsapp.message.sent', sentPayload(), store, 60);
+
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:53:20.000Z');
+  });
+
+  it('7 · una pausa INDEFINIDA de otro origen no se convierte en temporal', async () => {
+    // El escenario que justifica los guards de `renewPause`: un "IA OFF"
+    // explícito no puede quedar reducido a treinta minutos porque alguien
+    // escriba desde la app. Si el panel dijo que no, es que no.
+    const conversation = await store.upsertConversation({
+      customerPhone: PHONE_DIGITS,
+      providerConversationId: null,
+      providerPhoneNumberId: null,
+    });
+    await store.pauseConversation({
+      agentConversationId: conversation.id,
+      pausedAt: '2025-10-09T08:00:00.000Z',
+      pauseExpiresAt: null, // indefinida
+      reason: 'manual_dashboard_off',
+      source: 'dashboard',
+    });
+
+    await route('whatsapp.message.sent', sentPayload(), store);
+
+    const conv = store.conversations[0];
+    expect(conv.pause_expires_at).toBeNull(); // sigue sin vencimiento
+    expect(conv.pause_source).toBe('dashboard'); // y sigue siendo del panel
+    expect(conv.paused_at).toBe('2025-10-09T08:00:00.000Z');
+  });
+
+  it('el mensaje humano se registra igual aunque la pausa fuerte no se toque', async () => {
+    // Que no se renueve el plazo no significa ignorar la intervención: el
+    // mensaje y su evento son reales y quedan.
+    const conversation = await store.upsertConversation({
+      customerPhone: PHONE_DIGITS,
+      providerConversationId: null,
+      providerPhoneNumberId: null,
+    });
+    await store.pauseConversation({
+      agentConversationId: conversation.id,
+      pausedAt: '2025-10-09T08:00:00.000Z',
+      pauseExpiresAt: null,
+      reason: 'manual_dashboard_off',
+      source: 'dashboard',
+    });
+
+    await route('whatsapp.message.sent', sentPayload(), store);
+
+    expect(store.messages.filter((m) => m.actor === 'human')).toHaveLength(1);
+    expect(store.controlEvents).toHaveLength(1);
+  });
+});
+
+// ── 5C.1 hardening: un WAMID humano produce UN takeover, y solo uno ─────────
+
+/**
+ * El agujero que cierran estos tests era real, y no lo tapaba `webhook_events`.
+ *
+ * Esa capa deduplica por CLAVE DE IDEMPOTENCIA. Kapso puede reentregar el mismo
+ * mensaje con otra clave —el propio CASO D de la suite del webhook lo da por
+ * supuesto—, y entonces el evento se procesa de verdad y llega al takeover. Si
+ * para ese momento la pausa había vencido o alguien la había levantado, la
+ * conversación estaba `active`, el guard de `pauseConversation` dejaba pasar y
+ * la volvía a pausar: un reintento de red deshaciendo una decisión humana.
+ *
+ * La barrera es el EVENTO DE CONTROL de ese wamid, que se escribe el último y
+ * por tanto prueba que todo lo anterior ocurrió. Sin columnas nuevas y sin
+ * heurísticas de tiempo.
+ */
+
+describe('takeover — un WAMID no puede pausar dos veces', () => {
+  /** Deja la conversación pausada por WAMID-A, como una intervención real. */
+  async function takeoverInicial(): Promise<void> {
+    await route('whatsapp.message.sent', sentPayload(), store);
+    expect(store.conversations[0].state).toBe('paused');
+  }
+
+  it('§3 · tras VENCER y reanudarse, la reentrega del mismo wamid no re-pausa', async () => {
+    await takeoverInicial();
+
+    // Pasa el plazo y llega un mensaje del cliente: la expiración perezosa
+    // devuelve el control. Es el mismo camino que corre en producción.
+    const despues = () => '2025-10-09T10:00:00.000Z';
+    expect(await resolveExpiredPause(PHONE_DIGITS, store, despues)).toBe('resumed');
+    expect(store.conversations[0].state).toBe('active');
+    const trasResume = { ...store.conversations[0] };
+    const eventos = store.controlEvents.length;
+
+    const { takeover } = await route('whatsapp.message.sent', sentPayload(), store);
+
+    expect(takeover).toMatchObject({ pause: 'already_applied', message: 'duplicate' });
+    // La conversación sigue activa, byte a byte como la dejó el resume.
+    expect(store.conversations[0]).toEqual(trasResume);
+    expect(store.controlEvents).toHaveLength(eventos);
+    expect(store.messages).toHaveLength(1);
+  });
+
+  it('§3 · y la expiración no reaparece: no hay nada que volver a expirar', async () => {
+    await takeoverInicial();
+    const despues = () => '2025-10-09T10:00:00.000Z';
+    await resolveExpiredPause(PHONE_DIGITS, store, despues);
+
+    await route('whatsapp.message.sent', sentPayload(), store);
+
+    // Si la reentrega hubiera re-pausado, esto volvería a decir 'resumed' y el
+    // ciclo se repetiría en cada mensaje del cliente.
+    expect(await resolveExpiredPause(PHONE_DIGITS, store, despues)).toBe('not_expired');
+    expect(store.conversations[0].resumed_at).toBe('2025-10-09T10:00:00.000Z');
+  });
+
+  it('§4 · tras un resume MANUAL, la reentrega del mismo wamid no re-pausa', async () => {
+    await takeoverInicial();
+
+    // Resume explícito: alguien devolvió el control a propósito, antes de tiempo.
+    const cuando = () => '2025-10-09T09:05:00.000Z';
+    const resume = await resumeAgentConversation(PHONE_DIGITS, store, cuando);
+    expect(resume).toMatchObject({ result: 'ok', transition: 'resumed' });
+    const trasResume = { ...store.conversations[0] };
+    const eventos = store.controlEvents.length;
+
+    const { takeover } = await route('whatsapp.message.sent', sentPayload(), store);
+
+    expect(takeover).toMatchObject({ pause: 'already_applied' });
+    expect(store.conversations[0]).toEqual(trasResume);
+    expect(store.conversations[0].state).toBe('active');
+    expect(store.conversations[0].resumed_at).toBe('2025-10-09T09:05:00.000Z');
+    expect(store.controlEvents).toHaveLength(eventos);
+    expect(store.messages).toHaveLength(1);
+  });
+
+  it('§4 · una intervención humana NUEVA sí vuelve a pausar tras el resume', async () => {
+    // El contrapunto imprescindible: la barrera es por wamid, no un cierre
+    // permanente. Si la persona escribe otra vez, el takeover se aplica entero.
+    await takeoverInicial();
+    await resumeAgentConversation(PHONE_DIGITS, store, () => '2025-10-09T09:05:00.000Z');
+
+    const { takeover } = await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.OTRO', timestamp: T0 + 15 * MINUTO }),
+      store,
+    );
+
+    expect(takeover).toMatchObject({ pause: 'paused', message: 'inserted' });
+    expect(store.conversations[0].state).toBe('paused');
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:38:20.000Z');
+    // Append-only, y la historia se lee entera: pausa, devolución, pausa nueva.
+    expect(store.controlEvents.map((e) => e.action)).toEqual(['pause', 'resume', 'pause']);
+  });
+
+  it('el marcador es el EVENTO, no el mensaje: una ejecución a medias se repara', async () => {
+    // La distinción entera del hardening. Aquí el mensaje ya está guardado (la
+    // ejecución anterior murió justo después) pero no hay evento de control:
+    // eso NO es una reentrega completada, es una reparación pendiente.
+    const flaky = failOnce(store, 'pauseConversation');
+    await expect(route('whatsapp.message.sent', sentPayload(), flaky)).rejects.toThrow();
+    expect(store.messages).toHaveLength(1);
+    expect(store.controlEvents).toHaveLength(0);
+    expect(store.conversations[0].state).toBe('active');
+
+    const { takeover } = await route('whatsapp.message.sent', sentPayload(), store);
+
+    expect(takeover).toMatchObject({ message: 'duplicate', pause: 'paused' });
+    expect(store.conversations[0].state).toBe('paused');
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:23:20.000Z');
+  });
+
+  it('la barrera se consulta ANTES de escribir nada', async () => {
+    await takeoverInicial();
+    const antes = store.calls.length;
+
+    await route('whatsapp.message.sent', sentPayload(), store);
+
+    // Orden exacto: identidad, barrera, y fuera. `insertMessage` no se intenta.
+    expect(store.calls.slice(antes)).toEqual(['upsertConversation', 'hasPauseEventForMessage']);
+  });
+
+  it('la barrera es por conversación: el mismo wamid en otro teléfono no se bloquea', async () => {
+    // Defensivo. `provider_message_id` es único en `agent_messages`, pero el
+    // UNIQUE de los eventos de control incluye la conversación, y la consulta
+    // tiene que respetar esa forma para no inventar una idempotencia global.
+    await takeoverInicial();
+
+    const otro = await store.upsertConversation({
+      customerPhone: '59170000002',
+      providerConversationId: null,
+      providerPhoneNumberId: null,
+    });
+
+    expect(await store.hasPauseEventForMessage(otro.id, WAMID)).toBe(false);
+    expect(await store.hasPauseEventForMessage(store.conversations[0].id, WAMID)).toBe(true);
+  });
+});
+
+// ── §5: la renovación es MONÓTONA ──────────────────────────────────────────
+
+/**
+ * Una intervención humana puede alargar el takeover o dejarlo como está. Nunca
+ * acortarlo.
+ *
+ * El caso que lo exige no es teórico: dos mensajes humanos seguidos pueden
+ * llegarnos en orden inverso —reintentos, reordenación en el proveedor— y el
+ * segundo en llegar traer un `timestamp` anterior. Recalcular a ciegas movería
+ * el vencimiento hacia atrás y devolvería el control al agente antes de tiempo,
+ * que es justo lo contrario de lo que significa que alguien acabe de escribir.
+ */
+
+describe('takeover — renovación monótona (§5)', () => {
+  it('§5 · un mensaje humano nuevo pero ANTERIOR no acorta el vencimiento', async () => {
+    // WAMID-B a las 09:03:20 → vence 09:33:20.
+    await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.B', timestamp: T0 + 10 * MINUTO }),
+      store,
+    );
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:33:20.000Z');
+
+    // WAMID-A llega DESPUÉS pero se escribió antes, a las 08:58:20 → 09:28:20.
+    const { takeover } = await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.A', timestamp: T0 + 5 * MINUTO }),
+      store,
+    );
+
+    expect(takeover).toMatchObject({ message: 'inserted', pause: 'already_paused' });
+    // El vencimiento se queda donde estaba: max(vigente, candidato).
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:33:20.000Z');
+    // Y `paused_at` tampoco se mueve.
+    expect(store.conversations[0].paused_at).toBe('2025-10-09T09:03:20.000Z');
+  });
+
+  it('§5 · la intervención tardía SÍ queda registrada, aunque no extienda', async () => {
+    // No extender no es ignorar: el mensaje y su evento son reales.
+    await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.B', timestamp: T0 + 10 * MINUTO }),
+      store,
+    );
+    await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.A', timestamp: T0 + 5 * MINUTO }),
+      store,
+    );
+
+    expect(store.messages).toHaveLength(2);
+    expect(store.controlEvents).toHaveLength(2);
+    // Cada evento cuenta hasta cuándo habría durado SU intervención: el
+    // historial es append-only y no se reescribe con lo que acabó pasando.
+    expect(store.controlEvents.map((e) => e.expiresAt)).toEqual([
+      '2025-10-09T09:33:20.000Z',
+      '2025-10-09T09:28:20.000Z',
+    ]);
+  });
+
+  it('§5 · `renewPause` distingue no-extender de no-renovable', async () => {
+    await route(
+      'whatsapp.message.sent',
+      sentPayload({ wamid: 'wamid.B', timestamp: T0 + 10 * MINUTO }),
+      store,
+    );
+    const id = store.conversations[0].id;
+
+    // Más corto que el vigente: renovable, pero no se extiende.
+    expect(
+      await store.renewPause({
+        agentConversationId: id,
+        pauseExpiresAt: '2025-10-09T09:20:00.000Z',
+        reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
+        source: 'business_app',
+      }),
+    ).toBe('not_extended');
+
+    // Exactamente igual: tampoco se escribe. `<`, no `<=`.
+    expect(
+      await store.renewPause({
+        agentConversationId: id,
+        pauseExpiresAt: '2025-10-09T09:33:20.000Z',
+        reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
+        source: 'business_app',
+      }),
+    ).toBe('not_extended');
+
+    // Más largo: se extiende.
+    expect(
+      await store.renewPause({
+        agentConversationId: id,
+        pauseExpiresAt: '2025-10-09T09:40:00.000Z',
+        reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
+        source: 'business_app',
+      }),
+    ).toBe('renewed');
+
+    // Otro tipo de pausa: ni siquiera es renovable.
+    expect(
+      await store.renewPause({
+        agentConversationId: id,
+        pauseExpiresAt: '2025-10-09T23:00:00.000Z',
+        reason: 'manual_dashboard_off',
+        source: 'dashboard',
+      }),
+    ).toBe('not_renewable');
+
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:40:00.000Z');
+  });
+
+  it('§5 · una pausa de takeover ANTIGUA (sin plazo) sí adopta el vencimiento', async () => {
+    // El guard de monotonía no puede dejar fuera el caso NULL: una pausa
+    // indefinida heredada de antes de 5C.1 debe pasar al comportamiento nuevo
+    // en cuanto la persona vuelva a escribir. `NULL` no es "infinito" aquí.
+    const conversation = await store.upsertConversation({
+      customerPhone: PHONE_DIGITS,
+      providerConversationId: null,
+      providerPhoneNumberId: null,
+    });
+    await store.pauseConversation({
+      agentConversationId: conversation.id,
+      pausedAt: '2025-10-09T08:00:00.000Z',
+      pauseExpiresAt: null,
+      reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
+      source: 'business_app',
+    });
+
+    await route('whatsapp.message.sent', sentPayload(), store);
+
+    expect(store.conversations[0].pause_expires_at).toBe('2025-10-09T09:23:20.000Z');
+    expect(store.conversations[0].paused_at).toBe('2025-10-09T08:00:00.000Z');
+  });
+
+  it('§6 · el vencimiento sale del timestamp del proveedor, y el CHECK aguanta', async () => {
+    // Se mantiene la decisión de 5C.1: `pause_expires_at` se deriva del MISMO
+    // instante que `paused_at`, así que `pause_expires_at > paused_at` no puede
+    // violarse por mucho que el reloj del proveedor vaya adelantado o atrasado
+    // respecto al nuestro. Un `Date.now()` sí podría romperlo.
+    for (const offset of [-86_400, -3600, 0, 3600, 86_400]) {
+      const fresh = new FakeAgentStore();
+      await route(
+        'whatsapp.message.sent',
+        sentPayload({ wamid: `wamid.T${offset}`, timestamp: T0 + offset }),
+        fresh,
+      );
+
+      const conv = fresh.conversations[0];
+      expect(Date.parse(conv.pause_expires_at!), `offset ${offset}`).toBeGreaterThan(
+        Date.parse(conv.paused_at!),
+      );
+      expect(
+        Date.parse(conv.pause_expires_at!) - Date.parse(conv.paused_at!),
+        `offset ${offset}`,
+      ).toBe(DEFAULT_HUMAN_TAKEOVER_PAUSE_MINUTES * 60_000);
+    }
+  });
+});
+
+// ── 8/9/10: la variable de entorno ──────────────────────────────────────────
+
+describe('humanTakeoverPauseMinutes — fail-safe', () => {
+  it('8 · el default es 30', () => {
+    expect(DEFAULT_HUMAN_TAKEOVER_PAUSE_MINUTES).toBe(30);
+    expect(humanTakeoverPauseMinutes(undefined)).toBe(30);
+    expect(humanTakeoverPauseMinutes(null)).toBe(30);
+    expect(humanTakeoverPauseMinutes('')).toBe(30);
+  });
+
+  it('9 · un valor válido se respeta, con espacios alrededor incluidos', () => {
+    expect(humanTakeoverPauseMinutes('60')).toBe(60);
+    expect(humanTakeoverPauseMinutes(' 15 ')).toBe(15);
+    expect(humanTakeoverPauseMinutes('1')).toBe(MIN_HUMAN_TAKEOVER_PAUSE_MINUTES);
+    expect(humanTakeoverPauseMinutes('1440')).toBe(MAX_HUMAN_TAKEOVER_PAUSE_MINUTES);
+  });
+
+  it('10 · cualquier valor imposible cae al default, y NUNCA lanza', () => {
+    // Una variable mal escrita no puede dejar al negocio sin recibir mensajes:
+    // esto corre dentro del webhook, en la ruta síncrona del takeover.
+    for (const raw of [
+      '0',
+      '-5',
+      '1441',
+      '99999',
+      'treinta',
+      '30m',
+      '1e3',
+      '30.5',
+      ' ',
+      'NaN',
+      'Infinity',
+    ]) {
+      expect(humanTakeoverPauseMinutes(raw), raw).toBe(DEFAULT_HUMAN_TAKEOVER_PAUSE_MINUTES);
+    }
+  });
+
+  it('10 · fuera de rango cae al default, no se recorta', () => {
+    // Recortar 5000 a 1440 sería honrar a medias algo que casi seguro es un
+    // error de tecleo, y en silencio. El default está documentado.
+    expect(humanTakeoverPauseMinutes('5000')).toBe(30);
+  });
+
+  it('el rango declarado es 1..1440', () => {
+    expect(MIN_HUMAN_TAKEOVER_PAUSE_MINUTES).toBe(1);
+    expect(MAX_HUMAN_TAKEOVER_PAUSE_MINUTES).toBe(1440);
+  });
+
+  it('pauseExpiryFrom suma minutos sobre el instante dado', () => {
+    expect(pauseExpiryFrom('2026-08-16T10:00:00.000Z', 30)).toBe('2026-08-16T10:30:00.000Z');
+    expect(pauseExpiryFrom('2026-08-16T23:50:00.000Z', 30)).toBe('2026-08-17T00:20:00.000Z');
   });
 });

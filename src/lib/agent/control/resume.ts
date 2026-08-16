@@ -1,9 +1,29 @@
+import type { AgentControlSource } from '@/types';
 import {
   RESUME_REASON_MANUAL_API,
   type AgentStore,
   type InsertControlEventResult,
   type ResumeAgentResult,
 } from '@/lib/agent/core/types';
+
+/**
+ * A quién se atribuye el resume en el historial de control (Fase 6D.2F.5C.1).
+ *
+ * El MECANISMO de devolver el control es siempre el mismo —y por eso hay una
+ * sola función—, pero el motivo no: alguien lo pidió por la API, o venció el
+ * plazo de un takeover. En `agent_control_events` tienen que poder distinguirse.
+ */
+export interface ResumeAttribution {
+  source: AgentControlSource;
+  /** Formato `[A-Za-z0-9._:-]{1,64}`, que es lo que admite 0014. */
+  reason: string;
+}
+
+/** Resume pedido a mano por la API interna. */
+export const MANUAL_API_RESUME: ResumeAttribution = {
+  source: 'api',
+  reason: RESUME_REASON_MANUAL_API,
+};
 
 /**
  * Resume de una conversación pausada — lógica PURA sobre un `AgentStore`
@@ -52,6 +72,7 @@ export async function resumeAgentConversation(
   customerPhone: string,
   store: AgentStore,
   now: () => string = () => new Date().toISOString(),
+  attribution: ResumeAttribution = MANUAL_API_RESUME,
 ): Promise<ResumeAgentResult> {
   if (customerPhone === '') {
     return { result: 'rejected', reason: 'missing_phone' };
@@ -102,8 +123,8 @@ export async function resumeAgentConversation(
       controlEvent = await store.insertControlEvent({
         agentConversationId: before.conversationId,
         action: 'resume',
-        source: 'api',
-        reason: RESUME_REASON_MANUAL_API,
+        source: attribution.source,
+        reason: attribution.reason,
         // Un resume no responde a ningún mensaje del proveedor.
         providerMessageId: null,
         metadata: { resumed_at: effectiveResumedAt },

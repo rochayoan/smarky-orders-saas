@@ -98,6 +98,9 @@ class InboundOnlyStore implements AgentStore {
   async pauseConversation(): Promise<never> {
     throw new Error('el historial entrante no debe pausar');
   }
+  async renewPause(): Promise<never> {
+    throw new Error('el historial entrante no debe renovar ninguna pausa');
+  }
   async resumeConversation(): Promise<never> {
     throw new Error('el historial entrante no debe reanudar');
   }
@@ -105,6 +108,9 @@ class InboundOnlyStore implements AgentStore {
     throw new Error('el historial entrante no debe registrar eventos de control');
   }
   async hasResumeEvent(): Promise<never> {
+    throw new Error('el historial entrante no debe consultar eventos de control');
+  }
+  async hasPauseEventForMessage(): Promise<never> {
     throw new Error('el historial entrante no debe consultar eventos de control');
   }
   async findPauseStateByPhone(): Promise<AgentPauseState | null> {

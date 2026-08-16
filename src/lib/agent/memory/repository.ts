@@ -15,6 +15,8 @@ import type {
   InsertMessageResult,
   PauseConversationInput,
   PauseConversationResult,
+  RenewPauseInput,
+  RenewPauseResult,
   ResumeConversationInput,
   ResumeConversationResult,
   UpsertConversationInput,
@@ -150,7 +152,8 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
         .update({
           state: 'paused',
           paused_at: input.pausedAt,
-          pause_expires_at: null, // pausa INDEFINIDA
+          // NULL = indefinida. Lo decide quien llama, no esta capa.
+          pause_expires_at: input.pauseExpiresAt,
           pause_reason: input.reason,
           pause_source: input.source,
           resumed_at: null, // obligatorio: el CHECK de 0014 lo exige en 'paused'
@@ -161,6 +164,60 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
 
       if (error) throw new Error(`agent.pauseConversation: ${error.message}`);
       return (data?.length ?? 0) > 0 ? 'paused' : 'already_paused';
+    },
+
+    async renewPause(input: RenewPauseInput): Promise<RenewPauseResult> {
+      // Solo `pause_expires_at`. `paused_at` se queda donde estaba: marca
+      // cuándo empezó el takeover, y moverlo borraría ese dato.
+      //
+      // Los tres guards son el contrato entero: la conversación tiene que
+      // seguir pausada, y su pausa tiene que ser del MISMO tipo que la que se
+      // está renovando. Sin los dos últimos, un mensaje desde WhatsApp Business
+      // App le pondría vencimiento a una pausa indefinida del panel.
+      //
+      // Una pausa de takeover ANTIGUA (creada cuando eran indefinidas, con
+      // `pause_expires_at` NULL) sí entra: coincide en reason y source, así que
+      // el siguiente mensaje humano la pasa al comportamiento nuevo. Es lo que
+      // se quiere — nadie tiene que ir a arreglarlas a mano.
+      //
+      // Y un cuarto guard, el de MONOTONÍA: solo se escribe si el vencimiento
+      // nuevo es POSTERIOR al guardado (o si no había ninguno). Va en el propio
+      // UPDATE, como `advanceTimestamp`, y no en un leer-comparar-escribir, que
+      // abriría una carrera entre dos mensajes humanos simultáneos.
+      //
+      // El valor va entre comillas dobles porque lleva `:` y `.`, que son los
+      // separadores de PostgREST. URL medida (16-08-2026):
+      //   ...&or=(pause_expires_at.is.null,pause_expires_at.lt."2025-10-09T09:33:20.000Z")
+      // Los `eq` de arriba y el grupo `or` se combinan con AND, que es lo que
+      // se quiere: renovable Y más largo.
+      const renewed = await supabase
+        .from('agent_conversations')
+        .update({ pause_expires_at: input.pauseExpiresAt })
+        .eq('id', input.agentConversationId)
+        .eq('state', 'paused')
+        .eq('pause_reason', input.reason)
+        .eq('pause_source', input.source)
+        .or(`pause_expires_at.is.null,pause_expires_at.lt."${input.pauseExpiresAt}"`)
+        .select('id');
+
+      if (renewed.error) throw new Error(`agent.renewPause: ${renewed.error.message}`);
+      if ((renewed.data?.length ?? 0) > 0) return 'renewed';
+
+      // Cero filas por dos motivos muy distintos: o la pausa no era renovable, o
+      // sí lo era y ya duraba más. Distinguirlo cuesta una lectura que solo
+      // ocurre en el camino raro, y evita que un no-op deliberado se lea en los
+      // tests y en el futuro log como "no se pudo".
+      const alive = await supabase
+        .from('agent_conversations')
+        .select('id')
+        .eq('id', input.agentConversationId)
+        .eq('state', 'paused')
+        .eq('pause_reason', input.reason)
+        .eq('pause_source', input.source)
+        .limit(1);
+
+      if (alive.error) throw new Error(`agent.renewPause(read): ${alive.error.message}`);
+      return (alive.data?.length ?? 0) > 0 ? 'not_extended' : 'not_renewable';
     },
 
     async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
@@ -204,6 +261,22 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
       return (data?.length ?? 0) > 0;
     },
 
+    async hasPauseEventForMessage(id: string, providerMessageId: string): Promise<boolean> {
+      // Exactamente la forma del UNIQUE parcial de 0014
+      // (agent_conversation_id, action, provider_message_id) where wamid not null:
+      // la lectura usa ese mismo índice y cuesta lo que cuesta un dedupe.
+      const { data, error } = await supabase
+        .from('agent_control_events')
+        .select('id')
+        .eq('agent_conversation_id', id)
+        .eq('action', 'pause')
+        .eq('provider_message_id', providerMessageId)
+        .limit(1);
+
+      if (error) throw new Error(`agent.hasPauseEventForMessage: ${error.message}`);
+      return (data?.length ?? 0) > 0;
+    },
+
     async insertControlEvent(input: InsertControlEventInput): Promise<InsertControlEventResult> {
       // INSERT plano, nunca upsert: 0014 no concede UPDATE sobre esta tabla.
       const { error } = await supabase.from('agent_control_events').insert({
@@ -212,7 +285,8 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
         source: input.source,
         reason: input.reason,
         provider_message_id: input.providerMessageId,
-        expires_at: null,
+        // Hasta cuándo iba a durar ESTA pausa. 0014 solo lo admite en 'pause'.
+        expires_at: input.expiresAt ?? null,
         metadata: input.metadata as never,
       });
 

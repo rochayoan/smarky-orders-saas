@@ -63,6 +63,16 @@ const serverEnvSchema = z.object({
   AI_ENABLED: optionalString,
   AI_TEST_PHONE: optionalString,
   /**
+   * Minutos que dura la pausa por takeover humano (Fase 6D.2F.5C.1).
+   *
+   * Se declara como cadena, igual que el resto: el esquema valida FORMA, y el
+   * significado lo interpreta quien lo usa. Aquí lo hace
+   * `humanTakeoverPauseMinutes()`, que ante cualquier valor imposible cae al
+   * default en vez de tumbar el webhook — un número mal escrito no puede dejar
+   * al negocio sin recibir mensajes.
+   */
+  HUMAN_TAKEOVER_PAUSE_MINUTES: optionalString,
+  /**
    * ACK durable del webhook (Fase 6D.2F.5C.1). Solo la cadena 'true' lo
    * enciende; ausente o cualquier otro valor deja el procesamiento EN LÍNEA,
    * que es el comportamiento anterior a 5C.1.

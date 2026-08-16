@@ -12,6 +12,8 @@ import type {
   InsertMessageResult,
   PauseConversationInput,
   PauseConversationResult,
+  RenewPauseInput,
+  RenewPauseResult,
   ResumeConversationInput,
   ResumeConversationResult,
   UpsertConversationInput,
@@ -137,12 +139,28 @@ class FakeAgentStore implements AgentStore {
     if (row.state !== 'active') return 'already_paused';
     row.state = 'paused';
     row.paused_at = input.pausedAt;
-    row.pause_expires_at = null;
+    row.pause_expires_at = input.pauseExpiresAt;
     row.pause_reason = input.reason;
     row.pause_source = input.source;
     row.resumed_at = null; // 0014: `paused` no admite resumed_at
     assertStateInvariant(row);
     return 'paused';
+  }
+
+  async renewPause(input: RenewPauseInput): Promise<RenewPauseResult> {
+    this.calls.push('renewPause');
+    const row = this.byId(input.agentConversationId);
+    // Los tres guards del UPDATE real: pausada, y del MISMO tipo de pausa.
+    if (
+      row.state !== 'paused' ||
+      row.pause_reason !== input.reason ||
+      row.pause_source !== input.source
+    ) {
+      return 'not_renewable';
+    }
+    row.pause_expires_at = input.pauseExpiresAt;
+    assertStateInvariant(row);
+    return 'renewed';
   }
 
   async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
@@ -186,6 +204,16 @@ class FakeAgentStore implements AgentStore {
         e.agentConversationId === id &&
         e.action === 'resume' &&
         (e.metadata as { resumed_at?: string } | null)?.resumed_at === resumedAt,
+    );
+  }
+
+  async hasPauseEventForMessage(id: string, providerMessageId: string): Promise<boolean> {
+    this.calls.push('hasPauseEventForMessage');
+    return this.controlEvents.some(
+      (e) =>
+        e.agentConversationId === id &&
+        e.action === 'pause' &&
+        e.providerMessageId === providerMessageId,
     );
   }
 

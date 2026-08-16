@@ -16,6 +16,7 @@ exactamente como antes de la Fase 6D.2F.3.
 | `AI_TEST_PHONE` | Único teléfono atendido, por **coincidencia exacta** de dígitos normalizados. Sin prefijos, listas ni comodines. | `59162139119` |
 | `OPENAI_API_KEY` | Credencial del modelo. Sin ella, el agente queda apagado (`not_configured`) y **no se hace ninguna llamada externa**. | configurada |
 | `OPENAI_MODEL` | Modelo a usar. Por defecto `gpt-4o-mini`. | `gpt-4.1-mini` |
+| `HUMAN_TAKEOVER_PAUSE_MINUTES` | Minutos que dura la pausa por takeover humano. Rango **1..1440**; ausente o inválida ⇒ **30**. No lanza nunca. | sin definir (⇒ 30) |
 
 El valor por defecto se deja en `gpt-4o-mini` a propósito: si `OPENAI_MODEL`
 desapareciera del entorno, el `agent_runs.model` lo delataría en vez de fingir
@@ -441,8 +442,9 @@ teléfono la dejaría sin significado.
   y responder sin haber entendido el mensaje sería adivinar.
 - El `agent_run` se **reclama antes** de gastar un token, con el UNIQUE de
   `source_message_id`. Una reentrega encuentra el run y no vuelve a llamar.
-- Conversación pausada ⇒ `skipped_paused` en la barrera `pre_openai`, sin modelo
-  y sin saliente de IA.
+- Conversación pausada **y con la pausa vigente** ⇒ `skipped_paused` en la
+  barrera `pre_openai`, sin modelo y sin saliente de IA. Una pausa cuyo plazo ya
+  venció no retiene a nadie.
 - Nunca se envía texto vacío ni truncado, y nunca se inventa una respuesta que
   el modelo no dio.
 
@@ -487,6 +489,90 @@ en el camino de salida del agente y **no** en el webhook.
 
 **Carrera residual, reconocida:** entre la comprobación y la llamada HTTP quedan
 milisegundos en los que la pausa podría escribirse. No se cierra en esta fase.
+
+### La pausa por takeover VENCE (6D.2F.5C.1)
+
+Era indefinida y solo la levantaba un `POST /api/internal/agent/resume`. El coste
+real de eso no es teórico: si nadie se acuerda de reanudar, la conversación se
+queda muerta — el cliente escribe y no le contesta ni la persona ni el agente.
+
+Ahora cada mensaje humano desde WhatsApp Business App fija
+`pause_expires_at = messageTimestamp + HUMAN_TAKEOVER_PAUSE_MINUTES`.
+
+| Evento | Efecto sobre el plazo |
+|---|---|
+| primer mensaje humano | pausa hasta `paused_at + N` |
+| mensaje humano **nuevo** (otro WAMID) | **renueva**: `ese mensaje + N`. `paused_at` no se mueve |
+| **reentrega** del mismo WAMID | **nada**. Ni pausa, ni renueva, ni duplica mensaje ni evento |
+| mensaje humano nuevo pero **anterior** en el reloj | **nada**: el plazo solo avanza |
+| mensaje del **cliente** | **nada**. El reloj mide actividad humana del negocio |
+| vencimiento | el siguiente inbound elegible vuelve al agente, sin resume manual |
+
+**Lo que separa una pausa de otra es el dato, no el origen.** `pause_expires_at`
+poblado ⇒ temporal; `NULL` ⇒ indefinida. Por eso `isPauseActive` no tiene
+ninguna rama por `pause_source`, y por eso un futuro "IA OFF" del panel —que
+nacería sin vencimiento— nunca expiraría sin que haya que acordarse de nada.
+
+`renewPause` va guardado por `state='paused' AND pause_reason=… AND
+pause_source=…`: un mensaje desde la app **no** puede convertir una pausa
+indefinida ajena en una de treinta minutos.
+
+**El vencimiento se calcula sobre `messageTimestamp`, no sobre el reloj local.**
+Semánticamente el plazo cuenta desde que la persona escribió; y como `paused_at`
+es ese mismo instante, el CHECK `pause_expires_at > paused_at` queda garantizado.
+Con el reloj local, un timestamp del proveedor algo adelantado abortaría la
+transacción entera — y perder una pausa es lo peor que puede pasar aquí.
+
+**Expiración perezosa, sin cron.** Una pausa vencida no le hace nada a nadie
+mientras nadie escriba. `resolveExpiredPause` corre justo antes del turno y, si
+el plazo pasó, ejecuta el **mismo** `resumeAgentConversation` del endpoint
+interno con otra atribución: `source='system'`, `reason='human_takeover_expired'`.
+Un solo mecanismo para devolver el control, dos motivos distinguibles en
+`agent_control_events`.
+
+Se escribe además de leer porque si no la base mentiría: el panel mostraría una
+conversación pausada que en realidad está siendo atendida por el agente. Pero un
+fallo al normalizar **no** bloquea el turno — es contabilidad, y `isPauseActive`
+ya trata la pausa caducada como inactiva.
+
+**No hizo falta migración.** `pause_expires_at`, `agent_control_events.expires_at`
+y los CHECK correspondientes existen desde 0014; lo único que pasaba es que el
+código escribía `NULL` a mano.
+
+### Un WAMID humano produce UN takeover (hardening 5C.1)
+
+Que la pausa venza abrió un agujero que antes no existía, porque antes no había
+forma de volver a `active` sin que una persona lo decidiera.
+
+`webhook_events` deduplica por **clave de idempotencia**, no por WAMID, y Kapso
+puede reentregar el mismo mensaje con otra clave: entonces el evento se procesa
+de verdad y llega a `handleHumanTakeover`. Si para ese momento la pausa había
+vencido —o alguien la había levantado a mano—, la conversación estaba `active`,
+`pauseConversation` pasaba su guard y **volvía a pausar**. Un reintento de red
+deshaciendo una decisión humana.
+
+La regla ahora es dura: *un WAMID humano que ya completó su takeover no puede
+producir otro nunca.* La marca durable es el **evento de control** de ese WAMID,
+que es la última escritura de la secuencia y por tanto prueba que las anteriores
+ocurrieron. Sin columnas nuevas y sin heurísticas de tiempo.
+
+| Estado durable | Qué se hace |
+|---|---|
+| evento de pausa presente para ese WAMID | nada. `pause: 'already_applied'` |
+| evento ausente, mensaje presente | ejecución PARCIAL: se completa la pausa y el evento |
+| nada | primera entrega: secuencia completa |
+
+**Por qué no basta con mirar el mensaje.** `insertMessage` es el *primer* paso, y
+un `duplicate` suyo es exactamente lo que se ve cuando la ejecución anterior
+murió justo después de insertarlo. Cortar ahí perdería la capacidad de reparar,
+que es la mitad de por qué esto es reintentable.
+
+**La renovación es monótona.** Dos mensajes humanos seguidos pueden llegarnos en
+orden inverso, y el segundo en llegar traer un `timestamp` anterior. `renewPause`
+lleva un cuarto guard —`pause_expires_at IS NULL OR pause_expires_at < nuevo`— en
+el propio UPDATE, no en un leer-comparar-escribir. Una intervención humana puede
+alargar el takeover o dejarlo como está; nunca acortarlo. `not_extended` lo
+distingue de `not_renewable`.
 
 ## Estados de `agent_runs`
 

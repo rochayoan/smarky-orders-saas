@@ -25,6 +25,8 @@ import type {
   InsertMessageResult,
   PauseConversationInput,
   PauseConversationResult,
+  RenewPauseInput,
+  RenewPauseResult,
   ResumeConversationInput,
   ResumeConversationResult,
   UpsertConversationInput,
@@ -131,10 +133,27 @@ class MemoryAgentStore implements AgentStore {
     if (row.state !== 'active') return 'already_paused';
     row.state = 'paused';
     row.paused_at = input.pausedAt;
-    row.pause_expires_at = null;
+    row.pause_expires_at = input.pauseExpiresAt;
     row.pause_reason = input.reason;
     row.pause_source = input.source;
     return 'paused';
+  }
+
+  async renewPause(input: RenewPauseInput): Promise<RenewPauseResult> {
+    const row = this.conversations.find((c) => c.id === input.agentConversationId)!;
+    if (
+      row.state !== 'paused' ||
+      row.pause_reason !== input.reason ||
+      row.pause_source !== input.source
+    ) {
+      return 'not_renewable';
+    }
+    // Guard de monotonía: el vencimiento solo avanza.
+    if (row.pause_expires_at !== null && row.pause_expires_at >= input.pauseExpiresAt) {
+      return 'not_extended';
+    }
+    row.pause_expires_at = input.pauseExpiresAt;
+    return 'renewed';
   }
 
   async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
@@ -155,6 +174,15 @@ class MemoryAgentStore implements AgentStore {
         e.agentConversationId === id &&
         e.action === 'resume' &&
         (e.metadata as { resumed_at?: string } | null)?.resumed_at === resumedAt,
+    );
+  }
+
+  async hasPauseEventForMessage(id: string, providerMessageId: string): Promise<boolean> {
+    return this.controlEvents.some(
+      (e) =>
+        e.agentConversationId === id &&
+        e.action === 'pause' &&
+        e.providerMessageId === providerMessageId,
     );
   }
 
@@ -216,9 +244,12 @@ function failOnce(store: MemoryAgentStore, step: keyof AgentStore): AgentStore {
     touchHumanMessageAt: (id, ts) =>
       guard('touchHumanMessageAt', () => store.touchHumanMessageAt(id, ts)),
     pauseConversation: (i) => guard('pauseConversation', () => store.pauseConversation(i)),
+    renewPause: (i) => guard('renewPause', () => store.renewPause(i)),
     resumeConversation: (i) => guard('resumeConversation', () => store.resumeConversation(i)),
     insertControlEvent: (i) => guard('insertControlEvent', () => store.insertControlEvent(i)),
     hasResumeEvent: (id, ts) => guard('hasResumeEvent', () => store.hasResumeEvent(id, ts)),
+    hasPauseEventForMessage: (id, wamid) =>
+      guard('hasPauseEventForMessage', () => store.hasPauseEventForMessage(id, wamid)),
     findPauseStateByPhone: (p) => guard('findPauseStateByPhone', () => store.findPauseStateByPhone(p)),
   };
 }
@@ -476,8 +507,11 @@ describe('webhook + agent — idempotencia semántica por WAMID', () => {
     // La barrera semántica (wamid) evita duplicar el historial y la pausa.
     expect(agent.messages).toHaveLength(1);
     expect(agent.controlEvents).toHaveLength(1);
+    // `already_applied`: el WAMID ya había completado su takeover, así que esta
+    // segunda entrega no escribió absolutamente nada. Es lo que hace que una
+    // reentrega no pueda re-pausar una conversación ya reanudada.
     expect(second.body).toMatchObject({
-      result: 'already_paused',
+      result: 'already_applied',
       message: 'duplicate',
       control_event: 'duplicate',
     });
@@ -625,6 +659,45 @@ describe('webhook + agent — el takeover converge tras un fallo parcial', () =>
     expect(agent.controlEvents).toHaveLength(1);
     expect(agent.conversations[0].paused_at).toBe(pausedAt);
     // Ambos eventos de transporte quedan cerrados: ninguno se queda colgado.
+    expect(events.statuses()).toEqual(['processed', 'processed']);
+  });
+
+  /**
+   * Los dos casos del hardening de 5C.1, por el camino REAL: `webhook_events`
+   * deduplica por clave de idempotencia, así que una reentrega con otra clave
+   * atraviesa esa capa entera y llega al takeover. Si para entonces alguien
+   * devolvió el control, la reentrega no puede quitárselo otra vez.
+   */
+  it('§4 · reentrega con OTRA clave DESPUÉS de un resume: no vuelve a pausar', async () => {
+    const raw = outboundBody();
+
+    await call(raw, headers(raw, { event: 'whatsapp.message.sent', idempotencyKey: 'k-A' }), {
+      store: events,
+      agentChannel: channel,
+    });
+    expect(agent.conversations[0].state).toBe('paused');
+
+    // Resume explícito: se devuelve el control al agente a propósito.
+    await agent.resumeConversation({
+      agentConversationId: agent.conversations[0].id,
+      resumedAt: '2026-08-16T12:00:00.000Z',
+    });
+    const trasResume = { ...agent.conversations[0] };
+
+    const second = await call(
+      raw,
+      headers(raw, { event: 'whatsapp.message.sent', idempotencyKey: 'k-B' }),
+      { store: events, agentChannel: channel },
+    );
+
+    expect(second.status).toBe(200);
+    expect(second.outcome).toBe('processed');
+    expect(second.body).toMatchObject({ result: 'already_applied' });
+    // Sigue activa, con su `resumed_at` intacto. Nada de re-pausar.
+    expect(agent.conversations[0]).toEqual(trasResume);
+    expect(agent.messages).toHaveLength(1);
+    expect(agent.controlEvents).toHaveLength(1);
+    // El evento de transporte igualmente se cierra: no queda colgado ni falla.
     expect(events.statuses()).toEqual(['processed', 'processed']);
   });
 });

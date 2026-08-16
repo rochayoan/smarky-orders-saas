@@ -3,6 +3,8 @@ import {
   getConversationPauseState,
   isAgentConversationActive,
   isAgentConversationPaused,
+  isPauseActive,
+  isPauseExpired,
 } from './pause-gate';
 import { PAUSE_REASON_HUMAN_BUSINESS_APP } from '@/lib/agent/core/types';
 import type { AgentPauseState, AgentStore } from '@/lib/agent/core/types';
@@ -113,5 +115,77 @@ describe('pause-gate — consulta por teléfono', () => {
     const seen: string[] = [];
     expect(await getConversationPauseState('', storeWith(paused(), seen))).toBeNull();
     expect(seen).toEqual([]);
+  });
+});
+
+// ── 6D.2F.5C.1: la pausa VENCE ──────────────────────────────────────────────
+
+/**
+ * `state` cuenta lo que se escribió; `isPauseActive` cuenta lo que RIGE.
+ *
+ * La diferencia importa porque desde 5C.1 el takeover trae vencimiento: una
+ * fila puede decir `paused` y su plazo haber pasado hace media hora.
+ */
+
+const AHORA = '2026-08-13T10:20:00.000Z';
+
+describe('pause-gate — vencimiento', () => {
+  it('una pausa con plazo POR VENIR retiene al agente', () => {
+    const s = paused({ pauseExpiresAt: '2026-08-13T10:30:00.000Z' });
+
+    expect(isPauseActive(s, AHORA)).toBe(true);
+    expect(isPauseExpired(s, AHORA)).toBe(false);
+  });
+
+  it('una pausa con plazo YA PASADO no retiene a nadie', () => {
+    const s = paused({ pauseExpiresAt: '2026-08-13T10:10:00.000Z' });
+
+    expect(isPauseActive(s, AHORA)).toBe(false);
+    // Pero la fila SIGUE diciendo `paused`: por eso hace falta normalizarla.
+    expect(isAgentConversationPaused(s)).toBe(true);
+    expect(isPauseExpired(s, AHORA)).toBe(true);
+  });
+
+  it('el instante exacto del vencimiento ya NO retiene', () => {
+    // `>` y no `>=`: a las 10:20:00 en punto, un plazo que vencía a las 10:20:00
+    // se acabó. Da igual para el negocio, pero el criterio tiene que ser uno.
+    const s = paused({ pauseExpiresAt: AHORA });
+
+    expect(isPauseActive(s, AHORA)).toBe(false);
+  });
+
+  it('una pausa SIN plazo es indefinida y no vence nunca', () => {
+    // Es toda la separación entre el takeover temporal y un "IA OFF" explícito:
+    // está en el DATO, no en una rama de código que haya que mantener.
+    const s = paused({ pauseExpiresAt: null });
+
+    expect(isPauseActive(s, AHORA)).toBe(true);
+    expect(isPauseActive(s, '2099-01-01T00:00:00.000Z')).toBe(true);
+    expect(isPauseExpired(s, '2099-01-01T00:00:00.000Z')).toBe(false);
+  });
+
+  it('una conversación activa nunca está retenida, tenga lo que tenga', () => {
+    expect(isPauseActive(state(), AHORA)).toBe(false);
+    expect(isPauseActive(null, AHORA)).toBe(false);
+    expect(isPauseExpired(null, AHORA)).toBe(false);
+  });
+
+  it('ante una fecha ILEGIBLE, la pausa se considera vigente', () => {
+    // Fail-closed. Callarse de más cuesta un mensaje que no se manda; hablar de
+    // más interrumpe a la persona que está atendiendo al cliente.
+    expect(isPauseActive(paused({ pauseExpiresAt: 'mañana' }), AHORA)).toBe(true);
+    expect(isPauseActive(paused({ pauseExpiresAt: '' }), AHORA)).toBe(true);
+    expect(isPauseActive(paused({ pauseExpiresAt: '2026-08-13T10:30:00.000Z' }), 'ayer')).toBe(true);
+  });
+
+  it('los dos predicados son complementarios sobre una pausa escrita', () => {
+    for (const expires of [
+      '2026-08-13T10:30:00.000Z',
+      '2026-08-13T10:10:00.000Z',
+      null,
+    ]) {
+      const s = paused({ pauseExpiresAt: expires });
+      expect(isPauseActive(s, AHORA)).toBe(!isPauseExpired(s, AHORA));
+    }
   });
 });

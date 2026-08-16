@@ -29,6 +29,15 @@ export const PAUSE_REASON_HUMAN_BUSINESS_APP = 'human_whatsapp_business_app';
  */
 export const RESUME_REASON_MANUAL_API = 'manual_api_resume';
 
+/**
+ * Motivo del resume AUTOMÁTICO cuando vence una pausa temporal (6D.2F.5C.1).
+ *
+ * Se distingue del manual a propósito: en el historial de control tiene que
+ * poder leerse si el control volvió porque alguien lo devolvió o porque se
+ * acabó el tiempo. Mismo formato `[A-Za-z0-9._:-]{1,64}` que exige 0014.
+ */
+export const RESUME_REASON_TAKEOVER_EXPIRED = 'human_takeover_expired';
+
 export interface AgentConversationRef {
   id: string;
   state: AgentConversationState;
@@ -80,12 +89,56 @@ export type InsertMessageResult = 'inserted' | 'duplicate';
 export interface PauseConversationInput {
   agentConversationId: string;
   pausedAt: string;
+  /**
+   * Instante en que la pausa deja de retener al agente. `null` = INDEFINIDA,
+   * y entonces solo un resume explícito devuelve el control.
+   *
+   * Es lo que separa las dos clases de pausa sin que nadie tenga que mirar el
+   * origen: un takeover desde WhatsApp Business App trae vencimiento; un "IA
+   * OFF" desde el panel no lo traería.
+   */
+  pauseExpiresAt: string | null;
   reason: string;
   source: AgentControlSource;
 }
 
 /** `already_paused` = la conversación ya estaba pausada; no se toca `paused_at`. */
 export type PauseConversationResult = 'paused' | 'already_paused';
+
+/**
+ * Renovación del vencimiento de una pausa YA vigente (Fase 6D.2F.5C.1).
+ *
+ * Es una operación distinta de `pauseConversation` porque toca un campo
+ * distinto y tiene otro guard: aquella entra solo desde `active` —para no
+ * falsear `paused_at`, que marca el inicio del takeover— y esta solo desde
+ * `paused`. Mezclarlas obligaría a una a mentir sobre cuándo empezó todo.
+ */
+export interface RenewPauseInput {
+  agentConversationId: string;
+  /** Nuevo vencimiento. El `paused_at` original NO se toca. */
+  pauseExpiresAt: string;
+  /**
+   * Solo se renueva si la pausa vigente es de ESTE tipo. Sin este guard, un
+   * mensaje desde WhatsApp Business App podría convertir un "IA OFF" indefinido
+   * del panel en una pausa de treinta minutos, debilitando en silencio una
+   * decisión explícita de alguien.
+   */
+  reason: string;
+  source: AgentControlSource;
+}
+
+/**
+ * `renewed`       el vencimiento se movió hacia adelante.
+ * `not_extended`  la pausa es renovable, pero ya vencía DESPUÉS: no se acorta.
+ * `not_renewable` no estaba pausada, o la pausa vigente es de otro tipo.
+ *
+ * La renovación es MONÓTONA (6D.2F.5C.1 hardening): una intervención humana
+ * puede alargar el takeover o dejarlo como está, nunca recortarlo. Sin eso, un
+ * mensaje humano entregado fuera de orden —nuevo para nosotros, pero anterior
+ * en el reloj del proveedor— devolvería el control al agente antes de tiempo,
+ * que es justo lo contrario de lo que significa que alguien acabe de escribir.
+ */
+export type RenewPauseResult = 'renewed' | 'not_extended' | 'not_renewable';
 
 export interface ResumeConversationInput {
   agentConversationId: string;
@@ -102,6 +155,11 @@ export interface InsertControlEventInput {
   source: AgentControlSource;
   reason: string | null;
   providerMessageId: string | null;
+  /**
+   * Vencimiento de ESTA pausa, para que el historial diga hasta cuándo iba a
+   * durar y no solo que ocurrió. 0014 solo lo admite en `action='pause'`.
+   */
+  expiresAt?: string | null;
   metadata: Record<string, unknown> | null;
 }
 
@@ -126,6 +184,12 @@ export interface AgentStore {
   touchHumanMessageAt(agentConversationId: string, timestamp: string): Promise<void>;
   pauseConversation(input: PauseConversationInput): Promise<PauseConversationResult>;
   /**
+   * Mueve el vencimiento de una pausa vigente. NO crea la pausa ni toca
+   * `paused_at`: si la conversación está activa, o su pausa es de otro tipo,
+   * devuelve `not_renewable` sin escribir nada.
+   */
+  renewPause(input: RenewPauseInput): Promise<RenewPauseResult>;
+  /**
    * Transición `paused → active`: limpia TODOS los campos de pausa y sella
    * `resumed_at`. Guardada por `state='paused'`, así que solo una ejecución
    * concurrente puede ganarla. No borra mensajes ni eventos de control: la
@@ -139,6 +203,18 @@ export interface AgentStore {
    * apoyarse en el UNIQUE parcial de 0014.
    */
   hasResumeEvent(agentConversationId: string, resumedAt: string): Promise<boolean>;
+  /**
+   * ¿Este WAMID humano ya completó su takeover? (6D.2F.5C.1 hardening)
+   *
+   * El evento de control es la ÚLTIMA escritura de la secuencia, así que su
+   * presencia prueba que las anteriores —mensaje y pausa— también ocurrieron.
+   * Es la marca durable que separa una reentrega YA COMPLETADA de una ejecución
+   * a medias, sin heurísticas de tiempo y sin columnas nuevas.
+   */
+  hasPauseEventForMessage(
+    agentConversationId: string,
+    providerMessageId: string,
+  ): Promise<boolean>;
   findPauseStateByPhone(customerPhone: string): Promise<AgentPauseState | null>;
 }
 
@@ -231,12 +307,19 @@ export interface AgentSendPort {
 
 export type TakeoverRejection = 'missing_phone' | 'missing_message_id';
 
+/**
+ * `already_applied` = este WAMID ya completó su takeover en otra entrega, y esta
+ * no escribió NADA: ni mensaje, ni pausa, ni evento. Es distinto de
+ * `already_paused`, que sí intentó pausar y encontró la conversación pausada.
+ */
+export type TakeoverPauseOutcome = PauseConversationResult | 'already_applied';
+
 export type HumanTakeoverResult =
   | {
       result: 'ok';
       conversationId: string;
       message: InsertMessageResult;
-      pause: PauseConversationResult;
+      pause: TakeoverPauseOutcome;
       controlEvent: InsertControlEventResult;
     }
   | { result: 'rejected'; reason: TakeoverRejection };
@@ -262,7 +345,7 @@ export type ResumeAgentResult =
  * EXACTAMENTE el comportamiento previo a 6D.2F.2B.
  */
 export interface AgentChannelPort {
-  /** Persiste el saliente humano y pausa la conversación de forma indefinida. */
+  /** Persiste el saliente humano y pausa la conversación con vencimiento renovable. */
   handleHumanTakeover(message: ProvenanceMessage): Promise<HumanTakeoverResult>;
   /** Persiste un mensaje real entrante del cliente. Se ejecuta AUNQUE esté pausada. */
   persistCustomerInbound(message: ProvenanceMessage): Promise<PersistInboundResult>;
