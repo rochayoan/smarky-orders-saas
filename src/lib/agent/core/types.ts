@@ -292,6 +292,12 @@ export type AgentTurnResult =
   /** Ya había un run para este WAMID: no se vuelve a llamar al modelo. */
   | { result: 'duplicate'; runId: string; status: AgentRunStatus }
   | { result: 'replied'; runId: string }
+  /**
+   * El modelo no escribió nada, pero el turno YA le dio algo al cliente: una
+   * herramienta produjo un efecto visible confirmado (hoy, el CTA del menú).
+   * No hay saliente de IA porque no había texto, y no se inventa uno.
+   */
+  | { result: 'completed_silent'; runId: string }
   | { result: 'failed'; runId: string; error: string }
   /** El envío pudo haber salido. NUNCA se reintenta a ciegas. */
   | { result: 'send_unknown'; runId: string; error: string };

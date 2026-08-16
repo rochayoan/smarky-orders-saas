@@ -190,6 +190,43 @@ export async function runAgentTurn(
   let finalText = '';
   let resolvedModel = deps.model.model;
   const toolsUsed: string[] = [];
+  /**
+   * ¿Alguna herramienta de este turno produjo un efecto que el cliente VE, ya
+   * confirmado por el backend? Lo ponen las herramientas desde su resultado
+   * real; el core no sabe cuáles son ni mira sus nombres.
+   *
+   * Solo sirve para una decisión: si el modelo acaba sin decir nada, ¿el
+   * cliente se queda sin respuesta, o ya recibió algo?
+   */
+  let userVisibleEffectConfirmed = false;
+
+  /** Observabilidad saneada del turno. Se emite en todos los cierres con tools. */
+  const logToolsUsed = (): void => {
+    if (toolsUsed.length === 0) return;
+    // La forma que pide 6D.2F.5B §8: ["get_menu_items", "send_menu"]. Solo
+    // nombres, sin argumentos ni resultados.
+    log.info('agent_tools_used', { runId, tools: [...new Set(toolsUsed)], rounds: toolRounds });
+  };
+
+  /**
+   * El modelo se calló DESPUÉS de un efecto confirmado.
+   *
+   * No es un fallo: el cliente ya recibió algo real en su WhatsApp y el propio
+   * mensaje del automatismo es la evidencia. No se envía nada, no se fabrica
+   * texto y no se persiste un `agent_message` de IA vacío — un mensaje sin
+   * contenido en el historial sería peor que no tenerlo.
+   */
+  const finishSilently = async (): Promise<AgentTurnResult> => {
+    await deps.runs.finishRun({
+      runId,
+      status: 'completed',
+      completedAt: now(),
+      model: resolvedModel,
+      toolRounds,
+    });
+    logToolsUsed();
+    return { result: 'completed_silent', runId };
+  };
 
   for (;;) {
     const completion: AgentModelResult = await deps.model.complete(messages, {
@@ -200,6 +237,18 @@ export async function runAgentTurn(
     });
 
     if (!completion.ok) {
+      // "El modelo no dijo nada" deja de ser un error cuando este turno ya
+      // produjo un efecto confirmado: mandar el menú y callarse es una
+      // respuesta completa, y el prompt la autoriza expresamente.
+      //
+      // La decisión vive AQUÍ y no en el adaptador a propósito: para el
+      // transporte, una respuesta sin texto y sin herramientas sigue siendo una
+      // anomalía. Si es aceptable o no depende de lo que pasó antes en el
+      // turno, y eso solo lo sabe el core.
+      if (completion.error === 'empty_response' && userVisibleEffectConfirmed) {
+        return finishSilently();
+      }
+
       // El status del HTTP se conserva en el código (429, 503…): distinguir un
       // límite de cuota de una caída del proveedor sin abrir los logs.
       const errorCode =
@@ -218,10 +267,14 @@ export async function runAgentTurn(
       return { result: 'failed', runId, error: errorCode };
     }
 
+    // El snapshot real del modelo se conserva desde la PRIMERA respuesta buena,
+    // incluida la que solo pidió herramientas: si el turno acaba en silencio,
+    // `agent_runs.model` sigue diciendo con qué se ejecutó.
+    resolvedModel = completion.model;
+
     const calls = completion.toolCalls ?? [];
     if (calls.length === 0) {
       finalText = completion.text;
-      resolvedModel = completion.model;
       break;
     }
 
@@ -249,6 +302,8 @@ export async function runAgentTurn(
         inboundText: message.content,
       });
       toolsUsed.push(executed.name);
+      // Una sola confirmación en todo el turno basta, y ninguna la deshace.
+      userVisibleEffectConfirmed = userVisibleEffectConfirmed || executed.userVisibleEffectConfirmed;
       // Observabilidad saneada: NOMBRES de herramientas y si se ejecutaron.
       // Nunca los argumentos ni el resultado — ahí viven la URL y el token.
       log.info('agent_tool_call', { runId, tool: executed.name, ok: executed.ok, round: toolRounds });
@@ -265,7 +320,12 @@ export async function runAgentTurn(
   // Red de seguridad: el adaptador ya convierte "sin texto y sin herramientas"
   // en `empty_response`, así que esto no debería ocurrir. Si algún día ocurre,
   // que sea un run cerrado y no un mensaje en blanco en el WhatsApp de alguien.
+  // La misma regla del silencio se aplica aquí, para que las dos puertas de
+  // "texto vacío" no puedan discrepar.
   if (finalText.trim() === '') {
+    if (userVisibleEffectConfirmed) {
+      return finishSilently();
+    }
     await deps.runs.finishRun({
       runId,
       status: 'failed',
@@ -356,11 +416,7 @@ export async function runAgentTurn(
     toolRounds,
   });
 
-  if (toolsUsed.length > 0) {
-    // La forma que pide 6D.2F.5B §8: ["get_menu_items", "send_menu"]. Solo
-    // nombres, sin argumentos ni resultados.
-    log.info('agent_tools_used', { runId, tools: [...new Set(toolsUsed)], rounds: toolRounds });
-  }
+  logToolsUsed();
 
   return { result: 'replied', runId };
 }

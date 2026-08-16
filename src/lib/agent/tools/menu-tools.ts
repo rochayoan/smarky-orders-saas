@@ -1,4 +1,9 @@
-import { NO_ARGUMENTS, type AgentTool, type AgentToolContext } from './registry';
+import {
+  NO_ARGUMENTS,
+  type AgentTool,
+  type AgentToolContext,
+  type AgentToolOutcome,
+} from './registry';
 import { isExplicitMenuRequest } from '@/lib/agent/business/menu-request';
 import type { DispatchMenuResult, MenuSendReason } from '@/lib/menu/dispatch';
 
@@ -59,16 +64,21 @@ export function createGetMenuItemsTool(catalog: MenuCatalogPort): AgentTool {
     },
     async execute() {
       const items = await catalog.listForModel();
+      // Sin `userVisibleEffectConfirmed`: leer una tabla no le enseña nada al
+      // cliente. Si el modelo consulta el menú y luego se queda callado, el
+      // cliente se queda sin respuesta — y eso sigue siendo un fallo.
       return {
-        currency: 'Bs',
-        items,
-        note:
-          'No hay datos de ingredientes, alérgenos ni atributos dietéticos. ' +
-          'No deduzcas de qué está hecho un producto por su nombre ni por su ' +
-          'descripción. La descripción es copy de vitrina, el mismo texto que ' +
-          'el cliente ya ve en la web: puedes repetirlo tal cual, pero de él no ' +
-          'se concluye que algo sea vegetariano, vegano, sin carne, sin gluten, ' +
-          'libre de alérgenos ni seguro para una alergia.',
+        result: {
+          currency: 'Bs',
+          items,
+          note:
+            'No hay datos de ingredientes, alérgenos ni atributos dietéticos. ' +
+            'No deduzcas de qué está hecho un producto por su nombre ni por su ' +
+            'descripción. La descripción es copy de vitrina, el mismo texto que ' +
+            'el cliente ya ve en la web: puedes repetirlo tal cual, pero de él ' +
+            'no se concluye que algo sea vegetariano, vegano, sin carne, sin ' +
+            'gluten, libre de alérgenos ni seguro para una alergia.',
+        },
       };
     },
   };
@@ -130,7 +140,7 @@ export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
         'pedir. Se ve mejor que enumerar el catálogo en texto.',
       parameters: NO_ARGUMENTS,
     },
-    async execute(context: AgentToolContext): Promise<SendMenuToolResult> {
+    async execute(context: AgentToolContext): Promise<AgentToolOutcome> {
       const reason: MenuSendReason = isExplicitMenuRequest(context.inboundText)
         ? 'explicit_request'
         : 'agent_suggestion';
@@ -144,10 +154,18 @@ export function createSendMenuTool(dispatcher: MenuDispatchPort): AgentTool {
 
       // `duplicate` significa que ESTE mismo mensaje del cliente ya provocó un
       // envío: para el cliente el menú está, así que cuenta como enviado.
-      return {
-        sent: result.result === 'sent' || result.result === 'duplicate',
-        status: result.result,
-      };
+      //
+      // `blocked_recent`, `failed` y `send_unknown` NO cuentan. El último es el
+      // que más importa: ahí el proveedor no nos dio certeza, y cerrar el turno
+      // como éxito silencioso dejaría al cliente sin nada y sin rastro de que
+      // faltó algo. La incertidumbre la sigue custodiando el ledger del menú.
+      const sent = result.result === 'sent' || result.result === 'duplicate';
+
+      const toolResult: SendMenuToolResult = { sent, status: result.result };
+
+      // La MISMA verdad para el modelo y para el core, calculada una sola vez a
+      // partir del resultado real del despacho. Nada de esto pasa por OpenAI.
+      return { result: toolResult, userVisibleEffectConfirmed: sent };
     },
   };
 }

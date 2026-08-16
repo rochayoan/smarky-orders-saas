@@ -146,6 +146,47 @@ existe devuelve `{error:'unknown_tool'}` y unos argumentos inventados
 `{error:'invalid_arguments'}`, sin ejecutar nada. Lanzar convertiría una
 alucinación en un 500 del webhook.
 
+### Callarse después de mandar algo
+
+El prompt autoriza mandar el CTA y no decir nada más. Pero para el core un texto
+final vacío siempre había significado `model.empty_response` → `failed`: sin
+herramientas, un modelo que no escribe es un modelo que falló. Con `send_menu`
+eso dejó de ser cierto — el cliente ya tiene el menú en su WhatsApp.
+
+La regla: **un texto vacío cierra el run en `completed` solo si alguna
+herramienta de ese turno confirmó un efecto que el cliente ve.** Entonces no se
+envía nada, no se fabrica texto y **no se persiste un `agent_messages` de IA
+vacío**; la evidencia visible es el mensaje `actor=automation` del CTA. El turno
+devuelve `completed_silent`.
+
+La señal viaja en el contrato de las tools, no en el nombre de ninguna:
+
+```ts
+AgentToolOutcome = { result: unknown; userVisibleEffectConfirmed?: boolean }
+```
+
+El core nunca pregunta *"¿era `send_menu`?"* — un `if` por nombre de herramienta
+dentro del core lo ataría a este negocio. La decide la tool desde el resultado
+**real** de su dependencia, y `executeToolCall` la normaliza a booleano.
+
+| Resultado de `dispatchMenu` | ¿Efecto visible? |
+|---|---|
+| `sent` | **sí** |
+| `duplicate` | **sí** — el menú está en el chat |
+| `blocked_recent` · `failed` · `send_unknown` | no |
+| `get_menu_items` (cualquier caso) | no — el cliente no ve una consulta |
+| `unknown_tool` · `invalid_arguments` · `tool_failed` | no — no se ejecutó nada |
+
+`send_unknown` es el que importa: ahí el proveedor no dio certeza, y cerrarlo
+como éxito silencioso dejaría al cliente sin nada y sin rastro de que faltó
+algo. La duda la sigue custodiando el ledger del menú.
+
+El modelo no participa: la tool no acepta argumentos, la señal no viaja en el
+`function_call_output` y nunca se deduce de su prosa. La decisión vive en el
+core y no en el adaptador a propósito — para el transporte, una respuesta sin
+texto y sin herramientas sigue siendo una anomalía; si es aceptable depende de
+lo que pasó antes en el turno.
+
 Observabilidad: `agent_runs.tool_rounds` guarda el contador. **Qué**
 herramientas fueron no cabe en la tabla, así que va al log estructurado
 (`agent_tools_used`) con los nombres y nada más — nunca argumentos ni

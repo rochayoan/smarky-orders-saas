@@ -5,6 +5,7 @@ import {
   GET_MENU_ITEMS,
   SEND_MENU,
   type MenuItemForModel,
+  type SendMenuToolResult,
 } from './menu-tools';
 import { executeToolCall, hasNoArguments, type AgentToolContext } from './registry';
 import {
@@ -47,7 +48,7 @@ describe('get_menu_items — datos reales y mínimos', () => {
   it('entrega lo que devuelve el catálogo, con la moneda explícita', async () => {
     const tool = createGetMenuItemsTool({ listForModel: async () => ITEMS });
 
-    const result = (await tool.execute(CTX)) as Record<string, unknown>;
+    const result = (await tool.execute(CTX)).result as Record<string, unknown>;
 
     expect(result.currency).toBe('Bs');
     expect(result.items).toEqual(ITEMS);
@@ -70,7 +71,7 @@ describe('get_menu_items — datos reales y mínimos', () => {
     // nombre — el error que el prompt prohíbe.
     const tool = createGetMenuItemsTool({ listForModel: async () => ITEMS });
 
-    const result = (await tool.execute(CTX)) as { note: string };
+    const result = (await tool.execute(CTX)).result as { note: string };
 
     expect(result.note).toMatch(/No hay datos de ingredientes, alérgenos/);
     expect(result.note).toMatch(/No deduzcas/);
@@ -81,7 +82,7 @@ describe('get_menu_items — datos reales y mínimos', () => {
     // inventa nada. Lo que no puede hacer es convertirse en una ficha técnica.
     const tool = createGetMenuItemsTool({ listForModel: async () => ITEMS });
 
-    const result = (await tool.execute(CTX)) as { items: MenuItemForModel[]; note: string };
+    const result = (await tool.execute(CTX)).result as { items: MenuItemForModel[]; note: string };
 
     expect(result.items[0].description).toBe('Hamburguesa simple.');
     for (const item of result.items) {
@@ -137,7 +138,7 @@ describe('get_menu_items — datos reales y mínimos', () => {
   it('el catálogo vacío se entrega vacío, sin rellenar con nada', async () => {
     const tool = createGetMenuItemsTool({ listForModel: async () => [] });
 
-    expect((await tool.execute(CTX)) as { items: unknown[] }).toMatchObject({ items: [] });
+    expect((await tool.execute(CTX)).result as { items: unknown[] }).toMatchObject({ items: [] });
   });
 });
 
@@ -238,7 +239,7 @@ describe('send_menu — delega, nunca reimplementa', () => {
     for (const caso of casos) {
       const tool = createSendMenuTool(fakeDispatcher(caso.dispatch).port);
 
-      expect(await tool.execute(CTX), caso.status).toEqual({
+      expect((await tool.execute(CTX)).result, caso.status).toEqual({
         sent: caso.sent,
         status: caso.status,
       });
@@ -255,7 +256,7 @@ describe('send_menu — delega, nunca reimplementa', () => {
   it('el cooldown se ve desde la tool: blocked_recent NO es un envío', async () => {
     const tool = createSendMenuTool(fakeDispatcher({ result: 'blocked_recent', deliveryId: 'd' }).port);
 
-    expect(await tool.execute(CTX)).toMatchObject({ sent: false });
+    expect((await tool.execute(CTX)).result).toMatchObject({ sent: false });
   });
 
   it('NADA de lo que devuelve lleva URL, token, wamid ni deliveryId', async () => {
@@ -266,7 +267,7 @@ describe('send_menu — delega, nunca reimplementa', () => {
     ]) {
       const tool = createSendMenuTool(fakeDispatcher(dispatch).port);
 
-      const dump = JSON.stringify(await tool.execute(CTX));
+      const dump = JSON.stringify((await tool.execute(CTX)).result);
 
       expect(dump).not.toContain('del-secreto');
       expect(dump).not.toContain('wamid');
@@ -379,9 +380,11 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
     const { tool, ledger, ctas } = wireRealDispatch();
     ledger.seedSent(CTX.customerPhone, HACE_DOS_MINUTOS);
 
-    const result = await tool.execute(ctx('mandme la carta otra vez', 'wamid.IN_NUEVO'));
+    const outcome = await tool.execute(ctx('mandme la carta otra vez', 'wamid.IN_NUEVO'));
 
-    expect(result).toEqual({ sent: true, status: 'sent' });
+    expect(outcome.result).toEqual({ sent: true, status: 'sent' });
+    // El CTA salió: el turno ya le dio algo al cliente.
+    expect(outcome.userVisibleEffectConfirmed).toBe(true);
     expect(ctas).toHaveLength(1);
     expect(ledger.rows.at(-1)).toMatchObject({ reason: 'explicit_request', status: 'sent' });
   });
@@ -392,9 +395,11 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
     const { tool, ledger, ctas } = wireRealDispatch();
     ledger.seedSent(CTX.customerPhone, HACE_DOS_MINUTOS);
 
-    const result = await tool.execute(ctx('q tienen?', 'wamid.IN_NUEVO'));
+    const outcome = await tool.execute(ctx('q tienen?', 'wamid.IN_NUEVO'));
 
-    expect(result).toEqual({ sent: false, status: 'blocked_recent' });
+    expect(outcome.result).toEqual({ sent: false, status: 'blocked_recent' });
+    // Y no hubo efecto visible: el cliente no recibió nada por este turno.
+    expect(outcome.userVisibleEffectConfirmed).toBe(false);
     expect(ctas).toEqual([]);
     expect(ledger.rows.at(-1)).toMatchObject({ reason: 'agent_suggestion', status: 'blocked_recent' });
   });
@@ -402,7 +407,7 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
   it('D2 · sin CTA reciente, la sugerencia pasa igual que siempre', async () => {
     const { tool, ctas } = wireRealDispatch();
 
-    expect(await tool.execute(ctx('q tienen?'))).toEqual({ sent: true, status: 'sent' });
+    expect((await tool.execute(ctx('q tienen?'))).result).toEqual({ sent: true, status: 'sent' });
     expect(ctas).toHaveLength(1);
   });
 
@@ -414,8 +419,10 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
     const primera = await tool.execute(ctx('mandme la carta', 'wamid.IN_MISMO'));
     const segunda = await tool.execute(ctx('mandme la carta', 'wamid.IN_MISMO'));
 
-    expect(primera).toEqual({ sent: true, status: 'sent' });
-    expect(segunda).toEqual({ sent: true, status: 'duplicate' });
+    expect(primera.result).toEqual({ sent: true, status: 'sent' });
+    expect(segunda.result).toEqual({ sent: true, status: 'duplicate' });
+    // `duplicate` cuenta como efecto visible: el menú está en el chat.
+    expect(segunda.userVisibleEffectConfirmed).toBe(true);
     expect(ctas).toHaveLength(1);
   });
 
@@ -427,8 +434,8 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
     const primera = await tool.execute(ctx('pasame el menu', 'wamid.IN_1'));
     const segunda = await tool.execute(ctx('no me abre, mandame la carta', 'wamid.IN_2'));
 
-    expect(primera).toEqual({ sent: true, status: 'sent' });
-    expect(segunda).toEqual({ sent: true, status: 'sent' });
+    expect(primera.result).toEqual({ sent: true, status: 'sent' });
+    expect(segunda.result).toEqual({ sent: true, status: 'sent' });
     expect(ctas).toHaveLength(2);
     expect(ledger.rows.every((r) => r.reason === 'explicit_request')).toBe(true);
   });
@@ -446,6 +453,100 @@ describe('anti-repeat — permiso del cliente vs. sugerencia del agente', () => 
       expect(JSON.parse(executed.output), args).toEqual({ error: 'invalid_arguments' });
     }
     expect(ctas).toEqual([]);
+  });
+});
+
+describe('efecto visible confirmado — lo dice el backend, no el modelo', () => {
+  it('solo `sent` y `duplicate` cuentan como efecto visible', async () => {
+    const casos: { dispatch: DispatchMenuResult; confirmado: boolean }[] = [
+      { dispatch: { result: 'sent', deliveryId: 'd', wamid: 'w' }, confirmado: true },
+      { dispatch: { result: 'duplicate', deliveryId: 'd', status: 'sent' }, confirmado: true },
+      { dispatch: { result: 'blocked_recent', deliveryId: 'd' }, confirmado: false },
+      { dispatch: { result: 'failed', deliveryId: 'd', error: 'send.invalid_phone' }, confirmado: false },
+      { dispatch: { result: 'send_unknown', deliveryId: 'd', error: 'send.timeout' }, confirmado: false },
+    ];
+
+    for (const caso of casos) {
+      const tool = createSendMenuTool(fakeDispatcher(caso.dispatch).port);
+
+      const outcome = await tool.execute(CTX);
+
+      expect(outcome.userVisibleEffectConfirmed, caso.dispatch.result).toBe(caso.confirmado);
+      // La señal y lo que ve el modelo salen del MISMO cálculo: no pueden
+      // discrepar.
+      expect((outcome.result as SendMenuToolResult).sent, caso.dispatch.result).toBe(caso.confirmado);
+    }
+  });
+
+  it('send_unknown NO se cierra como éxito: la duda sigue siendo duda', async () => {
+    // Es el caso delicado. El proveedor no nos dio certeza; darla por buena
+    // dejaría al cliente sin nada y sin rastro de que faltó algo.
+    const tool = createSendMenuTool(
+      fakeDispatcher({ result: 'send_unknown', deliveryId: 'd', error: 'send.timeout' }).port,
+    );
+
+    expect((await tool.execute(CTX)).userVisibleEffectConfirmed).toBe(false);
+  });
+
+  it('consultar el catálogo nunca confirma un efecto visible', async () => {
+    // El cliente no ve una consulta a Supabase.
+    const tool = createGetMenuItemsTool({ listForModel: async () => ITEMS });
+
+    expect((await tool.execute(CTX)).userVisibleEffectConfirmed).toBeUndefined();
+  });
+
+  it('la señal no viaja al modelo: no aparece en el output de la tool', async () => {
+    const tool = createSendMenuTool(
+      fakeDispatcher({ result: 'sent', deliveryId: 'd', wamid: 'w' }).port,
+    );
+
+    const executed = await executeToolCall(
+      { callId: 'c', name: SEND_MENU, arguments: '{}' },
+      [tool],
+      CTX,
+    );
+
+    expect(executed.userVisibleEffectConfirmed).toBe(true);
+    expect(executed.output).not.toContain('userVisibleEffectConfirmed');
+    expect(Object.keys(JSON.parse(executed.output)).sort()).toEqual(['sent', 'status']);
+  });
+
+  it('H · el modelo no puede afirmarla por argumentos', async () => {
+    // Nombrarla en los argumentos no la enciende: la llamada ni siquiera se
+    // ejecuta, porque la tool no acepta argumentos.
+    const dispatcher = fakeDispatcher({ result: 'sent', deliveryId: 'd', wamid: 'w' });
+    const tool = createSendMenuTool(dispatcher.port);
+
+    const executed = await executeToolCall(
+      { callId: 'c', name: SEND_MENU, arguments: '{"userVisibleEffectConfirmed":true}' },
+      [tool],
+      CTX,
+    );
+
+    expect(executed.userVisibleEffectConfirmed).toBe(false);
+    expect(dispatcher.calls).toEqual([]);
+  });
+
+  it('una tool inexistente o que revienta no confirma nada', async () => {
+    const rota = createGetMenuItemsTool({
+      listForModel: async () => {
+        throw new Error('boom');
+      },
+    });
+
+    const inexistente = await executeToolCall(
+      { callId: 'c', name: 'create_order', arguments: '{}' },
+      [],
+      CTX,
+    );
+    const reventada = await executeToolCall(
+      { callId: 'c', name: GET_MENU_ITEMS, arguments: '{}' },
+      [rota],
+      CTX,
+    );
+
+    expect(inexistente.userVisibleEffectConfirmed).toBe(false);
+    expect(reventada.userVisibleEffectConfirmed).toBe(false);
   });
 });
 

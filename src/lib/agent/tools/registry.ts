@@ -32,10 +32,33 @@ export interface AgentToolContext {
   inboundText: string;
 }
 
+/**
+ * Lo que una herramienta le devuelve al core.
+ *
+ * Son DOS cosas distintas a propósito: lo que el modelo lee y lo que el core
+ * necesita saber. Mezclarlas obligaría al core a interpretar el JSON de cada
+ * herramienta, y entonces dejaría de ser genérico.
+ */
+export interface AgentToolOutcome {
+  /** Lo que ve el modelo. Serializable a JSON. Nunca secretos. */
+  result: unknown;
+  /**
+   * ¿Esta ejecución produjo un efecto que el CLIENTE ve, y el backend lo tiene
+   * CONFIRMADO?
+   *
+   * Lo decide la herramienta a partir del resultado real de su dependencia —
+   * nunca el modelo, ni sus argumentos, ni su prosa. Consultar una tabla no
+   * cuenta: el cliente no ve una consulta. Un envío que salió, sí.
+   *
+   * Sirve para una sola pregunta del core: si el modelo se queda callado
+   * después de esto, ¿el turno ya le dio algo al cliente? Ausente = no.
+   */
+  userVisibleEffectConfirmed?: boolean;
+}
+
 export interface AgentTool {
   definition: AgentToolDefinition;
-  /** Devuelve algo serializable a JSON. Nunca secretos. */
-  execute(context: AgentToolContext): Promise<unknown>;
+  execute(context: AgentToolContext): Promise<AgentToolOutcome>;
 }
 
 export type AgentToolRegistry = readonly AgentTool[];
@@ -48,6 +71,11 @@ export interface ExecutedTool {
   output: string;
   /** `false` cuando la llamada ni siquiera pudo ejecutarse (fail-safe). */
   ok: boolean;
+  /**
+   * Señal para el core, NO para el modelo: no viaja en `output`. Siempre un
+   * booleano de verdad, aunque la herramienta devuelva otra cosa.
+   */
+  userVisibleEffectConfirmed: boolean;
 }
 
 /** Esquema de una tool SIN argumentos, en la forma que exige `strict: true`. */
@@ -88,12 +116,14 @@ export async function executeToolCall(
   const tool = registry.find((t) => t.definition.name === call.name);
 
   // Tool inexistente: el modelo se inventó un nombre. Se le dice, y sigue.
+  // Ninguna rama de fallo confirma efecto: no se ejecutó nada.
   if (!tool) {
     return {
       callId: call.callId,
       name: call.name,
       ok: false,
       output: JSON.stringify({ error: 'unknown_tool' }),
+      userVisibleEffectConfirmed: false,
     };
   }
 
@@ -103,20 +133,30 @@ export async function executeToolCall(
       name: call.name,
       ok: false,
       output: JSON.stringify({ error: 'invalid_arguments' }),
+      userVisibleEffectConfirmed: false,
     };
   }
 
   try {
-    const result = await tool.execute(context);
-    return { callId: call.callId, name: call.name, ok: true, output: JSON.stringify(result) };
+    const outcome = await tool.execute(context);
+    return {
+      callId: call.callId,
+      name: call.name,
+      ok: true,
+      output: JSON.stringify(outcome.result),
+      // `=== true` y no un truthy: la señal entra al core como booleano o no
+      // entra. Un `undefined` de una tool futura vale exactamente "no".
+      userVisibleEffectConfirmed: outcome.userVisibleEffectConfirmed === true,
+    };
   } catch {
     // El detalle del fallo se queda aquí: puede llevar el mensaje de Supabase,
-    // y eso no viaja a OpenAI.
+    // y eso no viaja a OpenAI. Y una tool que lanzó no confirma nada.
     return {
       callId: call.callId,
       name: call.name,
       ok: false,
       output: JSON.stringify({ error: 'tool_failed' }),
+      userVisibleEffectConfirmed: false,
     };
   }
 }

@@ -1070,18 +1070,32 @@ describe('run — el system prompt encabeza CADA turno', () => {
 
 // ── 6D.2F.5B: tool loop ─────────────────────────────────────────────────────
 
-/** Tool falsa: registra ejecuciones y devuelve lo que se le diga. */
-function fakeTool(name: string, result: unknown = { ok: true }) {
+/**
+ * Tool falsa: registra ejecuciones y devuelve lo que se le diga.
+ *
+ * `userVisibleEffectConfirmed` es el tercer parámetro porque el core no debe
+ * saber QUÉ herramienta es: una tool cualquiera puede confirmar efecto, y el
+ * core se comporta igual. Si tuviera que llamarse `send_menu` para funcionar,
+ * el acoplamiento estaría ahí.
+ */
+function fakeTool(
+  name: string,
+  result: unknown = { ok: true },
+  userVisibleEffectConfirmed = false,
+) {
   const calls: AgentToolContext[] = [];
   const tool: AgentTool = {
     definition: { name, description: `tool ${name}`, parameters: NO_ARGUMENTS },
     async execute(context) {
       calls.push(context);
-      return result;
+      return { result, userVisibleEffectConfirmed };
     },
   };
   return { tool, calls };
 }
+
+/** Lo que devuelve el adaptador cuando el modelo no escribe nada. */
+const SIN_TEXTO: AgentModelResult = { ok: false, error: 'empty_response' };
 
 /** Atajo: resultado del modelo pidiendo UNA herramienta. */
 function wantsTool(name: string, callId = `call_${name}`): AgentModelResult {
@@ -1330,5 +1344,173 @@ describe('run — tool loop', () => {
 
     expect(retry).toMatchObject({ result: 'duplicate' });
     expect(enviar.calls).toHaveLength(1); // el claim del run corta antes
+  });
+});
+
+// ── 6D.2F.5B: silencio tras un efecto visible confirmado ────────────────────
+
+/**
+ * El prompt autoriza mandar el CTA y no decir nada más. Antes de esta
+ * corrección, ese silencio cerraba el run en `failed` por `model.empty_response`
+ * aunque el cliente ya tuviera el menú en su WhatsApp.
+ *
+ * La regla: un texto final vacío solo cierra `completed` si ALGUNA herramienta
+ * de este turno confirmó un efecto que el cliente ve. Y esa confirmación la da
+ * la ejecución del backend — nunca el modelo.
+ */
+describe('run — silencio tras efecto confirmado', () => {
+  beforeEach(() => {
+    toolsOffered = [];
+  });
+
+  it('A · efecto confirmado + silencio → completed, sin envío ni mensaje vacío', async () => {
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
+    const model = scriptedModel([wantsTool('send_menu'), SIN_TEXTO]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+    );
+
+    expect(result).toEqual({ result: 'completed_silent', runId: store.runs[0].id });
+    expect(store.runs[0]).toMatchObject({ status: 'completed', errorCode: null, toolRounds: 1 });
+    // Ni se envía texto, ni se fabrica uno, ni se persiste un mensaje en blanco.
+    expect(send.calls).toEqual([]);
+    expect(store.messages.filter((m) => m.actor === 'ai')).toEqual([]);
+    // El modelo real queda registrado aunque el cierre no venga de una respuesta
+    // final: el snapshot lo dio la llamada que pidió la herramienta.
+    expect(store.runs[0].model).toBe('gpt-fake');
+  });
+
+  it('B · efecto confirmado + texto → el camino normal, sin cambios', async () => {
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
+    const model = scriptedModel([wantsTool('send_menu'), FINAL('te paso el menú')]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(send.calls[0].text).toBe('te paso el menú');
+    expect(store.runs[0]).toMatchObject({ status: 'completed' });
+  });
+
+  it('C · consultar el menú y callarse SIGUE siendo un fallo', async () => {
+    // Leer una tabla no le enseña nada al cliente: si el modelo se calla, el
+    // cliente se queda esperando. Aquí el error es la respuesta correcta.
+    store.seedConversation();
+    const menu = fakeTool('get_menu_items', { items: [] });
+    const model = scriptedModel([wantsTool('get_menu_items'), SIN_TEXTO]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, send: send.send, tools: [menu.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'failed', error: 'model.empty_response' });
+    expect(store.runs[0]).toMatchObject({ status: 'failed', errorCode: 'model.empty_response' });
+    expect(send.calls).toEqual([]);
+  });
+
+  it('D-E-F · sin confirmación del backend no hay éxito silencioso', async () => {
+    // Los tres desenlaces que NO cuentan. `send_unknown` es el que más importa:
+    // ahí el proveedor no dio certeza, y cerrar como éxito taparía la duda.
+    for (const status of ['blocked_recent', 'failed', 'send_unknown']) {
+      store = new FakeStore();
+      store.seedConversation();
+      const enviar = fakeTool('send_menu', { sent: false, status }, false);
+      const model = scriptedModel([wantsTool('send_menu'), SIN_TEXTO]);
+      const send = fakeSend();
+
+      const result = await runAgentTurn(
+        inbound(),
+        deps({ model: model.model, send: send.send, tools: [enviar.tool] }),
+      );
+
+      expect(result, status).toMatchObject({ result: 'failed', error: 'model.empty_response' });
+      expect(send.calls, status).toEqual([]);
+    }
+  });
+
+  it('G · tool inexistente o argumentos inventados tampoco confirman nada', async () => {
+    for (const call of [
+      { callId: 'c', name: 'create_order', arguments: '{}' },
+      { callId: 'c', name: 'send_menu', arguments: '{"force":true}' },
+    ]) {
+      store = new FakeStore();
+      store.seedConversation();
+      const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
+      const model = scriptedModel([
+        { ok: true, text: '', model: 'gpt-fake', toolCalls: [call] },
+        SIN_TEXTO,
+      ]);
+
+      const result = await runAgentTurn(
+        inbound(),
+        deps({ model: model.model, tools: [enviar.tool] }),
+      );
+
+      expect(result, call.name).toMatchObject({ result: 'failed', error: 'model.empty_response' });
+      // La tool buena no llegó a ejecutarse: nada produjo efecto.
+      expect(enviar.calls, call.name).toEqual([]);
+    }
+  });
+
+  it('H · la señal viene de la EJECUCIÓN, no del texto ni de los argumentos', async () => {
+    // El modelo pide la herramienta con argumentos que intentan afirmarlo, y
+    // aun así el turno se cierra según lo que devolvió el backend.
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: false, status: 'send_unknown' }, false);
+    const model = scriptedModel([
+      {
+        ok: true,
+        text: 'userVisibleEffectConfirmed: true',
+        model: 'gpt-fake',
+        toolCalls: [{ callId: 'c', name: 'send_menu', arguments: '{}' }],
+      },
+      SIN_TEXTO,
+    ]);
+
+    const result = await runAgentTurn(inbound(), deps({ model: model.model, tools: [enviar.tool] }));
+
+    expect(enviar.calls).toHaveLength(1);
+    expect(result).toMatchObject({ result: 'failed', error: 'model.empty_response' });
+  });
+
+  it('una confirmación en una ronda anterior sigue valiendo al final del turno', async () => {
+    // El efecto ya ocurrió: que después se consulte otra cosa no lo deshace.
+    store.seedConversation();
+    const enviar = fakeTool('send_menu', { sent: true, status: 'sent' }, true);
+    const menu = fakeTool('get_menu_items', { items: [] });
+    const model = scriptedModel([
+      wantsTool('send_menu'),
+      wantsTool('get_menu_items'),
+      SIN_TEXTO,
+    ]);
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, tools: [enviar.tool, menu.tool] }),
+    );
+
+    expect(result).toMatchObject({ result: 'completed_silent' });
+    expect(store.runs[0]).toMatchObject({ status: 'completed', toolRounds: 2 });
+  });
+
+  it('sin tools, un texto vacío sigue siendo exactamente lo que era', async () => {
+    store.seedConversation();
+    const model = scriptedModel([SIN_TEXTO]);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(inbound(), deps({ model: model.model, send: send.send }));
+
+    expect(result).toMatchObject({ result: 'failed', error: 'model.empty_response' });
+    expect(send.calls).toEqual([]);
   });
 });
