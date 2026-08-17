@@ -88,16 +88,50 @@ function locationEnvelope(wamid = 'wamid.LOC'): Record<string, unknown> {
   });
 }
 
-/** Reacción: hoy llega sin contenido legible; el agente no puede leerla. */
-function reactionEnvelope(wamid = 'wamid.REACT'): Record<string, unknown> {
+/**
+ * Reacción AGREGADA, con la forma REAL capturada en Production (5C.4): WAMID
+ * propio, `reaction.emoji` presente, y la frase que Kapso redacta en
+ * `kapso.content`. Esa frase se conserva a propósito — es la contaminación que
+ * el sistema tiene que impedir que llegue a `content`.
+ */
+function reactionEnvelope(wamid = 'wamid.REACT', target = 'wamid.UNO'): Record<string, unknown> {
   return envelope({
     message: {
       id: wamid,
       type: 'reaction',
-      reaction: { message_id: 'wamid.UNO', emoji: '❤️' },
+      reaction: { message_id: target, emoji: '❤️' },
       from: PHONE_RAW,
       timestamp: 1_760_000_000,
-      kapso: { direction: 'inbound', origin: 'business_app', status: 'received' },
+      kapso: {
+        direction: 'inbound',
+        origin: 'business_app',
+        status: 'received',
+        content: `Reacted with ❤️ to message ${target}`,
+        message_type_data: { message_id: target, emoji: '❤️' },
+      },
+    },
+  });
+}
+
+/** Reacción QUITADA: otro WAMID propio y SIN `reaction.emoji`. */
+function reactionRemovedEnvelope(
+  wamid = 'wamid.UNREACT',
+  target = 'wamid.UNO',
+): Record<string, unknown> {
+  return envelope({
+    message: {
+      id: wamid,
+      type: 'reaction',
+      reaction: { message_id: target },
+      from: PHONE_RAW,
+      timestamp: 1_760_000_060,
+      kapso: {
+        direction: 'inbound',
+        origin: 'business_app',
+        status: 'received',
+        content: `Reaction removed from message ${target}`,
+        message_type_data: { message_id: target },
+      },
     },
   });
 }
@@ -541,7 +575,7 @@ describe('lotes — cada elemento por su ruta', () => {
     expect(results.map((r) => r.kind)).toEqual(['silent', 'silent']);
   });
 
-  it('9 · determinístico + silencioso, sin ningún elegible: el ancla nunca es determinística', async () => {
+  it('9 · determinístico + silencioso, sin ningún elegible: no hay ancla', async () => {
     const spy = spyChannel();
     const raw = batchBody([locationEnvelope('wamid.LOC'), reactionEnvelope('wamid.R1')]);
 
@@ -550,9 +584,12 @@ describe('lotes — cada elemento por su ruta', () => {
       attachOrderLocation: spy.attachOrderLocation,
     });
 
-    // Si acaso se ancla, es en la reacción — jamás en la ubicación, que ya fue
-    // atendida y cuya respuesta ya salió por su ruta.
-    expect(processed?.body).toMatchObject({ anchor_index: 1 });
+    // La ubicación no puede anclar: ya la atendió su ruta. Y desde 5C.4 la
+    // reacción tampoco, ni como último recurso — es un evento de canal. Antes
+    // anclaba aquí y moría en el gate del core; ahora no llega a intentarlo.
+    expect(processed?.body).toMatchObject({ anchor_index: null });
+    expect(spy.turns).toEqual([]);
+    // La ubicación sí se atendió: excluir el ancla no apaga ninguna ruta.
     expect(spy.attached).toEqual([PHONE_DIGITS]);
   });
 
@@ -902,5 +939,175 @@ describe('lotes — concurrencia', () => {
 
     expect(spy.persisted.map((m) => m.providerMessageId).sort()).toEqual(['wamid.A', 'wamid.B']);
     expect(spy.turns).toHaveLength(2);
+  });
+});
+
+// ── 5C.4: la reacción es un evento de canal, no un turno ────────────────────
+
+/**
+ * REACCIONES (Fase 6D.2F.5C.4).
+ *
+ * Antes de 5C.4 una reacción suelta llegaba a `runAgentTurn` y salía por el gate
+ * de contenido del core: el desenlace era el correcto pero por rebote. Aquí se
+ * prueba lo contrario — que el Agent Core NI SIQUIERA se llama, porque la
+ * decisión se toma por lo que la reacción es, no por lo que el core opine de su
+ * contenido.
+ *
+ * Y la otra mitad, que es la que se vio en Production: la frase que Kapso
+ * redacta ("Reacted with ❤️ to message wamid…") no puede acabar en `content`,
+ * porque de ahí saltaría al contexto del modelo como palabras del cliente.
+ */
+describe('reacciones — silencio explícito', () => {
+  it('6/7/8 · A) una reacción sola: 0 llamadas al Agent Core, 0 run, 0 efecto', async () => {
+    const spy = spyChannel();
+    const raw = batchBody([reactionEnvelope('wamid.R1')]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel, sendMenuCta: NEVER_CTA });
+
+    // Persistida: el historial no pierde nada.
+    expect(spy.persisted.map((m) => m.providerMessageId)).toEqual(['wamid.R1']);
+    // Pero el turno no se intenta siquiera.
+    expect(spy.turns).toEqual([]);
+    expect(processed?.body).toMatchObject({ anchor_index: null, batch_size: 1 });
+    expect(processed?.body).not.toHaveProperty('agent_turn');
+    expect(processed?.outcome).toBe('processed');
+  });
+
+  it('5 · la frase de Kapso no se persiste como texto del cliente', async () => {
+    const spy = spyChannel();
+    const raw = batchBody([reactionEnvelope('wamid.R1', 'wamid.TARGET')]);
+
+    await deliver(raw, { agentChannel: spy.channel });
+
+    const [reaccion] = spy.persisted;
+    expect(reaccion.content).toBeNull();
+    expect(reaccion.contentType).toBe('unknown');
+    expect(reaccion.metadata).toEqual({
+      channel_event: 'reaction',
+      reaction: { operation: 'add', emoji: '❤️', target_message_id: 'wamid.TARGET' },
+    });
+    // Ni rastro del copy del proveedor en lo que se guarda.
+    expect(JSON.stringify(reaccion)).not.toContain('Reacted with');
+  });
+
+  it('11 · B) [texto, reacción]: la reacción se persiste y el texto ancla', async () => {
+    const spy = spyChannel();
+    const raw = batchBody([
+      envelope({ wamid: 'wamid.T1', text: 'qué hamburguesas hay?' }),
+      reactionEnvelope('wamid.R1'),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.persisted.map((m) => m.providerMessageId)).toEqual(['wamid.T1', 'wamid.R1']);
+    expect(spy.turns.map((m) => m.providerMessageId)).toEqual(['wamid.T1']);
+    expect(processed?.body).toMatchObject({ anchor_index: 0 });
+  });
+
+  it('12 · C) [reacción, texto]: ancla el texto, exactamente un turno', async () => {
+    const spy = spyChannel();
+    const raw = batchBody([
+      reactionEnvelope('wamid.R1'),
+      envelope({ wamid: 'wamid.T1', text: 'y bebidas?' }),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns.map((m) => m.providerMessageId)).toEqual(['wamid.T1']);
+    expect(processed?.body).toMatchObject({ anchor_index: 1 });
+  });
+
+  it('13 · D) [texto, reacción, texto]: ancla el último texto y la reacción no aporta contenido', async () => {
+    const spy = spyChannel();
+    const raw = batchBody([
+      envelope({ wamid: 'wamid.T1', text: 'hola' }),
+      reactionEnvelope('wamid.R1'),
+      envelope({ wamid: 'wamid.T2', text: 'qué hamburguesas hay?' }),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(processed?.body).toMatchObject({ anchor_index: 2 });
+    expect(spy.turns.map((m) => m.providerMessageId)).toEqual(['wamid.T2']);
+
+    // Los tres quedan en el historial y en orden; lo que el contexto podrá leer
+    // son los dos textos, porque la reacción se guardó sin contenido.
+    expect(spy.persisted.map((m) => m.content)).toEqual(['hola', null, 'qué hamburguesas hay?']);
+    expect(JSON.stringify(spy.persisted)).not.toContain('Reacted with');
+  });
+
+  it('14 · E) [add, remove]: dos eventos con WAMID propios y ningún turno', async () => {
+    const spy = spyChannel();
+    const raw = batchBody([
+      reactionEnvelope('wamid.R_ADD', 'wamid.TARGET'),
+      reactionRemovedEnvelope('wamid.R_DEL', 'wamid.TARGET'),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    // Mismo target, dos WAMID: son dos hechos distintos y los dos se guardan.
+    // No se deduplica por target — poner y quitar es legítimo, y repetirlo también.
+    expect(spy.persisted.map((m) => m.providerMessageId)).toEqual(['wamid.R_ADD', 'wamid.R_DEL']);
+    expect(spy.persisted.map((m) => m.metadata)).toEqual([
+      {
+        channel_event: 'reaction',
+        reaction: { operation: 'add', emoji: '❤️', target_message_id: 'wamid.TARGET' },
+      },
+      {
+        channel_event: 'reaction',
+        reaction: { operation: 'remove', target_message_id: 'wamid.TARGET' },
+      },
+    ]);
+    expect(spy.turns).toEqual([]);
+    expect(processed?.body).toMatchObject({ anchor_index: null });
+  });
+
+  it('9 · el mismo WAMID de reacción reentregado no duplica historial', async () => {
+    // Otra clave de entrega, mismo WAMID: el UNIQUE parcial de
+    // `agent_messages.provider_message_id` lo convierte en `duplicate`.
+    const spy = canalConHistoria(['wamid.R1']);
+    const raw = batchBody([reactionEnvelope('wamid.R1')]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel }, 'idem-reentrega');
+
+    const results = (processed?.body as { results: { agent_history: string }[] }).results;
+    expect(results[0].agent_history).toBe('duplicate');
+    expect(spy.turns).toEqual([]);
+  });
+
+  it('una reacción suelta, SIN lote, también calla', async () => {
+    // El camino individual es un lote de uno: mismo recorrido, misma decisión.
+    const spy = spyChannel();
+    const raw = JSON.stringify(reactionEnvelope('wamid.R1'));
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.persisted.map((m) => m.providerMessageId)).toEqual(['wamid.R1']);
+    expect(spy.turns).toEqual([]);
+    expect(processed?.body).not.toHaveProperty('agent_turn');
+    expect(processed?.outcome).toBe('processed');
+  });
+
+  it('una foto suelta SIGUE llegando al turno: la excepción es solo la reacción', async () => {
+    // Guardia contra la generalización fácil. Si esto dejara de llegar al Agent
+    // Core, 5C.5 empezaría desde un sistema distinto del que dejó 5C.2.
+    const spy = spyChannel();
+    const raw = JSON.stringify(
+      envelope({
+        message: {
+          id: 'wamid.IMG',
+          type: 'image',
+          image: { id: 'media-1' },
+          from: PHONE_RAW,
+          timestamp: 1_760_000_000,
+          kapso: { direction: 'inbound', origin: 'business_app', status: 'received' },
+        },
+      }),
+    );
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns.map((m) => m.providerMessageId)).toEqual(['wamid.IMG']);
+    expect(processed?.outcome).toBe('processed');
   });
 });

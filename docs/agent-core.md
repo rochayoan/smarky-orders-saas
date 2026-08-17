@@ -498,6 +498,50 @@ h— ve la ráfaga completa y en orden sin necesitar ningún vínculo explícito
 **Un lote que no entendemos no se degrada a individual**: se rechaza con 422
 para que la entrega falle a la vista en Kapso.
 
+## Reacciones: eventos de canal, no turnos (6D.2F.5C.4)
+
+Una reacción (`message.type='reaction'`) es algo que **pasó** en la
+conversación, no algo que alguien **dijo**. Se persiste entera y no produce
+nada más: ni run, ni llamada a OpenAI, ni herramienta, ni respuesta.
+
+| | |
+|---|---|
+| `provider_message_id` | WAMID propio del evento → deduplica por la vía normal |
+| `content` | **NULL** |
+| `content_type` | `unknown` — sin migración |
+| `metadata` | `{ channel_event: 'reaction', reaction: { operation, emoji?, target_message_id } }` |
+
+Agregar y quitar son **dos eventos con dos WAMID distintos**, y los dos se
+guardan. No se deduplica por `target_message_id`: poner, quitar y volver a poner
+es algo que una persona hace.
+
+La operación sale de la **estructura** —`reaction.emoji` presente = `add`,
+ausente = `remove`—, nunca de leer `kapso.content`. Esa frase la redacta el
+proveedor y puede cambiar, traducirse o localizarse sin avisar.
+
+**Dos barreras, y hacen falta las dos:**
+
+1. **No llega al Agent Core.** Una reacción queda fuera de los candidatos a
+   ancla, incluso siendo el único elemento de la entrega. Antes anclaba y moría
+   en el gate de contenido del turno: el desenlace era correcto, pero por
+   rebote. La excepción es solo la reacción — una foto o un audio sueltos siguen
+   llegando al turno, porque en 5C.5 empezarán a leerse.
+2. **No contamina el contexto.** `kapso.content` trae
+   `"Reacted with ❤️ to message <wamid>"`, y `content_type='unknown'` lo aceptaba
+   como cuerpo textual. Habría entrado al contexto del turno SIGUIENTE como
+   palabras del cliente.
+
+De ahí sale la política general, que vale igual para la media de 5C.5:
+
+> **Texto generado por el proveedor en un tipo de mensaje no textual no se
+> convierte automáticamente en palabras del usuario.**
+
+Las dos ventanas —redacción y selección de acción— proyectan una fila del
+CLIENTE solo si su `content_type` es `text`. Es fail-closed y por eso arregla
+también el pasado: las reacciones ya persistidas en Production dejaron de
+proyectarse sin tocar una fila. Los salientes (`ai`, `human`, `automation`) no
+cambian: ese texto lo escribimos nosotros.
+
 Se comprueban las tres señales de identidad por separado, porque fallan
 distinto: `conversation.phone_number` decide **a quién** se responde,
 `conversation.id` es la referencia del proveedor, y `phone_number_id` decide

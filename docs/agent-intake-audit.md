@@ -90,17 +90,39 @@ Ese orden ya es el del código —`verifyHmacSha256(rawBody, …)` es el paso 1 
 `isBatchedPayload` el 3— y no debe invertirse nunca: interpretar antes de
 verificar es parsear datos no confiables.
 
-### NO confirmado — hace falta payload real
+### Confirmado con payload REAL — reacciones (16-08-2026, Production)
 
-1. **Reacción: ¿tiene wamid propio?** El ejemplo oficial es
-   `{ type: 'reaction', reaction: { message_id, emoji } }` — **sin `message.id`**.
-   Sigue pendiente de payload real. Ver §5.
-2. **`kapso.media_url`: no asumir caducidad.** La API de obtención de media
+**La reacción SÍ tiene wamid propio.** Capturado con
+`docs/smoke-5c4-reaction-capture-prod.sql`. Cierra el bloqueante del §5:
+
+| | AGREGAR | QUITAR |
+|---|---|---|
+| `message.type` | `reaction` | `reaction` |
+| `message.id` | WAMID propio | **OTRO** WAMID propio |
+| `reaction.message_id` | wamid objetivo | el mismo objetivo |
+| `reaction.emoji` | presente (`❤️`) | **AUSENTE** (no vacío) |
+| `kapso.message_type_data` | `{ message_id, emoji }` | `{ message_id }` |
+| `kapso.content` | `"Reacted with ❤️ to message <wamid>"` | `"Reaction removed from message <wamid>"` |
+
+Los dos llegan como `whatsapp.message.received`, `batch_size=1`,
+`silent_count=1`, `outcome=processed`, sin `agent_action_selected`, sin
+`agent_tool_call` y sin saliente de IA.
+
+Dos consecuencias que solo se ven con el payload delante:
+
+1. **Add y remove son eventos distintos**, con WAMID distintos. Los dos se
+   persisten, los dos deduplican solos, y **no** se deduplica por
+   `target_message_id`: poner, quitar y volver a poner es legítimo.
+2. **`kapso.content` trae una frase en inglés redactada por Kapso.** Ver §5: es
+   la contaminación que 5C.4 corta.
+
+### NO confirmado — hace falta payload real
+1. **`kapso.media_url`: no asumir caducidad.** La API de obtención de media
    documenta URLs temporales, pero eso es la API de media, no necesariamente el
    helper `kapso.media_url` del webhook. Son dos cosas distintas y no se puede
    afirmar la expiración de una citando la otra. Pendiente de confirmar antes de
    diseñar cualquier descarga.
-3. **`X-Batch-Size`** aparece en overview y no en la página de buffering. La
+2. **`X-Batch-Size`** aparece en overview y no en la página de buffering. La
    autoridad sigue siendo `batch === true`, que es lo que ya mira
    `isBatchedPayload`.
 
@@ -219,7 +241,7 @@ responde y justo después escribe una persona— existe hoy exactamente igual.
 | `text` | determinístico o agente | participa del turno |
 | `image` | persistido, `caption` como content; agente lo salta | **sí**: 5C.5 |
 | `audio` `video` `document` `sticker` | persistido; agente lo salta | no |
-| `reaction` | `content_type='unknown'`, `content=null`; agente lo salta | **persistencia**, no silencio |
+| `reaction` | evento de canal: `content=NULL`, semántica en `metadata` | **resuelto en 5C.4** |
 | `location` | ruta determinística | no |
 | `interactive` / `nfm_reply` | ruta determinística | no |
 
@@ -229,12 +251,25 @@ OpenAI, no usan tools, no responden y ni siquiera crean fila en `agent_runs`
 con sentido** (emoji + WAMID al que reaccionan) en vez de como `unknown`, y
 dejar escrito que un Conversation Guard futuro no debe contarlas como flood.
 
-**El bloqueante de las reacciones es el wamid.** `persistInbound` necesita
-`providerMessageId` para el UNIQUE parcial que da la idempotencia. Si el
-webhook de reacción no trae `message.id`, no hay con qué deduplicar y hay que
-decidir otra clave (por ejemplo target + emoji + timestamp) o no persistirla.
-**No se puede resolver con la documentación actual: hace falta un payload
-real.**
+**El bloqueante del wamid quedó resuelto:** la reacción trae `message.id`
+propio, así que deduplica por la vía normal sin clave inventada.
+
+Lo que el payload real destapó, y no estaba en esta auditoría, es otra cosa:
+**`kapso.content` traía una frase redactada por Kapso.** Para
+`content_type='unknown'`, `extractContent` aceptaba ese campo como cuerpo
+textual, y las dos ventanas de contexto seleccionaban por presencia de texto,
+no por tipo. La reacción nunca abría turno —eso siempre fue cierto— pero su
+frase habría entrado al contexto del turno SIGUIENTE como palabras del cliente,
+en inglés.
+
+Lo que 5C.4 dejó escrito, y vale para 5C.5:
+
+> Texto generado por el PROVEEDOR en un tipo de mensaje NO TEXTUAL no se
+> convierte automáticamente en palabras del usuario.
+
+El filtro es por `content_type`, no por las palabras, y es fail-closed: las dos
+reacciones que ya estaban persistidas en Production quedaron fuera del contexto
+sin tocar una sola fila.
 
 Riesgo transversal del batch: al aceptar lotes, `processMessage` pasa a
 ejecutarse N veces por invocación. Hay que garantizar que `location`,
@@ -308,6 +343,21 @@ propio `conversation`, la identidad de cada mensaje del lote pasaría a depender
 del sobre. Eso acopla identidad y transporte justo en la capa que el refactor
 BSUID tendrá que tocar. Es la razón práctica para resolver el desconocido §2.1
 antes de escribir código.
+
+### Evidencia BSUID capturada en 5C.4 (solo documentar)
+
+El payload real de la reacción confirmó que el identificador estable del
+contacto viaja en DOS sitios:
+
+```
+message.from_user_id                       = "BO…"
+conversation.business_scoped_user_id       = "BO…"
+```
+
+Es lo que la futura fase BSUID necesitaba observar: existe, viene en cada
+sobre —también dentro de `data[]`— y no depende del envoltorio del lote. Sigue
+sin usarse: 5C.4 resuelve identidad por `conversation.phone_number`, igual que
+todo lo demás.
 
 Sin refactor BSUID en 5C.
 

@@ -1,5 +1,6 @@
 import { normalizePhone } from '@/lib/phone';
 import { parseKapsoTimestamp } from '@/lib/kapso/message-history';
+import { isReactionMessage, reactionMetadata } from './reaction';
 
 /**
  * Clasificación de PROCEDENCIA de un evento de Kapso — módulo PURO (Fase 6D.2F.2B).
@@ -197,7 +198,22 @@ function buildMessage(
   inbound: boolean,
 ): ProvenanceMessage {
   const declaredType = toContentType(str(message.type));
-  const content = extractContent(message, declaredType);
+
+  // ── Reacción: evento de canal, no algo que el cliente dijo ────────────────
+  //
+  // Es la ÚNICA excepción a la extracción normal de contenido, y existe por una
+  // razón concreta: para `content_type='unknown'`, `extractContent` acepta
+  // `kapso.content` como cuerpo textual. En una reacción ese campo trae una
+  // frase redactada por Kapso —"Reacted with ❤️ to message wamid…"— que ningún
+  // cliente escribió, en un idioma que no es el de la conversación.
+  //
+  // Guardarla como `content` la convertiría en palabras del cliente para
+  // siempre: el contexto del modelo se construye leyendo `content`, así que la
+  // frase reaparecería en un turno POSTERIOR como si el cliente la hubiera
+  // tecleado. La reacción se guarda entera, pero por `metadata`, que es donde
+  // vive lo que pasó en el canal.
+  const esReaccion = isReactionMessage(message);
+  const content = esReaccion ? null : extractContent(message, declaredType);
 
   // El CHECK `agent_messages_content_coherence` de 0014 exige texto real cuando
   // `content_type='text'`. Un `type:'text'` sin body utilizable no puede, por
@@ -222,7 +238,7 @@ function buildMessage(
     status: str(kapso?.status),
     content,
     contentType,
-    metadata: extractMetadata(message, contentType),
+    metadata: esReaccion ? reactionMetadata(message) : extractMetadata(message, contentType),
   };
 }
 

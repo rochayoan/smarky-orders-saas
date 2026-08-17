@@ -66,6 +66,9 @@ const cliente = (content: string): ContextMessage => ({
   actor: 'customer',
   role: 'user',
   content,
+  // Desde 5C.4 el tipo decide si esto puede viajar como palabras del cliente.
+  // El eval mide decisiones sobre texto real, así que aquí siempre es texto.
+  contentType: 'text',
   messageTimestamp: ts(),
 });
 
@@ -73,6 +76,7 @@ const asistente = (content: string): ContextMessage => ({
   actor: 'ai',
   role: 'assistant',
   content,
+  contentType: 'text',
   messageTimestamp: ts(),
 });
 
@@ -80,6 +84,7 @@ const menuEnviado = (): ContextMessage => ({
   actor: 'automation',
   role: 'assistant',
   content: '🍔 Mira nuestro menú, elige tus productos y arma tu pedido.',
+  contentType: 'interactive',
   messageTimestamp: ts(),
   automationAction: 'send_menu',
 });

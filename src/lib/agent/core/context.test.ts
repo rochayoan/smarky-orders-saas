@@ -27,6 +27,7 @@ function msg(over: Partial<ContextMessage> = {}): ContextMessage {
     actor: 'customer',
     role: 'user',
     content: 'hola',
+    contentType: 'text',
     messageTimestamp: '2026-08-15T10:00:00.000Z',
     ...over,
   };
@@ -758,5 +759,113 @@ describe('context — el antecedente que resuelve la elipsis', () => {
 
     expect(contexto.some((m) => m.role === 'assistant')).toBe(false);
     expect(contexto[contexto.length - 1]).toEqual({ role: 'user', content: AHORA });
+  });
+});
+
+// ── La política de 5C.4: texto del proveedor ≠ palabras del cliente ─────────
+
+/**
+ * Las dos frases EXACTAS que Kapso redacta por una reacción y que ya están
+ * persistidas en Production con `content_type='unknown'`. Se escriben aquí tal
+ * cual porque el objetivo del filtro es que estas dos, y no una aproximación,
+ * dejen de llegar al modelo.
+ */
+const REACCION_ADD = 'Reacted with ❤️ to message wamid.HHKJSDF8888';
+const REACCION_REMOVE = 'Reaction removed from message wamid.HHKJSDF8888';
+
+describe('contexto — un tipo no textual no habla por el cliente', () => {
+  it('15 · el contexto de redacción excluye la reacción del cliente', () => {
+    const historia = [
+      msg({ actor: 'customer', content: REACCION_ADD, contentType: 'unknown' }),
+      msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
+    ];
+
+    expect(buildWorkingContext(historia)).toEqual([{ role: 'user', content: 'hola' }]);
+  });
+
+  it('16 · el contexto de selección excluye la reacción del cliente', () => {
+    const historia = [
+      msg({ actor: 'customer', content: REACCION_ADD, contentType: 'unknown' }),
+      msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
+    ];
+
+    const contexto = buildSelectionContext(historia, { inboundText: 'hola' });
+
+    expect(contexto).toEqual([{ role: 'user', content: 'hola' }]);
+  });
+
+  it('9 · las DOS filas históricas de Production quedan fuera sin tocarlas', () => {
+    // Reproduce lo que hay hoy en la base: dos reacciones ya persistidas con la
+    // frase de Kapso como content, seguidas de un mensaje real. No se borra ni
+    // se actualiza nada; el filtro las vuelve inocuas por sí solo.
+    const historia = [
+      msg({ actor: 'customer', content: REACCION_ADD, contentType: 'unknown' }),
+      msg({ actor: 'customer', content: REACCION_REMOVE, contentType: 'unknown' }),
+      msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
+    ];
+
+    const redaccion = buildWorkingContext(historia);
+    const seleccion = buildSelectionContext(historia, { inboundText: 'hola' });
+
+    for (const contexto of [redaccion, seleccion]) {
+      expect(contexto).toEqual([{ role: 'user', content: 'hola' }]);
+      expect(JSON.stringify(contexto)).not.toContain('Reacted with');
+      expect(JSON.stringify(contexto)).not.toContain('Reaction removed');
+    }
+  });
+
+  it('el filtro es por TIPO, no por las palabras de la frase', () => {
+    // Un cliente que escribe literalmente esa frase SÍ la dijo. El sistema no
+    // reconoce copy de Kapso: reconoce que el mensaje era textual.
+    const historia = [msg({ actor: 'customer', content: REACCION_ADD, contentType: 'text' })];
+
+    expect(buildWorkingContext(historia)).toEqual([{ role: 'user', content: REACCION_ADD }]);
+  });
+
+  it('17 · la proyección segura de ai, human y automation no cambia', () => {
+    const historia = [
+      msg({ actor: 'customer', content: 'quiero el menú', contentType: 'text' }),
+      msg({
+        actor: 'automation',
+        role: 'assistant',
+        content: CTA_LITERAL,
+        contentType: 'interactive',
+        automationAction: 'send_menu',
+      }),
+      msg({ actor: 'ai', role: 'assistant', content: 'listo', contentType: 'text' }),
+      msg({ actor: 'human', role: 'assistant', content: 'te atiendo yo', contentType: 'text' }),
+    ];
+
+    expect(buildWorkingContext(historia)).toEqual([
+      { role: 'user', content: 'quiero el menú' },
+      { role: 'system', content: 'Evento del canal: el sistema envió un menú interactivo al cliente.' },
+      { role: 'assistant', content: 'listo' },
+      { role: 'assistant', content: 'te atiendo yo' },
+    ]);
+  });
+
+  it('un saliente humano con caption de imagen sigue viajando', () => {
+    // La política es SOLO para el cliente: lo que escribe una persona del
+    // equipo no lo redacta el proveedor, y perderlo haría que el agente
+    // repitiera lo que esa persona ya contestó.
+    const historia = [
+      msg({ actor: 'human', role: 'assistant', content: 'te mando la foto', contentType: 'image' }),
+      msg({ actor: 'customer', content: 'gracias', contentType: 'text' }),
+    ];
+
+    expect(buildWorkingContext(historia)).toEqual([
+      { role: 'assistant', content: 'te mando la foto' },
+      { role: 'user', content: 'gracias' },
+    ]);
+  });
+
+  it('el entrante actual entra aunque la ventana no lo tuviera', () => {
+    // Garantía de `buildSelectionContext` que 5C.4 no debe romper: el texto del
+    // turno se añade siempre, y viene del mensaje, no del historial.
+    const historia = [msg({ actor: 'customer', content: REACCION_ADD, contentType: 'unknown' })];
+
+    expect(buildSelectionContext(historia, { inboundText: 'y bebidas?' })).toEqual([
+      { role: 'user', content: 'y bebidas?' },
+    ]);
   });
 });

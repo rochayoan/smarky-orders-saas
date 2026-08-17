@@ -382,7 +382,7 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
       // memoria para entregar el contexto en orden cronológico.
       const { data, error } = await supabase
         .from('agent_messages')
-        .select('actor, role, content, message_timestamp, metadata')
+        .select('actor, role, content, content_type, message_timestamp, metadata')
         .eq('agent_conversation_id', agentConversationId)
         .gte('message_timestamp', sinceIso)
         .order('message_timestamp', { ascending: false })
@@ -401,6 +401,10 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
             actor,
             role: row.role as ContextMessage['role'],
             content: (row.content as string | null) ?? null,
+            // Se lee desde 5C.4: decide si un `content` del cliente puede
+            // viajar como texto suyo. Sin él, la frase que Kapso redacta por
+            // una reacción entraría al contexto como palabras del cliente.
+            contentType: row.content_type as ContextMessage['contentType'],
             messageTimestamp: row.message_timestamp as string,
             // Solo los automatismos lo traen. Para el resto ni se mira: un
             // mensaje de una persona no tiene "acción" que proyectar.

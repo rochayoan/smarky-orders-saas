@@ -1,5 +1,5 @@
 import type { AgentModelMessage } from './model';
-import type { AgentMessageActor, AgentMessageRole } from '@/types';
+import type { AgentMessageActor, AgentMessageContentType, AgentMessageRole } from '@/types';
 
 /**
  * Ventana de contexto del modelo — módulo puro (Fase 6D.2F.3).
@@ -54,6 +54,15 @@ export interface ContextMessage {
   actor: AgentMessageActor;
   role: AgentMessageRole;
   content: string | null;
+  /**
+   * Tipo del mensaje tal como se guardó. Es lo que decide si un `content` del
+   * CLIENTE puede viajar como texto suyo — ver `isCustomerConversationalText`.
+   *
+   * Obligatorio a propósito: la columna es `not null` en la base, así que quien
+   * construya un `ContextMessage` sin él no está simplificando, está omitiendo
+   * el dato del que depende la decisión.
+   */
+  contentType: AgentMessageContentType;
   messageTimestamp: string;
   /**
    * Solo para `actor='automation'`: QUÉ hizo el sistema, ya reducido a la lista
@@ -75,6 +84,46 @@ export interface ContextMessage {
  */
 export function actorToModelRole(actor: AgentMessageActor): AgentMessageRole {
   return actor === 'customer' ? 'user' : 'assistant';
+}
+
+/**
+ * ¿Esta fila del CLIENTE puede viajar al modelo como palabras suyas?
+ *
+ * ── La política, en una frase (Fase 6D.2F.5C.4) ─────────────────────────────
+ *
+ * Texto generado por el PROVEEDOR en un tipo de mensaje NO TEXTUAL no se
+ * convierte automáticamente en palabras del usuario.
+ *
+ * Hasta 5C.4 el criterio era "¿tiene `content` no vacío?", y eso bastaba
+ * mientras `content` solo se rellenara con lo que el cliente escribía. Dejó de
+ * bastar en cuanto se vio el payload real de una reacción: Kapso manda
+ * `kapso.content = "Reacted with ❤️ to message wamid…"`, y esa frase entraba
+ * por el mismo agujero que un "hola". El modelo habría leído, en inglés y en voz
+ * del cliente, una frase que nadie escribió.
+ *
+ * El filtro es por TIPO y no por contenido a propósito: mirar las palabras para
+ * decidir si son del cliente es exactamente la clase de heurística que falla en
+ * cuanto Kapso traduce su copy o añade un tipo nuevo. `content_type='text'` es
+ * una afirmación estructural sobre el mensaje, y solo la produce un `text.body`
+ * real (ver la degradación a `unknown` en `provenance.ts`).
+ *
+ * Es FAIL-CLOSED, y por eso arregla el pasado además del futuro: las reacciones
+ * que ya están persistidas en Production con `content_type='unknown'` dejan de
+ * proyectarse sin tocar una sola fila. Y cubre por adelantado lo que traerá 5C.5
+ * — un caption de imagen no se cuela como texto suelto solo por existir.
+ *
+ * Se aplica SOLO al cliente. Un saliente de `ai`, `human` o `automation` no lo
+ * necesita: lo escribimos nosotros, no lo redacta el proveedor, y `automation`
+ * ya tiene su propia lista blanca fail-closed.
+ */
+export function isCustomerConversationalText(
+  message: ContextMessage,
+): message is ContextMessage & { content: string } {
+  return (
+    message.contentType === 'text' &&
+    typeof message.content === 'string' &&
+    message.content.trim() !== ''
+  );
 }
 
 /**
@@ -157,8 +206,15 @@ export function buildWorkingContext(
         const evento = automationEventLine(m.automationAction);
         return evento === null ? null : { role: 'system', content: evento };
       }
-      // Sin texto no hay nada que contar: un pin de GPS, un sticker o un audio
-      // se omiten, nunca se sustituyen por un marcador inventado.
+      // Del CLIENTE solo entra lo que es texto suyo de verdad: un pin de GPS, un
+      // sticker, un audio o una reacción se omiten, y nunca se sustituyen por un
+      // marcador inventado. Ver `isCustomerConversationalText`.
+      if (m.actor === 'customer') {
+        return isCustomerConversationalText(m) ? { role: 'user', content: m.content } : null;
+      }
+      // Salientes escritos por nosotros (`ai`, `human`): sin cambios. El texto
+      // lo redactamos aquí, no el proveedor, y es lo que evita que el agente
+      // repita lo que una persona ya contestó.
       return typeof m.content === 'string' && m.content.trim() !== ''
         ? { role: actorToModelRole(m.actor), content: m.content }
         : null;
@@ -306,9 +362,11 @@ export function buildSelectionContext(
   const projected = visible
     .map((m, i): AgentModelMessage | null => {
       if (m.actor === 'customer') {
-        return typeof m.content === 'string' && m.content.trim() !== ''
-          ? { role: 'user', content: m.content }
-          : null;
+        // Misma política que el contexto de redacción, y por la misma razón: si
+        // las dos ventanas no coincidieran en qué cuenta como palabras del
+        // cliente, la ronda de decisión podría elegir capacidad leyendo una
+        // frase que Kapso redactó por una reacción.
+        return isCustomerConversationalText(m) ? { role: 'user', content: m.content } : null;
       }
       // El último saliente escrito conserva su texto: es lo que resuelve "sí",
       // "dale" y "y esa cuánto cuesta?".

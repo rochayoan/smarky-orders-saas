@@ -3,6 +3,7 @@ import { normalizePhone } from '@/lib/phone';
 import { extractMessageContext, parseNfmReply } from '@/lib/flow/nfm';
 import { toEnvelopes, type WebhookEnvelope } from './envelopes';
 import { isAgentEligibleContent } from '@/lib/agent/core/run';
+import { isReactionType } from '@/lib/kapso/channel/reaction';
 import { parseLocationMessage } from '@/lib/flow/location-message';
 import { isMenuTriggerMessage, isOutboundMessage, extractTextBody } from './menu-trigger';
 import { isMenuIntent } from './menu-intent';
@@ -619,6 +620,12 @@ interface EnvelopeResult {
   history: InboundHistoryOutcome | null;
   /** Solo cuando es un entrante real del cliente. */
   message: ProvenanceMessage | null;
+  /**
+   * Evento de CANAL: algo que pasó en la conversación, no algo que alguien
+   * dijo. Hoy solo la reacción (Fase 6D.2F.5C.4). Se persiste igual, pero no
+   * puede abrir turno ni siquiera como último recurso.
+   */
+  channelEvent: boolean;
 }
 
 /**
@@ -661,7 +668,8 @@ async function processEnvelopes(
     // el reintento no duplica nada — ver `persistInbound`.
     const history = message ? await persistInbound(params.agentChannel!, message) : null;
 
-    const body = await processMessage(extractMessageContext(envelope.payload), deps);
+    const ctx = extractMessageContext(envelope.payload);
+    const body = await processMessage(ctx, deps);
 
     // La clasificación no es una lista aparte que haya que mantener: sale del
     // resultado REAL del pipeline. Si el determinístico lo atendió, ya está
@@ -671,7 +679,17 @@ async function processEnvelopes(
     else if (message !== null && isAgentEligibleContent(message)) kind = 'eligible';
     else kind = 'silent';
 
-    results.push({ index: envelope.index, kind, body, history, message });
+    results.push({
+      index: envelope.index,
+      kind,
+      body,
+      history,
+      message,
+      // Por el TIPO declarado, no por el resultado del parseo: una reacción a la
+      // que no supimos leer el objeto `reaction` sigue siendo una reacción, y
+      // callar ante lo que no entendemos es la dirección segura.
+      channelEvent: isReactionType(ctx.messageType),
+    });
   }
 
   return results;
@@ -718,9 +736,25 @@ async function processEnvelopes(
  * La novedad NUNCA sustituye a la clasificación, solo desempata dentro de ella:
  * una ubicación recién llegada es lo más nuevo del lote y aun así no puede
  * anclar, porque ya la atendió su propia ruta. Persistirse no es ser accionable.
+ *
+ * ── Y por qué los eventos de canal quedan fuera del todo (5C.4) ─────────────
+ *
+ * Una reacción no puede anclar NI COMO ÚLTIMO RECURSO. Hasta 5C.4 sí podía: una
+ * reacción suelta era el único candidato, ganaba el nivel 3 y llegaba a
+ * `runAgentTurn`, que la descartaba en su gate de contenido antes del claim. El
+ * desenlace era correcto —ni run, ni OpenAI, ni respuesta— pero por rebote, y
+ * dependía de que el gate del core siguiera diciendo que no.
+ *
+ * Aquí se decide antes y por lo que la reacción ES, no por lo que el core opine
+ * de su contenido. Se excluyen SOLO los eventos de canal: una foto o un audio
+ * sueltos siguen llegando al turno y saliendo como `skipped:unsupported_content`
+ * exactamente igual que antes, porque son mensajes que el cliente mandó para que
+ * los leyéramos y en 5C.5 empezarán a leerse. Un ❤️ no lo es.
  */
 function pickTurnAnchor(results: readonly EnvelopeResult[]): EnvelopeResult | null {
-  const candidatos = results.filter((r) => r.message !== null && r.kind !== 'deterministic');
+  const candidatos = results.filter(
+    (r) => r.message !== null && r.kind !== 'deterministic' && !r.channelEvent,
+  );
   if (candidatos.length === 0) return null;
 
   const elegibles = candidatos.filter((r) => r.kind === 'eligible');
@@ -742,6 +776,9 @@ function logBatchClassification(
     deterministic_count: results.filter((r) => r.kind === 'deterministic').length,
     silent_count: results.filter((r) => r.kind === 'silent').length,
     eligible_count: results.filter((r) => r.kind === 'eligible').length,
+    // Subconjunto de `silent_count`, no una clase nueva: los recuentos de las
+    // tres clases siguen sumando el total, como en 5C.2.
+    channel_event_count: results.filter((r) => r.channelEvent).length,
     anchor_index: anchor?.index ?? null,
   });
 }
@@ -768,6 +805,7 @@ function batchBody(
       handled: r.body.handled ?? null,
       result: r.body.result ?? null,
       ...(r.history !== null ? { agent_history: r.history } : {}),
+      ...(r.channelEvent ? { channel_event: true } : {}),
     })),
     anchor_index: anchor?.index ?? null,
   };

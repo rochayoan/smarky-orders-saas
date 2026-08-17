@@ -227,6 +227,7 @@ class FakeAgentBackend implements AgentStore, AgentRunStore {
         actor: m.actor as ContextMessage['actor'],
         role: m.role as ContextMessage['role'],
         content: m.content,
+        contentType: m.contentType as ContextMessage['contentType'],
         messageTimestamp: m.messageTimestamp,
         automationAction: null,
       }));
