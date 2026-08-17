@@ -252,7 +252,13 @@ class FakeAgentBackend implements AgentStore, AgentRunStore {
         const existing = this.deliveries.find(
           (d) => d.sourceMessageId === input.sourceMessageId,
         );
-        if (existing) return { result: 'duplicate' };
+        if (existing) {
+          return {
+            result: 'duplicate',
+            deliveryId: `deliv-${input.sourceMessageId}`,
+            status: existing.status as 'sent',
+          };
+        }
 
         this.dispatchAttempts += 1;
         this.deliveries.push({
@@ -273,7 +279,11 @@ class FakeAgentBackend implements AgentStore, AgentRunStore {
           metadata: { action: 'send_menu', resource_type: 'menu' },
           messageTimestamp: '2025-10-09T08:53:30.000Z',
         });
-        return { result: 'sent' };
+        return {
+          result: 'sent',
+          deliveryId: `deliv-${input.sourceMessageId}`,
+          wamid: `wamid.CTA_${input.sourceMessageId}`,
+        };
       },
     };
   }

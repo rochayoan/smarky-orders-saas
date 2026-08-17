@@ -1,6 +1,8 @@
 import { verifyHmacSha256 } from '@/lib/security/compare';
 import { normalizePhone } from '@/lib/phone';
-import { extractMessageContext, isBatchedPayload, parseNfmReply } from '@/lib/flow/nfm';
+import { extractMessageContext, parseNfmReply } from '@/lib/flow/nfm';
+import { toEnvelopes, type WebhookEnvelope } from './envelopes';
+import { isAgentEligibleContent } from '@/lib/agent/core/run';
 import { parseLocationMessage } from '@/lib/flow/location-message';
 import { isMenuTriggerMessage, isOutboundMessage, extractTextBody } from './menu-trigger';
 import { isMenuIntent } from './menu-intent';
@@ -599,6 +601,180 @@ async function runAgentTurnSafely(
   }
 }
 
+// ── Lotes: un elemento a la vez, y COMO MÁXIMO un turno (Fase 6D.2F.5C.2) ────
+
+/** Qué papel juega un elemento del lote en el turno lógico. */
+type EnvelopeKind =
+  /** Lo atendió el pipeline determinístico: menú, ubicación, `nfm_reply`. */
+  | 'deterministic'
+  /** Declinó y puede formar turno: texto con contenido real. */
+  | 'eligible'
+  /** Declinó pero el agente no puede leerlo: reacción, media, tipos sin soporte. */
+  | 'silent';
+
+interface EnvelopeResult {
+  index: number;
+  kind: EnvelopeKind;
+  body: Record<string, unknown>;
+  history: InboundHistoryOutcome | null;
+  /** Solo cuando es un entrante real del cliente. */
+  message: ProvenanceMessage | null;
+}
+
+/**
+ * Recorre los sobres EN ORDEN y aplica a cada uno el pipeline de siempre.
+ *
+ * Lo importante es lo que NO hace: no agrupa, no concatena y no saltea. Cada
+ * elemento se persiste con su propio WAMID y su propio timestamp, y cada ruta
+ * determinística —ubicación, `nfm_reply`, TESTMENU9842— se ejecuta con el
+ * mensaje que la disparó. Un lote no es un mensaje grande: son N mensajes que
+ * llegaron juntos.
+ *
+ * Secuencial y no en paralelo, a propósito: son mensajes de una misma
+ * conversación y su orden es su significado. Además varias escrituras
+ * simultáneas contra el mismo teléfono es justo lo que la idempotencia no
+ * debería tener que arbitrar.
+ */
+async function processEnvelopes(
+  envelopes: readonly WebhookEnvelope[],
+  eventName: string,
+  params: HandleKapsoWebhookParams,
+  deps: {
+    confirmOrder: ConfirmOrder;
+    ensureLocationRequest: EnsureLocationRequest;
+    attachOrderLocation: AttachOrderLocation;
+    sendMenuCta: SendMenuCta;
+    quoteDynamicDelivery?: QuoteDynamicDelivery;
+  },
+): Promise<EnvelopeResult[]> {
+  const results: EnvelopeResult[] = [];
+
+  for (const envelope of envelopes) {
+    const provenance = params.agentChannel
+      ? parseKapsoProvenance(eventName, envelope.payload)
+      : null;
+    const message = provenance?.kind === 'customer_inbound' ? provenance.message : null;
+
+    // Historial ANTES de decidir nada y con independencia del estado de pausa.
+    // Si falla, PROPAGA: el elemento no se procesa y la entrega entera se
+    // reintenta. Los elementos ya persistidos vuelven como `duplicate`, así que
+    // el reintento no duplica nada — ver `persistInbound`.
+    const history = message ? await persistInbound(params.agentChannel!, message) : null;
+
+    const body = await processMessage(extractMessageContext(envelope.payload), deps);
+
+    // La clasificación no es una lista aparte que haya que mantener: sale del
+    // resultado REAL del pipeline. Si el determinístico lo atendió, ya está
+    // atendido; si declinó, la pregunta que queda es si el agente puede leerlo.
+    let kind: EnvelopeKind;
+    if (!deterministicDeclined(body)) kind = 'deterministic';
+    else if (message !== null && isAgentEligibleContent(message)) kind = 'eligible';
+    else kind = 'silent';
+
+    results.push({ index: envelope.index, kind, body, history, message });
+  }
+
+  return results;
+}
+
+/**
+ * El ancla del turno: el ÚLTIMO elegible POR POSICIÓN en `data[]`, prefiriendo
+ * el que representa trabajo NUEVO.
+ *
+ * ── Por posición y no por timestamp ─────────────────────────────────────────
+ *
+ * El timestamp de WhatsApp viene en segundos y el buffering agrupa ráfagas:
+ * tres mensajes seguidos comparten segundo con mucha frecuencia, así que
+ * ordenar por reloj dejaría indeterminado justo el caso para el que existe el
+ * lote. Kapso garantiza el orden dentro de `data[]`; ese orden es el dato.
+ *
+ * El último y no el primero porque es el mensaje que CIERRA la ráfaga y el que
+ * el cliente espera que se conteste: en «hola» / «quería saber» / «qué
+ * hamburguesas tienen?», la pregunta es la tercera.
+ *
+ * ── Por qué además hace falta mirar si el WAMID sigue disponible ────────────
+ *
+ * `claimRun` PARA al encontrar el run ya reclamado: devuelve `duplicate` y no
+ * responde. Así que anclar en un WAMID ya consumido no produce un error — no
+ * produce nada. El mensaje nuevo del lote quedaría persistido y sin contestar,
+ * en silencio y con todo lo demás en verde.
+ *
+ * Y el caso llega solo: una reentrega puede mezclar un mensaje ya procesado con
+ * uno que no lo estaba, y `data[]` no viene ordenado por novedad, así que el
+ * consumido puede perfectamente ir el último.
+ *
+ * La preferencia va en tres niveles, y el orden entre ellos es el argumento:
+ *
+ *   1. último ELEGIBLE y NUEVO      → el caso normal y el que evita el hambre
+ *   2. último ELEGIBLE              → conserva la REPARACIÓN: un mensaje ya
+ *                                     persistido cuyo turno nunca se reclamó
+ *                                     (la ejecución anterior murió en medio)
+ *                                     tiene que poder anclar, o el cliente se
+ *                                     queda sin respuesta para siempre
+ *   3. último candidato             → mantiene el camino individual intacto:
+ *                                     una foto suelta sigue llegando al turno y
+ *                                     saliendo como `skipped:unsupported_content`
+ *
+ * La novedad NUNCA sustituye a la clasificación, solo desempata dentro de ella:
+ * una ubicación recién llegada es lo más nuevo del lote y aun así no puede
+ * anclar, porque ya la atendió su propia ruta. Persistirse no es ser accionable.
+ */
+function pickTurnAnchor(results: readonly EnvelopeResult[]): EnvelopeResult | null {
+  const candidatos = results.filter((r) => r.message !== null && r.kind !== 'deterministic');
+  if (candidatos.length === 0) return null;
+
+  const elegibles = candidatos.filter((r) => r.kind === 'eligible');
+  const nuevos = elegibles.filter((r) => r.history === 'persisted');
+
+  const elegidos = nuevos.length > 0 ? nuevos : elegibles.length > 0 ? elegibles : candidatos;
+  return elegidos[elegidos.length - 1];
+}
+
+/** Recuentos del lote. Nunca texto de los mensajes ni teléfonos. */
+function logBatchClassification(
+  eventName: string,
+  results: readonly EnvelopeResult[],
+  anchor: EnvelopeResult | null,
+): void {
+  log.info('webhook_batch_classified', {
+    event: eventName,
+    total: results.length,
+    deterministic_count: results.filter((r) => r.kind === 'deterministic').length,
+    silent_count: results.filter((r) => r.kind === 'silent').length,
+    eligible_count: results.filter((r) => r.kind === 'eligible').length,
+    anchor_index: anchor?.index ?? null,
+  });
+}
+
+/**
+ * Cuerpo de una entrega en lote.
+ *
+ * Deliberadamente NO es el cuerpo de un mensaje con cosas añadidas: una entrega
+ * de N mensajes no tiene un resultado, tiene N. Se devuelve el desenlace de cada
+ * elemento en su orden original, y el turno una sola vez.
+ */
+function batchBody(
+  results: readonly EnvelopeResult[],
+  anchor: EnvelopeResult | null,
+  turn: string | null,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    ok: true,
+    handled: 'batch',
+    batch_size: results.length,
+    results: results.map((r) => ({
+      index: r.index,
+      kind: r.kind,
+      handled: r.body.handled ?? null,
+      result: r.body.result ?? null,
+      ...(r.history !== null ? { agent_history: r.history } : {}),
+    })),
+    anchor_index: anchor?.index ?? null,
+  };
+  if (turn !== null) body.agent_turn = turn;
+  return body;
+}
+
 /** Cuerpo de la aceptación durable. Sin ids internos: solo el acuse. */
 const ACCEPTED_BODY: Record<string, unknown> = { ok: true, accepted: true };
 
@@ -647,13 +823,20 @@ export async function acceptKapsoWebhook(
 
   const payload = tryParseJson(rawBody);
 
-  // 3. Batch (buffering activado) = mala configuración. No lo procesamos; se
-  // responde 422 para que la entrega falle visiblemente en Kapso (no silencioso).
-  // El soporte de lotes es 5C.2 y todavía no existe.
-  if (isBatchedPayload(payload)) {
+  // 3. Lote o entrega individual: a partir de aquí, una lista de sobres.
+  //
+  // La normalización va DESPUÉS del HMAC y de la versión, y ese orden no se
+  // invierte nunca: interpretar antes de verificar sería parsear datos que
+  // todavía no consta que sean suyos.
+  const normalized = toEnvelopes(payload);
+  if (!normalized.ok) {
+    // Lote que no entendemos. 422 para que la entrega falle VISIBLEMENTE en
+    // Kapso en vez de perderse en silencio: agotados sus reintentos, el
+    // proveedor cae a entrega individual, que sí sabemos procesar.
+    log.warn('webhook_batch_rejected', { event: headers.event, reason: normalized.reason });
     return {
       status: 422,
-      body: { ok: false, error: 'unsupported_batch' },
+      body: { ok: false, error: 'unsupported_batch', reason: normalized.reason },
       outcome: 'unsupported_batch',
       pending: null,
     };
@@ -680,6 +863,48 @@ export async function acceptKapsoWebhook(
   // Tras el guard, el evento es uno de los soportados: no puede ser null.
   const eventName = headers.event as string;
 
+  // El buffering de Kapso agrupa SOLO `whatsapp.message.received`. Un lote de
+  // cualquier otra cosa contradice el contrato, y lo que llegaría por ahí es
+  // justo lo que no puede diferirse ni agruparse: el takeover humano viaja en
+  // `whatsapp.message.sent` y tiene su propio camino síncrono.
+  if (normalized.batched && !isReceived) {
+    log.warn('webhook_batch_rejected', { event: eventName, reason: 'batch_unsupported_event' });
+    return {
+      status: 422,
+      body: { ok: false, error: 'unsupported_batch', reason: 'batch_unsupported_event' },
+      outcome: 'unsupported_batch',
+      pending: null,
+    };
+  }
+
+  if (normalized.batched) {
+    // Solo recuentos y referencias del proveedor: ni texto, ni teléfono.
+    log.info('webhook_batch_received', {
+      event: eventName,
+      batch_size: normalized.envelopes.length,
+      declared_size: normalized.batchInfo?.size ?? null,
+      window_ms: normalized.batchInfo?.windowMs ?? null,
+      first_sequence: normalized.batchInfo?.firstSequence ?? null,
+      last_sequence: normalized.batchInfo?.lastSequence ?? null,
+      conversation_id: normalized.batchInfo?.conversationId ?? null,
+    });
+    // `batch_info.size` es diagnóstico, no autoridad: manda `data.length`, que
+    // es lo que de verdad podemos procesar. Descartar mensajes reales que
+    // tenemos delante por un contador que no cuadra sería el peor intercambio
+    // posible; que no cuadre, en cambio, hay que verlo.
+    if (
+      normalized.batchInfo?.size !== null &&
+      normalized.batchInfo?.size !== undefined &&
+      normalized.batchInfo.size !== normalized.envelopes.length
+    ) {
+      log.warn('webhook_batch_size_mismatch', {
+        event: eventName,
+        batch_size: normalized.envelopes.length,
+        declared_size: normalized.batchInfo.size,
+      });
+    }
+  }
+
   // 5. Idempotency key obligatorio.
   const key = headers.idempotencyKey ?? '';
   if (!key) {
@@ -691,9 +916,13 @@ export async function acceptKapsoWebhook(
     };
   }
 
-  // El `message_id` idempotente es el wamid entrante (received) o el saliente.
+  // `message_id` es DIAGNÓSTICO: la idempotencia del inbox es `event_id`, que es
+  // la clave de la entrega. En un lote se guarda el wamid del ÚLTIMO elemento
+  // por posición — el mejor candidato barato a ancla, sin clasificar aquí. El
+  // ancla real se calcula al procesar, donde se conoce cada ruta.
+  const ultimo = normalized.envelopes[normalized.envelopes.length - 1].payload;
   const messageId = isReceived
-    ? extractMessageContext(payload).messageId
+    ? extractMessageContext(ultimo).messageId
     : (() => {
         const parsed = parseOutboundEvent(headers.event, payload);
         return parsed.ok ? parsed.event.externalMessageId : null;
@@ -863,23 +1092,27 @@ async function runBusiness(
   // El takeover normalmente se resuelve en la aceptación. Sigue aquí porque el
   // recovery tiene que poder terminarlo si aquella falló a mitad: una sola
   // implementación, alcanzable por los dos caminos.
+  //
+  // No puede venir en lote: el buffering agrupa solo `received`, y la aceptación
+  // rechaza un lote de cualquier otro evento.
   if (provenance?.kind === 'human_outbound') {
     const takeover = await params.agentChannel!.handleHumanTakeover(provenance.message);
     return takeoverBody(takeover);
   }
 
   if (isReceived) {
-    const ctx = extractMessageContext(payload);
+    // Una entrega individual es un lote de uno: MISMO recorrido, mismo cuerpo.
+    // Que el camino individual no tenga su propia implementación es lo que
+    // impide que las dos formas se separen con el tiempo.
+    const normalized = toEnvelopes(payload);
+    if (!normalized.ok) {
+      // La aceptación ya lo rechazó; llegar aquí significaría una fila guardada
+      // antes de esta fase o un payload manipulado. No se adivina.
+      log.warn('webhook_batch_rejected', { event: eventName, reason: normalized.reason });
+      return { ok: false, handled: 'invalid_batch', result: normalized.reason };
+    }
 
-    // Historial: se persiste ANTES de decidir nada y con independencia del
-    // estado de pausa (una conversación pausada sigue registrándose). Si falla,
-    // se propaga y `processMessage` NO llega a ejecutarse: ver `persistInbound`.
-    const history =
-      provenance?.kind === 'customer_inbound'
-        ? await persistInbound(params.agentChannel!, provenance.message)
-        : null;
-
-    let body = await processMessage(ctx, {
+    const results = await processEnvelopes(normalized.envelopes, eventName, params, {
       confirmOrder,
       ensureLocationRequest,
       attachOrderLocation,
@@ -887,22 +1120,27 @@ async function runBusiness(
       quoteDynamicDelivery: params.quoteDynamicDelivery,
     });
 
-    // Solo aparece cuando el Agent Core está inyectado: sin él, los cuerpos de
-    // respuesta son byte a byte los de antes de 6D.2F.2B.
-    if (history !== null) body = { ...body, agent_history: history };
-
-    // 6D.2F.3 — El agente habla SOLO donde el pipeline determinístico declinó.
-    // Por construcción no puede interceptar TESTMENU9842, la intención de
-    // menú, una ubicación ni un `nfm_reply`: esos ya devolvieron su propio
-    // cuerpo y ni siquiera se llega aquí.
-    if (
-      provenance?.kind === 'customer_inbound' &&
-      params.agentChannel?.runAgentTurn &&
-      deterministicDeclined(body)
-    ) {
-      const turn = await runAgentTurnSafely(params.agentChannel, provenance.message);
-      body = { ...body, agent_turn: turn };
+    // ── El turno agregado ────────────────────────────────────────────────────
+    //
+    // COMO MÁXIMO uno por entrega, ancla incluida. No se concatena nada ni se
+    // fabrica un mensaje nuevo: el ancla es un mensaje REAL del cliente, con su
+    // WAMID, y la ráfaga entera ya está persistida antes de llamar al modelo —
+    // así que el contexto la ve completa y en orden sin ningún vínculo explícito.
+    const anchor = pickTurnAnchor(results);
+    let turn: string | null = null;
+    if (anchor?.message && params.agentChannel?.runAgentTurn) {
+      turn = await runAgentTurnSafely(params.agentChannel, anchor.message);
     }
+
+    if (normalized.batched) {
+      logBatchClassification(eventName, results, anchor);
+      return batchBody(results, anchor, turn);
+    }
+
+    // Camino individual: el cuerpo es EXACTAMENTE el de antes de 5C.2.
+    let body = results[0].body;
+    if (results[0].history !== null) body = { ...body, agent_history: results[0].history };
+    if (turn !== null) body = { ...body, agent_turn: turn };
     return body;
   }
 

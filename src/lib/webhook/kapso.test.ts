@@ -367,16 +367,54 @@ describe('handleKapsoWebhook — nfm_reply', () => {
 });
 
 describe('handleKapsoWebhook — payloads batched (buffering)', () => {
-  it('un payload batched responde 422 unsupported_batch sin tocar el store', async () => {
+  it('un batch SIN batch_info se rechaza con 422 y sin tocar el store', async () => {
+    // Desde 5C.2 los lotes se procesan, pero solo los bien formados: sin
+    // `batch_info` no hay diagnóstico posible de qué llegó, y un lote que no
+    // entendemos no se degrada a individual — se rechaza para que Kapso lo vea.
     const raw = JSON.stringify({ batch: true, data: [{ message: nfmKapsoMessage() }] });
     const store = new FakeStore();
     let confirmCalled = false;
     const res = await call(store, async () => { confirmCalled = true; return CONFIRMED_PICKUP; }, raw);
     expect(res.status).toBe(422);
     expect(res.outcome).toBe('unsupported_batch');
-    expect(res.body).toEqual({ ok: false, error: 'unsupported_batch' });
+    expect(res.body).toEqual({
+      ok: false,
+      error: 'unsupported_batch',
+      reason: 'batch_missing_batch_info',
+    });
     expect(store.rows.size).toBe(0);
     expect(confirmCalled).toBe(false);
+  });
+
+  it('un batch BIEN FORMADO sí se procesa: el nfm_reply conserva su ruta', async () => {
+    const raw = JSON.stringify({
+      type: 'whatsapp.message.received',
+      batch: true,
+      data: [
+        {
+          message: nfmKapsoMessage(),
+          conversation: { phone_number: '59170000000' },
+          phone_number_id: 'pn-1',
+        },
+      ],
+      batch_info: {
+        size: 1,
+        window_ms: 5000,
+        first_sequence: 1,
+        last_sequence: 1,
+        conversation_id: 'conv-1',
+      },
+    });
+    const store = new FakeStore();
+    const confirmer = fakeConfirmer(CONFIRMED_PICKUP);
+
+    const res = await call(store, confirmer.fn, raw);
+
+    expect(res.status).toBe(200);
+    expect(res.outcome).toBe('processed');
+    // Un elemento determinístico dentro de un lote sigue yendo por su ruta.
+    expect(confirmer.lastInput?.orderDraftId).toBe(DRAFT_ID);
+    expect(res.body).toMatchObject({ handled: 'batch', batch_size: 1, anchor_index: null });
   });
 
   it('un array en payload.data (sin batch:true) no se interpreta como evento individual', async () => {

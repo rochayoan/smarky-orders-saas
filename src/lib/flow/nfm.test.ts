@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extractMessageContext, isBatchedPayload, parseNfmReply } from './nfm';
+import { extractMessageContext, parseNfmReply } from './nfm';
 
 const DRAFT_ID = '9f1c8f2e-1a2b-4c3d-8e4f-5a6b7c8d9e0f';
 const FLOW_TOKEN = `order_${DRAFT_ID}`;
@@ -42,20 +42,6 @@ describe('extractMessageContext (V2 sin buffering)', () => {
     const ctx = extractMessageContext({ data: { message: { id: 'wamid.Y' } } });
     expect(ctx.messageId).toBeNull();
     expect(ctx.message).toBeUndefined();
-  });
-});
-
-describe('isBatchedPayload', () => {
-  it('detecta batch: batch === true && Array.isArray(data)', () => {
-    expect(isBatchedPayload({ batch: true, data: [{ message: {} }] })).toBe(true);
-  });
-
-  it('un payload individual V2 no es batch', () => {
-    expect(isBatchedPayload({ message: { id: 'x' }, conversation: {} })).toBe(false);
-  });
-
-  it('data array sin batch:true no cuenta como batch', () => {
-    expect(isBatchedPayload({ data: [{ message: {} }] })).toBe(false);
   });
 });
 

@@ -38,25 +38,15 @@ export interface MessageContext {
 }
 
 /**
- * ¿El payload es un lote (buffering activado en Kapso)?
- *
- * Kapso confirmó que un batch se identifica por `batch === true` y
- * `Array.isArray(data)`. Este MVP se configura **sin** buffering, así que un batch
- * es una mala configuración y no debe procesarse como evento individual.
- */
-export function isBatchedPayload(payload: unknown): boolean {
-  const root = rec(payload);
-  return root?.batch === true && Array.isArray(root.data);
-}
-
-/**
- * Extrae `message`, `conversation` y `phone_number_id` del payload **canónico V2
- * sin buffering** (todo en la raíz):
+ * Extrae `message`, `conversation` y `phone_number_id` del sobre **canónico V2**
+ * (todo en la raíz):
  *
  *     { "message": {}, "conversation": {}, "phone_number_id": "..." }
  *
- * No se usa ningún fallback a `payload.data.*` (eso solo aplicaría a batches, que
- * se detectan aparte con `isBatchedPayload`).
+ * No hay ningún fallback a `payload.data.*`, y eso sigue siendo correcto desde
+ * que existen los lotes (5C.2): cada elemento de `data[]` es un sobre de ESTA
+ * misma forma, así que quien recorre el lote llama aquí una vez por elemento.
+ * El desdoblamiento vive en `webhook/envelopes.ts`, que es su único sitio.
  *
  * Nota: `context.phone_number` pertenece al contexto de los Workflows de Kapso y
  * NO existe como campo del webhook. En el webhook, `message.context` es el

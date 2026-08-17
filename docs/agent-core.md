@@ -448,6 +448,68 @@ teléfono la dejaría sin significado.
 - Nunca se envía texto vacío ni truncado, y nunca se inventa una respuesta que
   el modelo no dio.
 
+## Lotes: N mensajes, un turno (6D.2F.5C.2)
+
+Con el buffering activado, Kapso agrupa varios `whatsapp.message.received` en
+una entrega. **Un lote no es un mensaje grande: son N mensajes que llegaron
+juntos**, y de ellos sale como máximo un turno.
+
+`webhook/envelopes.ts` normaliza las dos formas de entrega a una sola lista de
+sobres. Una entrega individual es un lote de uno y recorre exactamente el mismo
+código: que el camino individual no tenga implementación propia es lo que impide
+que las dos formas se separen con el tiempo.
+
+| | |
+|---|---|
+| 1 entrega HTTP | **1** `webhook_events`, nunca N |
+| cada elemento | se persiste solo, con su WAMID, su timestamp y su orden |
+| rutas determinísticas | por elemento: ubicación, `nfm_reply` y `TESTMENU9842` conservan la suya |
+| turno del agente | **como máximo uno**, anclado en un mensaje REAL |
+
+**El orden es la posición en `data[]`, nunca el timestamp.** El instante de
+WhatsApp viene en *segundos* y el buffering existe para agrupar ráfagas: tres
+mensajes seguidos comparten segundo con mucha frecuencia. Ordenar por reloj
+dejaría indeterminado justo el caso para el que se activa el lote, y un empate
+resuelto al azar ancla el turno en «hola» en vez de en la pregunta. Kapso
+garantiza el orden dentro de `data[]`; ese orden es el dato.
+
+**El ancla es el último elegible por posición, prefiriendo el que es trabajo
+nuevo.** Es el mensaje que cierra la ráfaga y el que el cliente espera que se
+conteste. De ahí sale `agent_runs.source_message_id` y, si el turno manda el
+menú, `menu_send_deliveries.source_message_id`: un CTA por ráfaga.
+
+La preferencia tiene tres niveles, y el orden entre ellos es el argumento:
+
+1. último elegible **y nuevo** — `claimRun` para al encontrar el run ya
+   reclamado, así que anclar en un WAMID consumido no da error: no da nada. El
+   mensaje nuevo del lote quedaría persistido y sin contestar, en silencio.
+2. último elegible — conserva la **reparación**: un mensaje ya persistido cuyo
+   turno nunca llegó a reclamarse tiene que poder anclar.
+3. último candidato — mantiene el camino individual intacto.
+
+La novedad nunca sustituye a la clasificación, solo desempata dentro de ella:
+una ubicación recién llegada es lo más nuevo del lote y aun así no puede anclar,
+porque ya la atendió su ruta. Persistirse no es ser accionable.
+
+No se concatena nada ni se fabrica un mensaje nuevo. Los N ya están persistidos
+antes de llamar al modelo, así que la ventana de contexto —por conversación y 24
+h— ve la ráfaga completa y en orden sin necesitar ningún vínculo explícito.
+
+**Un lote que no entendemos no se degrada a individual**: se rechaza con 422
+para que la entrega falle a la vista en Kapso.
+
+Se comprueban las tres señales de identidad por separado, porque fallan
+distinto: `conversation.phone_number` decide **a quién** se responde,
+`conversation.id` es la referencia del proveedor, y `phone_number_id` decide
+**por qué número** sale la respuesta. Dos valores declarados distintos en
+cualquiera de las tres ⇒ se rechaza el lote entero. Un campo **ausente** no es
+una contradicción y no rechaza nada.
+
+`batch_info` es diagnóstico. Si `size` no cuadra con `data.length` manda
+`data.length` y se registra `webhook_batch_size_mismatch`: descartar mensajes
+reales que tenemos delante por un contador que no cuadra sería el peor
+intercambio posible.
+
 ## Las dos barreras de pausa (6D.2F.5C.1)
 
 Desde el ACK durable, el turno puede ejecutarse segundos —o minutos, si entra

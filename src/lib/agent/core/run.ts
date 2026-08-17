@@ -145,6 +145,32 @@ export function classifySendFailure(
   return classifyKapsoSendFailure(result.error, result.status);
 }
 
+/**
+ * ¿Este mensaje puede FORMAR un turno del agente?
+ *
+ * SOLO TEXTO. Esta fase no es multimodal: no hay visión, ni transcripción de
+ * audio, ni lectura de documentos. Un audio o una foto llegan con
+ * `content = null` (jamás con un marcador inventado), así que dejarlos pasar
+ * significaría llamar al modelo con la conversación anterior y responder como si
+ * el cliente no hubiera mandado nada — o peor, adivinando qué mandó.
+ *
+ * Se exporta porque desde 5C.2 hay DOS sitios que necesitan esta pregunta: el
+ * turno, que la usa como barrera, y la elección del ancla de un lote, que la usa
+ * para no anclar en un elemento que el turno iba a descartar. Tener dos copias
+ * sería tener dos criterios, y el segundo se enteraría tarde de que cambió el
+ * primero.
+ *
+ * Nota: `location` e `interactive` ni siquiera llegan hasta aquí, porque el
+ * pipeline determinístico los atiende antes. El gate cubre el resto.
+ */
+export function isAgentEligibleContent(
+  message: ProvenanceMessage,
+): message is ProvenanceMessage & { content: string } {
+  return (
+    message.contentType === 'text' && message.content !== null && message.content.trim() !== ''
+  );
+}
+
 export async function runAgentTurn(
   message: ProvenanceMessage,
   deps: AgentTurnDeps,
@@ -168,15 +194,8 @@ export async function runAgentTurn(
   }
   const sourceMessageId = message.providerMessageId;
 
-  // 2b. SOLO TEXTO. Esta fase no es multimodal: no hay visión, ni transcripción
-  // de audio, ni lectura de documentos. Un audio o una foto llegan aquí con
-  // `content = null` (jamás con un marcador inventado), así que dejarlos pasar
-  // significaría llamar al modelo con la conversación anterior y responder como
-  // si el cliente no hubiera mandado nada — o peor, adivinando qué mandó.
-  //
-  // Nota: `location` e `interactive` ni siquiera llegan hasta aquí, porque el
-  // pipeline determinístico los atiende antes. El gate cubre el resto.
-  if (message.contentType !== 'text' || message.content === null || message.content.trim() === '') {
+  // 2b. Solo texto. Ver `isAgentEligibleContent`.
+  if (!isAgentEligibleContent(message)) {
     return { result: 'skipped', reason: 'unsupported_content' };
   }
 
