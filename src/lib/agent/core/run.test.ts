@@ -310,6 +310,11 @@ let toolsOffered: string[][] = [];
  * Solo los items de conversación. Desde 6D.2F.5B el input del modelo también
  * puede llevar `function_call` y `function_call_output`, que no tienen rol.
  */
+/** Texto de un mensaje del modelo. Desde 5C.5 `content` puede ser partes. */
+function texto(content: unknown): string {
+  return typeof content === 'string' ? content : '';
+}
+
 function chatItems(inputs: readonly AgentModelInput[]): AgentModelMessage[] {
   return inputs.filter((i): i is AgentModelMessage => 'role' in i);
 }
@@ -837,7 +842,10 @@ describe('run — el envío falla', () => {
 // ── §3: solo texto (Fase 6D.2F.3.1) ─────────────────────────────────────────
 
 describe('run — esta fase es TEXT ONLY', () => {
-  const NO_TEXTO = ['image', 'audio', 'video', 'document', 'sticker', 'unknown'] as const;
+  // 'image' salió de esta lista en 5C.5: desde entonces una foto SÍ llega al
+  // modelo. Los demás siguen fuera, y este bucle es lo que impide que alguno se
+  // cuele de rebote al abrir la puerta a las imágenes.
+  const NO_TEXTO = ['audio', 'video', 'document', 'sticker', 'unknown'] as const;
 
   it('ningún content_type que no sea texto llega al modelo', async () => {
     for (const contentType of NO_TEXTO) {
@@ -876,17 +884,22 @@ describe('run — esta fase es TEXT ONLY', () => {
     }
   });
 
-  it('una imagen CON caption tampoco pasa: sigue sin ser un mensaje de texto', async () => {
-    store.seedConversation();
-    const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
+  it('6 · una imagen SÍ pasa desde 5C.5, con caption y sin él', async () => {
+    // Era el supuesto que la dejaba fuera: que un mensaje sin texto estaba
+    // vacío. Una foto sola es un mensaje completo del cliente.
+    for (const content of ['mira esta foto', null]) {
+      store = new FakeStore();
+      store.seedConversation();
+      const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
 
-    const result = await runAgentTurn(
-      inbound({ contentType: 'image', content: 'mira esta foto' }),
-      deps({ model: model.model }),
-    );
+      const result = await runAgentTurn(
+        inbound({ contentType: 'image', content }),
+        deps({ model: model.model, send: fakeSend().send }),
+      );
 
-    expect(result).toMatchObject({ reason: 'unsupported_content' });
-    expect(model.calls).toEqual([]);
+      expect(result, String(content)).not.toMatchObject({ reason: 'unsupported_content' });
+      expect(model.calls.length, String(content)).toBeGreaterThan(0);
+    }
   });
 
   it('un texto vacío o en blanco no llega al modelo', async () => {
@@ -1718,11 +1731,11 @@ describe('run — la ventana de la decisión no arrastra la prosa que se puede i
     );
 
     const decision = chatItems(model.calls[0]);
-    expect(decision.filter((m) => m.content.includes('Te paso el menú'))).toEqual([
+    expect(decision.filter((m) => texto(m.content).includes('Te paso el menú'))).toEqual([
       { role: 'assistant', content: CTA_FALSO },
     ]);
     // El copy del automatismo sí desaparece del todo: ese nunca es antecedente.
-    expect(decision.filter((m) => m.content.includes('Mirá nuestro menú'))).toEqual([]);
+    expect(decision.filter((m) => texto(m.content).includes('Mirá nuestro menú'))).toEqual([]);
   });
 
   it('K · pero sí ve lo que preguntó el cliente y lo que hizo el sistema', async () => {
@@ -2228,5 +2241,749 @@ describe('run — una pausa vencida ya no retiene al agente', () => {
 
     expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
     expect(send.calls).toEqual([]);
+  });
+});
+
+// ── 5C.5: el turno multimodal ──────────────────────────────────────────────
+
+/** Adjunto de imagen listo para el turno, con sus URLs transitorias. */
+function adjuntoImagen(caption: string | null = null) {
+  return {
+    facts: {
+      mediaId: 'media-1',
+      sha256: 'hash',
+      mimeType: 'image/jpeg',
+      byteSize: 70332,
+      filename: 'foto.jpg',
+    },
+    transient: {
+      kapsoMediaUrl: 'https://api.kapso.example/media/tok',
+      link: null,
+      metaUrl: null,
+    },
+    caption,
+  };
+}
+
+function inboundImagen(over: Partial<ProvenanceMessage> = {}): ProvenanceMessage {
+  const caption = (over.content as string | null | undefined) ?? null;
+  return inbound({
+    contentType: 'image',
+    content: caption,
+    image: adjuntoImagen(caption),
+    ...over,
+  });
+}
+
+/** Resolver que siempre entrega la foto. */
+function resolverOk(dataUrl = 'data:image/jpeg;base64,AAAA') {
+  const calls: number[] = [];
+  return {
+    calls,
+    port: {
+      async resolveImage() {
+        calls.push(1);
+        return {
+          ok: true as const,
+          dataUrl,
+          source: 'transient_kapso' as const,
+          byteSize: 3,
+          mimeType: 'image/jpeg',
+        };
+      },
+    },
+  };
+}
+
+/** Resolver que falla siempre con el error dado. */
+function resolverFalla(error: 'timeout' | 'unavailable') {
+  return {
+    async resolveImage() {
+      return { ok: false as const, error };
+    },
+  };
+}
+
+/** Resolver que numera las fotos para poder afirmar el ORDEN. */
+function resolverNumerado() {
+  let n = 0;
+  return {
+    async resolveImage() {
+      n += 1;
+      return {
+        ok: true as const,
+        dataUrl: `data:image/jpeg;base64,IMG${n}`,
+        source: 'transient_kapso' as const,
+        byteSize: 3,
+        mimeType: 'image/jpeg',
+      };
+    },
+  };
+}
+
+/** Partes de imagen que viajaron al modelo en una llamada. */
+function partesImagen(inputs: readonly AgentModelInput[]): { image_url: string }[] {
+  const partes: { image_url: string }[] = [];
+  for (const item of inputs) {
+    if (!('role' in item)) continue;
+    if (typeof item.content === 'string') continue;
+    for (const parte of item.content) {
+      if (parte.type === 'input_image') partes.push({ image_url: parte.image_url });
+    }
+  }
+  return partes;
+}
+
+describe('run — turno multimodal (5C.5)', () => {
+  it('25 · la peticion al modelo lleva input_image', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'se ve rica', model: 'gpt-fake' });
+    const resolver = resolverOk();
+
+    await runAgentTurn(
+      inboundImagen(),
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port }),
+    );
+
+    expect(resolver.calls).toHaveLength(1);
+    expect(partesImagen(model.calls[0])).toEqual([
+      { image_url: 'data:image/jpeg;base64,AAAA' },
+    ]);
+  });
+
+  it('7/26 · imagen con caption: UN mensaje con imagen y texto, no dos', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    await runAgentTurn(
+      inboundImagen({ content: 'Que hamburguesa es esta?' }),
+      deps({ model: model.model, send: fakeSend().send, media: resolverOk().port }),
+    );
+
+    const usuario = chatItems(model.calls[0]).filter(
+      (m) => m.role === 'user' && typeof m.content !== 'string',
+    );
+    expect(usuario).toHaveLength(1);
+    expect(usuario[0].content).toEqual([
+      { type: 'input_image', image_url: 'data:image/jpeg;base64,AAAA', detail: 'auto' },
+      { type: 'input_text', text: 'Que hamburguesa es esta?' },
+    ]);
+  });
+
+  it('27 · imagen sin caption: ni una parte de texto fabricada', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    await runAgentTurn(
+      inboundImagen(),
+      deps({ model: model.model, send: fakeSend().send, media: resolverOk().port }),
+    );
+
+    const dump = JSON.stringify(model.calls[0]);
+    expect(dump).toContain('input_image');
+    expect(dump).not.toContain('input_text');
+  });
+
+  it('el caption no se dice dos veces: va con su imagen, no tambien suelto', async () => {
+    store.seedConversation();
+    // El caption ya esta persistido cuando corre el turno.
+    store.history = [
+      {
+        actor: 'customer',
+        role: 'user',
+        content: 'Que hamburguesa es esta?',
+        contentType: 'image',
+        messageTimestamp: '2026-08-15T12:00:00.000Z',
+      },
+    ];
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    await runAgentTurn(
+      inboundImagen({ content: 'Que hamburguesa es esta?' }),
+      deps({ model: model.model, send: fakeSend().send, media: resolverOk().port }),
+    );
+
+    const sueltos = chatItems(model.calls[0]).filter(
+      (m) => texto(m.content) === 'Que hamburguesa es esta?',
+    );
+    expect(sueltos).toEqual([]);
+  });
+
+  it('21/22 · si el resolver falla, NO se finge haber visto la foto', async () => {
+    for (const error of ['timeout', 'unavailable'] as const) {
+      store = new FakeStore();
+      store.seedConversation();
+      const model = fakeModel({ ok: true, text: 'reenviamela', model: 'gpt-fake' });
+
+      const result = await runAgentTurn(
+        inboundImagen({ content: 'mira' }),
+        deps({ model: model.model, send: fakeSend().send, media: resolverFalla(error) }),
+      );
+
+      const dump = JSON.stringify(model.calls[0]);
+      // Ninguna imagen viajo...
+      expect(dump, error).not.toContain('input_image');
+      // ...y el modelo SABE que hubo una que no se pudo procesar.
+      expect(dump, error).toContain('no se pudo procesar');
+      // El turno sigue: con caption todavia se puede contestar.
+      expect(result, error).not.toMatchObject({ result: 'skipped' });
+    }
+  });
+
+  it('10 · sin resolver cableado no se miran fotos, pero no se calla el hecho', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    await runAgentTurn(inboundImagen(), deps({ model: model.model, send: fakeSend().send }));
+
+    const dump = JSON.stringify(model.calls[0]);
+    expect(dump).not.toContain('input_image');
+    expect(dump).toContain('no se pudo procesar');
+  });
+
+  it('11 · dos imagenes del burst viajan las dos, en su orden', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    const foto1 = inboundImagen({ providerMessageId: 'wamid.IMG1' });
+    const foto2 = inboundImagen({ providerMessageId: 'wamid.IMG2' });
+    const preguntа = inbound({ providerMessageId: 'wamid.T1', content: 'cual es cual?' });
+
+    await runAgentTurn(
+      preguntа,
+      deps({ model: model.model, send: fakeSend().send, media: resolverNumerado() }),
+      [foto1, foto2, preguntа],
+    );
+
+    expect(partesImagen(model.calls[0]).map((p) => p.image_url)).toEqual([
+      'data:image/jpeg;base64,IMG1',
+      'data:image/jpeg;base64,IMG2',
+    ]);
+  });
+
+  it('12 · la foto viaja aunque el ancla sea otro elemento del burst', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    const texto1 = inbound({ providerMessageId: 'wamid.T1', content: 'mira esto' });
+    const foto = inboundImagen({ providerMessageId: 'wamid.IMG' });
+    const texto2 = inbound({ providerMessageId: 'wamid.T2', content: 'que es?' });
+
+    // El ancla es el ultimo texto, pero lo que hay que mirar esta en el medio.
+    await runAgentTurn(
+      texto2,
+      deps({ model: model.model, send: fakeSend().send, media: resolverNumerado() }),
+      [texto1, foto, texto2],
+    );
+
+    expect(partesImagen(model.calls[0])).toHaveLength(1);
+  });
+
+  it('un turno sin imagenes no cambia: ni partes, ni aviso', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    await runAgentTurn(
+      inbound({ content: 'hola' }),
+      deps({ model: model.model, send: fakeSend().send, media: resolverOk().port }),
+    );
+
+    const dump = JSON.stringify(model.calls[0]);
+    expect(dump).not.toContain('input_image');
+    expect(dump).not.toContain('no se pudo procesar');
+  });
+
+  it('13 · un WAMID de imagen ya reclamado no abre un segundo run', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const d = deps({ model: model.model, send: fakeSend().send, media: resolverOk().port });
+
+    await runAgentTurn(inboundImagen(), d);
+    const segundo = await runAgentTurn(inboundImagen(), d);
+
+    expect(segundo.result).toBe('duplicate');
+    expect(store.runs).toHaveLength(1);
+  });
+});
+
+// ── 5C.5 · ENDURECIMIENTO: las DOS rondas, y el presupuesto del turno ───────
+
+/** Partes de texto que viajaron al modelo en una llamada. */
+function partesTexto(inputs: readonly AgentModelInput[]): string[] {
+  const out: string[] = [];
+  for (const item of inputs) {
+    if (!('role' in item)) continue;
+    if (typeof item.content === 'string') continue;
+    for (const parte of item.content) if (parte.type === 'input_text') out.push(parte.text);
+  }
+  return out;
+}
+
+/** Salidas de herramienta que viajaron en una llamada. */
+function salidasDeTool(inputs: readonly AgentModelInput[]): string[] {
+  return inputs
+    .filter((i): i is { type: 'function_call_output'; call_id: string; output: string } =>
+      'type' in i && i.type === 'function_call_output',
+    )
+    .map((i) => i.output);
+}
+
+describe('run — la imagen llega a las DOS rondas (§1)', () => {
+  it('A · imagen sola → answer_directly: la ven decidir Y redactar', async () => {
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('answer_directly'), FINAL('se ve rica')]);
+
+    await runAgentTurn(
+      inboundImagen(),
+      deps({
+        model: model.model,
+        send: fakeSend().send,
+        actions: acciones.all,
+        media: resolverOk().port,
+      }),
+    );
+
+    expect(model.calls).toHaveLength(2);
+    // DECIDIR
+    expect(partesImagen(model.calls[0])).toEqual([{ image_url: 'data:image/jpeg;base64,AAAA' }]);
+    // REDACTAR
+    expect(partesImagen(model.calls[1])).toEqual([{ image_url: 'data:image/jpeg;base64,AAAA' }]);
+  });
+
+  it('B · imagen + caption → answer_directly: foto y texto juntos en ambas', async () => {
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('answer_directly'), FINAL('es la doble')]);
+
+    await runAgentTurn(
+      inboundImagen({ content: 'Que hamburguesa es esta?' }),
+      deps({
+        model: model.model,
+        send: fakeSend().send,
+        actions: acciones.all,
+        media: resolverOk().port,
+      }),
+    );
+
+    for (const [ronda, inputs] of model.calls.entries()) {
+      expect(partesImagen(inputs), `ronda ${ronda}`).toHaveLength(1);
+      expect(partesTexto(inputs), `ronda ${ronda}`).toEqual(['Que hamburguesa es esta?']);
+      // Y siguen siendo UN mensaje, no dos.
+      const multimodales = chatItems(inputs).filter((m) => typeof m.content !== 'string');
+      expect(multimodales, `ronda ${ronda}`).toHaveLength(1);
+      expect(multimodales[0].role, `ronda ${ronda}`).toBe('user');
+    }
+  });
+
+  it('C · imagen + caption → get_menu_items → REDACTAR conserva la foto', async () => {
+    // El fallo que se estaba buscando: decidir ve la imagen, se ejecuta la tool,
+    // y la redacción se queda sin ella — contestando sobre el menú a ciegas.
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('get_menu_items'), FINAL('esa es La Fija, 35 Bs')]);
+
+    await runAgentTurn(
+      inboundImagen({ content: 'Que hamburguesa es esta?' }),
+      deps({
+        model: model.model,
+        send: fakeSend().send,
+        actions: acciones.all,
+        media: resolverOk().port,
+      }),
+    );
+
+    const redactar = model.calls[1];
+    // 1. la imagen
+    expect(partesImagen(redactar)).toEqual([{ image_url: 'data:image/jpeg;base64,AAAA' }]);
+    // 2. el caption
+    expect(partesTexto(redactar)).toEqual(['Que hamburguesa es esta?']);
+    // 3. el resultado AUTORITATIVO de la herramienta
+    expect(salidasDeTool(redactar).join(' ')).toContain('La Fija');
+    // 4. y el prompt de sistema, que es el contexto permitido
+    expect(chatItems(redactar)[0]).toMatchObject({ role: 'system' });
+  });
+
+  it('C-bis · la foto va DESPUÉS del historial y ANTES del resultado de la tool', async () => {
+    // El orden importa: el modelo tiene que leer la pregunta con su foto y
+    // luego el dato del catálogo, no al revés.
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('get_menu_items'), FINAL('listo')]);
+
+    await runAgentTurn(
+      inboundImagen({ content: 'y esta?' }),
+      deps({
+        model: model.model,
+        send: fakeSend().send,
+        actions: acciones.all,
+        media: resolverOk().port,
+      }),
+    );
+
+    const redactar = model.calls[1];
+    const idxImagen = redactar.findIndex(
+      (i) => 'role' in i && typeof i.content !== 'string',
+    );
+    const idxSalida = redactar.findIndex((i) => 'type' in i && i.type === 'function_call_output');
+    expect(idxImagen).toBeGreaterThanOrEqual(0);
+    expect(idxSalida).toBeGreaterThan(idxImagen);
+  });
+
+  it('si la foto no se pudo mirar, DECIDIR también se entera', async () => {
+    // Sin esto, la ronda de decisión elegiría capacidad como si el mensaje
+    // fuera solo texto: sobre un mensaje que no es el que llegó.
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('answer_directly'), FINAL('mandámela de nuevo')]);
+
+    await runAgentTurn(
+      inboundImagen({ content: 'mira' }),
+      deps({
+        model: model.model,
+        send: fakeSend().send,
+        actions: acciones.all,
+        media: resolverFalla('unavailable'),
+      }),
+    );
+
+    for (const [ronda, inputs] of model.calls.entries()) {
+      const dump = JSON.stringify(inputs);
+      expect(dump, `ronda ${ronda}`).toContain('no se pudo procesar');
+      expect(dump, `ronda ${ronda}`).not.toContain('input_image');
+    }
+  });
+
+  it('un turno de solo texto no gana ni partes ni avisos en ninguna ronda', async () => {
+    store.seedConversation();
+    const acciones = laFija();
+    const model = scriptedModel([selects('answer_directly'), FINAL('si')]);
+
+    await runAgentTurn(
+      inbound({ content: 'estan abiertos?' }),
+      deps({
+        model: model.model,
+        send: fakeSend().send,
+        actions: acciones.all,
+        media: resolverOk().port,
+      }),
+    );
+
+    for (const inputs of model.calls) {
+      const dump = JSON.stringify(inputs);
+      expect(dump).not.toContain('input_image');
+      expect(dump).not.toContain('no se pudo procesar');
+    }
+  });
+});
+
+// ── Presupuesto: cuántas, cuánto pesan, cuánto se tarda (§2 y §3) ──────────
+
+const MB_TURNO = 1024 * 1024;
+
+/** Reloj del turno que se puede adelantar a mano. */
+function relojDeTurno(inicio = '2026-08-15T12:00:05.000Z') {
+  let t = new Date(inicio).getTime();
+  return {
+    now: () => new Date(t).toISOString(),
+    avanzar: (ms: number) => {
+      t += ms;
+    },
+  };
+}
+
+/** Imagen del burst con un tamaño DECLARADO concreto. */
+function imagenDe(wamid: string, byteSize: number): ProvenanceMessage {
+  const base = inboundImagen({ providerMessageId: wamid });
+  return {
+    ...base,
+    image: { ...base.image!, facts: { ...base.image!.facts, byteSize } },
+  };
+}
+
+/**
+ * Resolver que respeta el `timeoutMs` que le dan y hace avanzar el reloj del
+ * turno lo que "tarda". Así el presupuesto se prueba sin esperar de verdad.
+ */
+function resolverConReloj(
+  reloj: ReturnType<typeof relojDeTurno>,
+  delays: readonly number[],
+) {
+  const intentos: (number | undefined)[] = [];
+  let i = 0;
+  return {
+    intentos,
+    port: {
+      async resolveImage(
+        attachment: { facts: { byteSize: number | null } },
+        _phoneNumberId: string | null,
+        options?: { timeoutMs?: number },
+      ) {
+        const idx = i;
+        i += 1;
+        intentos.push(options?.timeoutMs);
+        const tarda = delays[Math.min(idx, delays.length - 1)];
+        const techo = options?.timeoutMs ?? Number.POSITIVE_INFINITY;
+        if (tarda > techo) {
+          reloj.avanzar(techo);
+          return { ok: false as const, error: 'timeout' as const };
+        }
+        reloj.avanzar(tarda);
+        return {
+          ok: true as const,
+          dataUrl: `data:image/jpeg;base64,IMG${idx + 1}`,
+          source: 'transient_kapso' as const,
+          byteSize: attachment.facts.byteSize ?? 3,
+          mimeType: 'image/jpeg',
+        };
+      },
+    },
+  };
+}
+
+describe('run — presupuesto multimodal del turno (§2)', () => {
+  it('una imagen normal sigue funcionando igual', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [50]);
+
+    const foto = imagenDe('wamid.IMG1', 70_332);
+    await runAgentTurn(
+      foto,
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      [foto],
+    );
+
+    expect(partesImagen(model.calls[0])).toHaveLength(1);
+    expect(JSON.stringify(model.calls[0])).not.toContain('no se pudo procesar');
+  });
+
+  it('DEMASIADAS imágenes: entran las 3 primeras y las demás ni se intentan', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [10]);
+
+    const burst = [1, 2, 3, 4, 5].map((n) => imagenDe(`wamid.IMG${n}`, 1000));
+    await runAgentTurn(
+      burst[4],
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      burst,
+    );
+
+    // Tres partes, en el orden del burst.
+    expect(partesImagen(model.calls[0]).map((p) => p.image_url)).toEqual([
+      'data:image/jpeg;base64,IMG1',
+      'data:image/jpeg;base64,IMG2',
+      'data:image/jpeg;base64,IMG3',
+    ]);
+    // Y las dos que sobraban NO tocaron la red: fail closed, no "cargarlas igual".
+    expect(resolver.intentos).toHaveLength(3);
+    // El modelo sabe que hubo fotos que no se miraron.
+    expect(JSON.stringify(model.calls[0])).toContain('no se pudo procesar');
+  });
+
+  it('el TOTAL de bytes corta aunque cada imagen sea válida por su cuenta', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [10]);
+
+    // 3 × 5 MB: ninguna pasa de 8 MB, pero juntas superan los 12 MB del turno.
+    const burst = [1, 2, 3].map((n) => imagenDe(`wamid.IMG${n}`, 5 * MB_TURNO));
+    await runAgentTurn(
+      burst[2],
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      burst,
+    );
+
+    expect(partesImagen(model.calls[0])).toHaveLength(2);
+    expect(resolver.intentos).toHaveLength(2);
+    expect(JSON.stringify(model.calls[0])).toContain('no se pudo procesar');
+  });
+
+  it('EXACTAMENTE en el límite de bytes: entran las dos', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [10]);
+
+    const burst = [1, 2].map((n) => imagenDe(`wamid.IMG${n}`, 6 * MB_TURNO));
+    await runAgentTurn(
+      burst[1],
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      burst,
+    );
+
+    expect(partesImagen(model.calls[0])).toHaveLength(2);
+    expect(JSON.stringify(model.calls[0])).not.toContain('no se pudo procesar');
+  });
+});
+
+describe('run — presupuesto de RESOLUCIÓN (§3)', () => {
+  it('una lenta cabe entera y recibe el techo individual', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [7_000]);
+
+    const foto = imagenDe('wamid.IMG1', 1000);
+    await runAgentTurn(
+      foto,
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      [foto],
+    );
+
+    expect(resolver.intentos).toEqual([8_000]);
+    expect(partesImagen(model.calls[0])).toHaveLength(1);
+  });
+
+  it('VARIAS lentas no multiplican el timeout: cada una recibe lo que queda', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [5_000, 5_000, 5_000]);
+
+    const burst = [1, 2, 3].map((n) => imagenDe(`wamid.IMG${n}`, 1000));
+    await runAgentTurn(
+      burst[2],
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      burst,
+    );
+
+    // 8 s de techo, luego lo que queda de los 12 s del turno. Nunca 3 × 8 s.
+    expect(resolver.intentos).toEqual([8_000, 7_000, 2_000]);
+  });
+
+  it('RESOLUCIÓN PARCIAL: las que entraron viajan, la que no, avisa', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [5_000, 5_000, 5_000]);
+
+    const burst = [1, 2, 3].map((n) => imagenDe(`wamid.IMG${n}`, 1000));
+    await runAgentTurn(
+      burst[2],
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      burst,
+    );
+
+    // La tercera pidió 5 s y solo le quedaban 2: timeout. Las dos primeras van,
+    // en su orden, y el modelo sabe que falta una.
+    expect(partesImagen(model.calls[0]).map((p) => p.image_url)).toEqual([
+      'data:image/jpeg;base64,IMG1',
+      'data:image/jpeg;base64,IMG2',
+    ]);
+    expect(JSON.stringify(model.calls[0])).toContain('no se pudo procesar');
+  });
+
+  it('agotado el presupuesto, las siguientes NI SE INTENTAN', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    // Cada una pide más de lo que le dan: consume su techo y falla.
+    const resolver = resolverConReloj(reloj, [12_000, 12_000, 12_000]);
+
+    const burst = [1, 2, 3].map((n) => imagenDe(`wamid.IMG${n}`, 1000));
+    await runAgentTurn(
+      burst[2],
+      deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+      burst,
+    );
+
+    // 8 s + 4 s agotan los 12 s. La tercera no llega a pedir red.
+    expect(resolver.intentos).toEqual([8_000, 4_000]);
+    expect(JSON.stringify(model.calls[0])).not.toContain('input_image');
+    expect(JSON.stringify(model.calls[0])).toContain('no se pudo procesar');
+  });
+
+  it('NINGUNA resolución disponible: el turno sigue, sin fingir nada', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'mandámela otra vez', model: 'gpt-fake' });
+
+    const burst = [1, 2].map((n) => imagenDe(`wamid.IMG${n}`, 1000));
+    const resultado = await runAgentTurn(
+      burst[1],
+      deps({ model: model.model, send: fakeSend().send, media: resolverFalla('unavailable') }),
+      burst,
+    );
+
+    expect(JSON.stringify(model.calls[0])).not.toContain('input_image');
+    expect(JSON.stringify(model.calls[0])).toContain('no se pudo procesar');
+    expect(resultado.result).toBe('replied');
+  });
+});
+
+describe('run — observabilidad multimodal (§6)', () => {
+  /** Captura las líneas del logger sin dejar que ensucien la salida del test. */
+  async function conLogs(fn: () => Promise<void>): Promise<string[]> {
+    const lineas: string[] = [];
+    const original = { log: console.log, warn: console.warn, error: console.error };
+    const capturar = (l: unknown) => {
+      lineas.push(String(l));
+    };
+    console.log = capturar;
+    console.warn = capturar;
+    console.error = capturar;
+    try {
+      await fn();
+    } finally {
+      console.log = original.log;
+      console.warn = original.warn;
+      console.error = original.error;
+    }
+    return lineas;
+  }
+
+  it('el resumen del turno trae los cuatro contadores', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const reloj = relojDeTurno();
+    const resolver = resolverConReloj(reloj, [10]);
+    const burst = [1, 2, 3, 4].map((n) => imagenDe(`wamid.IMG${n}`, 1000));
+
+    const lineas = await conLogs(async () => {
+      await runAgentTurn(
+        burst[3],
+        deps({ model: model.model, send: fakeSend().send, media: resolver.port, now: reloj.now }),
+        burst,
+      );
+    });
+
+    const resumen = lineas
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+      .find((e) => e.message === 'agent_multimodal_request');
+
+    expect(resumen).toMatchObject({
+      image_count_requested: 4,
+      image_count_resolved: 3,
+      image_count_unavailable: 1,
+      total_image_bytes: 3000,
+    });
+  });
+
+  it('NADA sensible en los logs: ni data URL, ni base64, ni URL, ni caption', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+    const foto = inboundImagen({ content: 'Que hamburguesa es esta?' });
+
+    const lineas = await conLogs(async () => {
+      await runAgentTurn(
+        foto,
+        deps({ model: model.model, send: fakeSend().send, media: resolverOk().port }),
+        [foto],
+      );
+    });
+
+    const todo = lineas.join('\n');
+    expect(todo).not.toContain('data:image');
+    expect(todo).not.toContain('base64');
+    expect(todo).not.toContain('kapso.example');
+    expect(todo).not.toContain('/media/tok');
+    expect(todo).not.toContain('Que hamburguesa es esta?');
+    // Lo que SÍ debe estar: forma y desenlace.
+    expect(todo).toContain('agent_image_resolved');
+    expect(todo).toContain('transient_kapso');
   });
 });

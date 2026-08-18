@@ -18,6 +18,7 @@ import { resumeAgentConversation } from './control/resume';
 import { persistCustomerInbound } from './memory/persist-inbound';
 import { runAgentTurn } from './core/run';
 import { createOpenAiModel, OPENAI_DEFAULT_MODEL } from './openai/adapter';
+import { createKapsoMediaResolver } from '@/lib/kapso/media-resolver';
 import { LA_FIJA_MAX_OUTPUT_TOKENS, LA_FIJA_SYSTEM_PROMPT } from './business/prompt';
 import { parseTestPhones, type AgentEligibilityConfig } from './core/eligibility';
 import type { AgentChannelPort, AgentSendPort, ResumeAgentResult } from './core/types';
@@ -49,7 +50,7 @@ export function createAgentChannel(): AgentChannelPort {
         humanTakeoverPauseMinutes(getServerEnv().HUMAN_TAKEOVER_PAUSE_MINUTES),
       ),
     persistCustomerInbound: (message) => persistCustomerInbound(message, store),
-    runAgentTurn: async (message) => {
+    runAgentTurn: async (message, burst) => {
       // Una pausa por takeover VENCIDA se normaliza aquí, justo antes del turno.
       //
       // Va fuera del core a propósito: el core decide si la pausa lo retiene
@@ -68,20 +69,27 @@ export function createAgentChannel(): AgentChannelPort {
         log.warn('agent.pause_expiry_failed');
       }
 
-      return runAgentTurn(message, {
-        store,
-        runs: store,
-        model: createOpenAiModel({
-          apiKey: readAgentEnv().apiKey ?? '',
-          model: readAgentEnv().model,
-        }),
-        send: createKapsoSendPort(),
-        config: readAgentEligibility(),
-        // El prompt viene del Business Adapter: el core no sabe de La Fija.
-        systemPrompt: LA_FIJA_SYSTEM_PROMPT,
-        maxOutputTokens: LA_FIJA_MAX_OUTPUT_TOKENS,
-        actions: createAgentActions(),
-      });
+      return runAgentTurn(
+        message,
+        {
+          store,
+          runs: store,
+          model: createOpenAiModel({
+            apiKey: readAgentEnv().apiKey ?? '',
+            model: readAgentEnv().model,
+          }),
+          send: createKapsoSendPort(),
+          config: readAgentEligibility(),
+          // El prompt viene del Business Adapter: el core no sabe de La Fija.
+          systemPrompt: LA_FIJA_SYSTEM_PROMPT,
+          maxOutputTokens: LA_FIJA_MAX_OUTPUT_TOKENS,
+          actions: createAgentActions(),
+          // Vision (5C.5). Su ausencia sería el interruptor de apagado: sin
+          // resolver, el turno no mira ninguna foto y avisa de que no pudo.
+          media: createKapsoMediaResolver(),
+        },
+        burst,
+      );
     },
   };
 }

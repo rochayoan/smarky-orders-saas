@@ -1111,3 +1111,238 @@ describe('reacciones — silencio explícito', () => {
     expect(processed?.outcome).toBe('processed');
   });
 });
+
+// ── 5C.5: imágenes en el lote ───────────────────────────────────────────────
+
+/**
+ * Sobre de IMAGEN con la forma REAL capturada en Production: WAMID propio,
+ * `image.{id,url,link,sha256,mime_type}` y el bloque `kapso` con su frase
+ * compuesta. Esa frase se conserva porque es lo que no puede acabar en
+ * `content`.
+ */
+function imageEnvelope(
+  wamid = 'wamid.IMG',
+  caption: string | null = null,
+  mediaId = 'media-1',
+): Record<string, unknown> {
+  const image: Record<string, unknown> = {
+    id: mediaId,
+    url: 'https://lookaside.example/whatsapp/x',
+    link: 'https://api.kapso.example/media/tok',
+    sha256: 'c0ffee',
+    mime_type: 'image/jpeg',
+  };
+  if (caption !== null) image.caption = caption;
+
+  return envelope({
+    message: {
+      id: wamid,
+      type: 'image',
+      from: PHONE_RAW,
+      timestamp: 1_760_000_000,
+      image,
+      kapso: {
+        direction: 'inbound',
+        origin: 'business_app',
+        status: 'received',
+        has_media: true,
+        media_url: 'https://api.kapso.example/media/tok',
+        media_data: {
+          url: 'https://api.kapso.example/media/tok',
+          filename: 'foto.jpg',
+          byte_size: 70332,
+          content_type: 'image/jpeg',
+        },
+        content: `${caption ?? ''} Image attached (foto.jpg, 70332 bytes, image/jpeg) URL: https://api.kapso.example/media/tok`,
+        message_type_data: { caption: caption ?? '', has_media: true },
+      },
+    },
+  });
+}
+
+/** Canal que además guarda el BURST con el que se llamó al turno. */
+function spyChannelConBurst() {
+  const spy = spyChannel();
+  const bursts: (readonly ProvenanceMessage[] | undefined)[] = [];
+
+  const channel: AgentChannelPort = {
+    ...spy.channel,
+    async runAgentTurn(message, burst) {
+      bursts.push(burst);
+      return spy.channel.runAgentTurn!(message, burst);
+    },
+  };
+
+  return { ...spy, channel, bursts };
+}
+
+describe('lotes — imágenes (5C.5)', () => {
+  it('6 · una imagen sola es elegible y abre turno', async () => {
+    const spy = spyChannelConBurst();
+    const raw = batchBody([imageEnvelope('wamid.IMG1')]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns.map((m) => m.providerMessageId)).toEqual(['wamid.IMG1']);
+    expect(processed?.body).toMatchObject({ anchor_index: 0 });
+    const results = (processed?.body as { results: { kind: string }[] }).results;
+    expect(results.map((r) => r.kind)).toEqual(['eligible']);
+  });
+
+  it('la frase de Kapso no se persiste como texto del cliente', async () => {
+    const spy = spyChannelConBurst();
+    const raw = batchBody([imageEnvelope('wamid.IMG1')]);
+
+    await deliver(raw, { agentChannel: spy.channel });
+
+    const [imagen] = spy.persisted;
+    expect(imagen.content).toBeNull();
+    expect(imagen.contentType).toBe('image');
+    expect(imagen.metadata).toEqual({
+      channel_event: 'image',
+      media: {
+        media_id: 'media-1',
+        sha256: 'c0ffee',
+        mime_type: 'image/jpeg',
+        byte_size: 70332,
+        filename: 'foto.jpg',
+      },
+    });
+    // Ni la frase compuesta ni ninguna URL en lo que se guarda.
+    expect(JSON.stringify(imagen.metadata)).not.toContain('Image attached');
+    expect(JSON.stringify(imagen.metadata)).not.toContain('http');
+  });
+
+  it('el caption sí se persiste como content', async () => {
+    const spy = spyChannelConBurst();
+    const raw = batchBody([imageEnvelope('wamid.IMG1', 'Que hamburguesa es esta?')]);
+
+    await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.persisted[0].content).toBe('Que hamburguesa es esta?');
+  });
+
+  it('8 · [imagen, texto]: un solo turno, anclado en el texto', async () => {
+    const spy = spyChannelConBurst();
+    const raw = batchBody([
+      imageEnvelope('wamid.IMG1'),
+      envelope({ wamid: 'wamid.T1', text: 'que hamburguesa es esta?' }),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns).toHaveLength(1);
+    expect(spy.turns[0].providerMessageId).toBe('wamid.T1');
+    expect(processed?.body).toMatchObject({ anchor_index: 1 });
+    // Y el turno recibió el burst COMPLETO: la foto está en el otro elemento.
+    expect(spy.bursts[0]?.map((m) => m.providerMessageId)).toEqual(['wamid.IMG1', 'wamid.T1']);
+  });
+
+  it('9 · [texto, imagen]: un solo turno, anclado en la imagen', async () => {
+    const spy = spyChannelConBurst();
+    const raw = batchBody([
+      envelope({ wamid: 'wamid.T1', text: 'mira esto' }),
+      imageEnvelope('wamid.IMG1'),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns).toHaveLength(1);
+    expect(processed?.body).toMatchObject({ anchor_index: 1 });
+    expect(spy.bursts[0]?.map((m) => m.providerMessageId)).toEqual(['wamid.T1', 'wamid.IMG1']);
+  });
+
+  it('10 · [texto, imagen, texto]: un turno, ancla el último texto', async () => {
+    const spy = spyChannelConBurst();
+    const raw = batchBody([
+      envelope({ wamid: 'wamid.T1', text: 'hola' }),
+      imageEnvelope('wamid.IMG1'),
+      envelope({ wamid: 'wamid.T2', text: 'que es esto?' }),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns).toHaveLength(1);
+    expect(processed?.body).toMatchObject({ anchor_index: 2 });
+    expect(spy.bursts[0]?.map((m) => m.providerMessageId)).toEqual([
+      'wamid.T1',
+      'wamid.IMG1',
+      'wamid.T2',
+    ]);
+  });
+
+  it('11/12 · dos imágenes + texto: UN turno y el orden de data[] intacto', async () => {
+    const spy = spyChannelConBurst();
+    const raw = batchBody([
+      imageEnvelope('wamid.IMG1', null, 'media-1'),
+      imageEnvelope('wamid.IMG2', null, 'media-2'),
+      envelope({ wamid: 'wamid.T1', text: 'cual es cual?' }),
+    ]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    // Tres mensajes, tres filas, UN turno.
+    expect(spy.persisted.map((m) => m.providerMessageId)).toEqual([
+      'wamid.IMG1',
+      'wamid.IMG2',
+      'wamid.T1',
+    ]);
+    expect(spy.turns).toHaveLength(1);
+    expect(processed?.body).toMatchObject({ anchor_index: 2 });
+    expect(spy.bursts[0]?.map((m) => m.providerMessageId)).toEqual([
+      'wamid.IMG1',
+      'wamid.IMG2',
+      'wamid.T1',
+    ]);
+  });
+
+  it('14 · el MISMO archivo con otro WAMID son dos mensajes válidos', async () => {
+    // Las dos capturas reales compartían sha256 y byte_size. Deduplicar por
+    // hash borraría un mensaje que el cliente mandó de verdad.
+    const spy = spyChannelConBurst();
+    const raw = batchBody([
+      imageEnvelope('wamid.IMG1', null, 'media-1'),
+      imageEnvelope('wamid.IMG2', null, 'media-2'),
+    ]);
+
+    await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.persisted).toHaveLength(2);
+    const hashes = spy.persisted.map(
+      (m) => (m.metadata?.media as Record<string, unknown>).sha256,
+    );
+    expect(hashes[0]).toBe(hashes[1]);
+  });
+
+  it('13 · el mismo WAMID de imagen reentregado no duplica historial', async () => {
+    const spy = canalConHistoria(['wamid.IMG1']);
+    const raw = batchBody([imageEnvelope('wamid.IMG1')]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel }, 'idem-img');
+
+    const results = (processed?.body as { results: { agent_history: string }[] }).results;
+    expect(results[0].agent_history).toBe('duplicate');
+  });
+
+  it('una imagen suelta, SIN lote, recorre el mismo camino', async () => {
+    const spy = spyChannelConBurst();
+    const raw = JSON.stringify(imageEnvelope('wamid.IMG1'));
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns.map((m) => m.providerMessageId)).toEqual(['wamid.IMG1']);
+    expect(processed?.outcome).toBe('processed');
+  });
+
+  it('la reacción sigue sin anclar aunque ahora las imágenes sí', async () => {
+    // Guardia de 5C.4: abrir la puerta a las imágenes no puede reabrirla para
+    // los eventos de canal.
+    const spy = spyChannelConBurst();
+    const raw = batchBody([reactionEnvelope('wamid.R1')]);
+
+    const { processed } = await deliver(raw, { agentChannel: spy.channel });
+
+    expect(spy.turns).toEqual([]);
+    expect(processed?.body).toMatchObject({ anchor_index: null });
+  });
+});

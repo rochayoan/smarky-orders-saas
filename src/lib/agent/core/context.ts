@@ -1,4 +1,4 @@
-import type { AgentModelMessage } from './model';
+import type { AgentModelContentPart, AgentModelMessage } from './model';
 import type { AgentMessageActor, AgentMessageContentType, AgentMessageRole } from '@/types';
 
 /**
@@ -119,10 +119,18 @@ export function actorToModelRole(actor: AgentMessageActor): AgentMessageRole {
 export function isCustomerConversationalText(
   message: ContextMessage,
 ): message is ContextMessage & { content: string } {
+  // `image` entra desde 5C.5, y solo por su CAPTION. La diferencia con la
+  // reacción no es de grado: el caption lo TECLEÓ el cliente, mientras que la
+  // frase de una reacción la redacta Kapso. Es seguro porque la persistencia
+  // garantiza qué hay en `content` para una imagen — el caption y nada más,
+  // nunca `kapso.content`, que mezcla texto del cliente con filename y URL.
+  //
+  // Una imagen SIN caption tiene `content = NULL` y por tanto no entra: no se
+  // fabrica una frase que el cliente no escribió. Sus píxeles son otra cosa y
+  // viajan por su propio camino, solo en el turno actual (ver §9 de 5C.5).
+  const tipoAporta = message.contentType === 'text' || message.contentType === 'image';
   return (
-    message.contentType === 'text' &&
-    typeof message.content === 'string' &&
-    message.content.trim() !== ''
+    tipoAporta && typeof message.content === 'string' && message.content.trim() !== ''
   );
 }
 
@@ -159,6 +167,19 @@ export function automationEventLine(action: AutomationAction | null | undefined)
 
 export interface WorkingContextOptions {
   maxMessages?: number;
+  /**
+   * Texto del entrante actual que se va a adjuntar aparte, junto a su imagen
+   * (Fase 6D.2F.5C.5).
+   *
+   * El caption ya está persistido cuando corre el turno, así que sin esto
+   * aparecería DOS veces: una como fila del historial y otra pegada a su
+   * imagen. Se descarta la del historial —no la otra— porque la que va con la
+   * imagen es la que conserva la unidad que el cliente envió.
+   *
+   * Solo se descarta si es el ÚLTIMO mensaje proyectado del cliente y coincide
+   * exactamente: nunca se borra un mensaje anterior que dijera lo mismo.
+   */
+  dropTrailingUserText?: string | null;
 }
 
 /**
@@ -221,7 +242,19 @@ export function buildWorkingContext(
     })
     .filter((m): m is AgentModelMessage => m !== null);
 
-  return projected.slice(-max);
+  const recortado = projected.slice(-max);
+
+  // El caption que va a viajar pegado a su imagen se quita de la cola para no
+  // decirlo dos veces. Se compara contra el ÚLTIMO proyectado y solo si es del
+  // cliente: un mensaje anterior con el mismo texto es otro mensaje.
+  const cola = recortado[recortado.length - 1];
+  const duplicado =
+    options.dropTrailingUserText != null &&
+    cola !== undefined &&
+    cola.role === 'user' &&
+    cola.content === options.dropTrailingUserText;
+
+  return duplicado ? recortado.slice(0, -1) : recortado;
 }
 
 // ── Contexto de SELECCIÓN DE ACCIÓN (Fase 6D.2F.5B.1) ───────────────────────
@@ -272,6 +305,12 @@ function lastAssistantIndex(messages: readonly ContextMessage[]): number {
 }
 
 export interface SelectionContextOptions {
+  /**
+   * Partes del entrante actual cuando lleva imagen (Fase 6D.2F.5C.5). Si vienen,
+   * SUSTITUYEN al mensaje de texto final: decidir sin ver la foto ante "¿qué
+   * hamburguesa es esta?" sería elegir capacidad a ciegas.
+   */
+  inboundParts?: string | readonly AgentModelContentPart[];
   /**
    * Texto REAL del entrante que abre el turno. OBLIGATORIO: la decisión es
    * sobre ESTE mensaje, y no puede depender de que la ventana de historial haya
@@ -388,6 +427,20 @@ export function buildSelectionContext(
   // persistencia llegó tarde, el modelo estaría eligiendo sobre el mensaje
   // equivocado. Y equivocarse aquí no es un matiz de redacción: es mandar o no
   // mandar el menú.
+  // Con imagen, el entrante viaja como PARTES y sustituye al texto: la foto es
+  // parte de lo que se está decidiendo. Si el caption ya venía en el historial
+  // se retira de la cola, para no repetirlo fuera de su imagen.
+  if (options.inboundParts !== undefined) {
+    const cola = projected[projected.length - 1];
+    if (cola?.role === 'user' && cola.content === options.inboundText) projected.pop();
+    projected.push({ role: 'user', content: options.inboundParts });
+    return projected;
+  }
+
+  // Sin imagen: un entrante vacío no se inventa. Solo puede pasar con una foto
+  // sin caption, y ese caso ya se fue por la rama de arriba.
+  if (options.inboundText === '') return projected;
+
   const ultimo = projected[projected.length - 1];
   if (ultimo?.role !== 'user' || ultimo.content !== options.inboundText) {
     projected.push({ role: 'user', content: options.inboundText });

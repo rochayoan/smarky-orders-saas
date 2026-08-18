@@ -8,7 +8,14 @@ import {
 } from './context';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
 import { isPauseActive } from '@/lib/agent/control/pause-gate';
-import type { AgentModel, AgentModelInput, AgentModelResult } from './model';
+import type {
+  AgentModel,
+  AgentModelContentPart,
+  AgentModelInput,
+  AgentModelMessage,
+  AgentModelResult,
+} from './model';
+import { createTurnMediaBudget, type MediaResolverPort, type TurnMediaLimits } from './media';
 import {
   executeToolCall,
   findAgentTool,
@@ -88,7 +95,155 @@ export interface AgentTurnDeps {
    * las herramientas. Es el interruptor de apagado, y sigue siendo el único.
    */
   actions?: readonly AgentTool[];
+  /**
+   * Resolutor de imágenes (Fase 6D.2F.5C.5). Ausente = el turno no mira
+   * ninguna foto y se comporta como antes: es el interruptor de apagado de
+   * Vision, y su ausencia NO es un error.
+   */
+  media?: MediaResolverPort;
+  /**
+   * Presupuesto multimodal del turno. Ausente = `DEFAULT_TURN_MEDIA_LIMITS`.
+   * Se inyecta para poder PROBAR el agotamiento sin esperar de verdad; en
+   * Production nadie lo pasa.
+   */
+  mediaLimits?: TurnMediaLimits;
   now?: () => string;
+}
+
+/**
+ * El BURST: los entrantes del cliente que llegaron en ESTA entrega, en el orden
+ * original de `data[]`.
+ *
+ * Existe porque un turno multimodal no se explica solo con su ancla. En
+ * `[foto, "qué hamburguesa es esta?"]` el ancla es el texto, pero lo que hay que
+ * mirar está en el otro elemento. El historial no sirve para eso: guarda el
+ * caption, no los píxeles.
+ *
+ * Ausente = burst de uno, el propio ancla. Así el camino individual no cambia.
+ */
+export type AgentTurnBurst = readonly ProvenanceMessage[];
+
+/**
+ * Resuelve las imágenes del burst en su ORDEN ORIGINAL, dentro del presupuesto
+ * del turno.
+ *
+ * Todo lo que puede salir mal sale hacia el mismo sitio: ninguna parte visual y
+ * un contador de fallos. Nunca hacia una descripción inventada, y nunca hacia
+ * una excepción que tumbe un turno que aún puede responder por el caption.
+ *
+ * ── El presupuesto se consulta ANTES de cada descarga ───────────────────────
+ *
+ * Cupo de imágenes, bytes totales y tiempo del conjunto (ver `TurnMediaLimits`).
+ * Lo que no cabe NO se descarga: se cuenta como fallo, con su motivo, y el turno
+ * se entera de que hubo fotos que no miró. Las que sí caben son las PRIMERAS del
+ * burst, en su posición original — el orden se conserva porque el recorrido es
+ * de principio a fin y nunca se reordena nada.
+ *
+ * ── Secuencial, y por qué basta ─────────────────────────────────────────────
+ *
+ * Con un cupo de 3 y un techo de tiempo para el conjunto, el peor caso de reloj
+ * es el presupuesto entero —12 s— y no `3 × 8 s`: cada descarga recibe lo que
+ * QUEDA, no el techo individual. Añadir concurrencia acotada solo mejoraría la
+ * latencia del caso de varias fotos a la vez, que es el raro, a cambio de un
+ * planificador que hay que mantener. Lo que había que impedir era que N imágenes
+ * multiplicaran el timeout, y eso lo impide el presupuesto, no la concurrencia.
+ *
+ * Los logs no llevan URL, ni bytes de la imagen, ni base64, ni el caption: solo
+ * forma y desenlace. Una URL de media es una credencial de acceso a la foto de
+ * alguien, y un log es exactamente donde no debe quedarse.
+ */
+async function resolveBurstImages(
+  burst: AgentTurnBurst,
+  deps: AgentTurnDeps,
+  runId: string,
+  nowMs: () => number,
+): Promise<{ parts: AgentModelContentPart[]; failures: number }> {
+  const parts: AgentModelContentPart[] = [];
+  let requested = 0;
+  let failures = 0;
+
+  const budget = createTurnMediaBudget({ limits: deps.mediaLimits, now: nowMs });
+
+  /** Un fallo, contado y registrado. Nunca lleva más que el motivo. */
+  const fallo = (error: string, durationMs?: number): void => {
+    failures += 1;
+    log.warn('agent_image_resolved', {
+      runId,
+      ok: false,
+      error,
+      ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
+    });
+  };
+
+  for (const [index, mensaje] of burst.entries()) {
+    const adjunto = mensaje.image;
+    if (!adjunto) continue;
+    requested += 1;
+
+    log.info('agent_image_received', {
+      runId,
+      mime_type: adjunto.facts.mimeType,
+      byte_size: adjunto.facts.byteSize,
+      has_caption: adjunto.caption !== null,
+      batch_index: index,
+    });
+
+    // Sin resolver cableado no hay Vision: se cuenta como fallo para que el
+    // modelo sepa que hubo una foto que no miró, en vez de ignorarla en silencio.
+    if (!deps.media) {
+      fallo('not_configured');
+      continue;
+    }
+
+    // ── LA PUERTA DEL PRESUPUESTO ─────────────────────────────────────────────
+    const sitio = budget.admit(adjunto.facts.byteSize);
+    if (!sitio.ok) {
+      fallo(sitio.error);
+      continue;
+    }
+
+    const empezado = nowMs();
+    const resuelto = await deps.media.resolveImage(adjunto, mensaje.providerPhoneNumberId, {
+      timeoutMs: sitio.timeoutMs,
+    });
+    const duracion = nowMs() - empezado;
+
+    if (!resuelto.ok) {
+      fallo(resuelto.error, duracion);
+      continue;
+    }
+
+    // Los bytes REALES, contra el total del turno. Un servidor que mintiera con
+    // `content-length` no puede colar la foto por la puerta de atrás.
+    const contabilizado = budget.account(resuelto.byteSize);
+    if (!contabilizado.ok) {
+      fallo(contabilizado.error, duracion);
+      continue;
+    }
+
+    log.info('agent_image_resolved', {
+      runId,
+      ok: true,
+      source: resuelto.source,
+      duration_ms: duracion,
+      byte_size: resuelto.byteSize,
+      mime_type: resuelto.mimeType,
+    });
+    parts.push({ type: 'input_image', image_url: resuelto.dataUrl, detail: 'auto' });
+  }
+
+  if (requested > 0) {
+    log.info('agent_multimodal_request', {
+      runId,
+      image_count_requested: requested,
+      image_count_resolved: parts.length,
+      image_count_unavailable: failures,
+      total_image_bytes: budget.totalBytes(),
+      detail: 'auto',
+    });
+  }
+
+  return { parts, failures };
 }
 
 /**
@@ -163,19 +318,45 @@ export function classifySendFailure(
  * Nota: `location` e `interactive` ni siquiera llegan hasta aquí, porque el
  * pipeline determinístico los atiende antes. El gate cubre el resto.
  */
-export function isAgentEligibleContent(
-  message: ProvenanceMessage,
-): message is ProvenanceMessage & { content: string } {
-  return (
-    message.contentType === 'text' && message.content !== null && message.content.trim() !== ''
-  );
+export function isAgentEligibleContent(message: ProvenanceMessage): boolean {
+  // Texto: hace falta que diga algo.
+  if (message.contentType === 'text') {
+    return message.content !== null && message.content.trim() !== '';
+  }
+  // Imagen (5C.5): elegible SIEMPRE, con caption o sin él. Una foto sola es un
+  // mensaje completo del cliente —"mirá esto"— y desde esta fase el modelo
+  // puede verla. Que no traiga texto no la vacía de contenido; ese era
+  // justamente el supuesto que la dejaba fuera.
+  if (message.contentType === 'image') return true;
+  return false;
 }
+
+/** El texto que el cliente escribió en este mensaje, o cadena vacía. */
+export function inboundTextOf(message: ProvenanceMessage): string {
+  return message.content ?? '';
+}
+
+/**
+ * Lo que el modelo lee cuando hubo una foto que no se pudo mirar.
+ *
+ * Es un HECHO del canal, con rol `system`: no es una frase puesta en boca del
+ * cliente ni del asistente. Va a las DOS rondas —decidir y redactar— porque las
+ * dos se equivocarían igual sin saberlo: una eligiendo capacidad como si el
+ * mensaje fuera solo texto, y la otra describiendo de memoria.
+ */
+export const MEDIA_FAILURE_NOTICE =
+  'Evento del canal: el cliente envió una imagen que no se pudo procesar. ' +
+  'No afirmes nada sobre su contenido visual.';
 
 export async function runAgentTurn(
   message: ProvenanceMessage,
   deps: AgentTurnDeps,
+  burst?: AgentTurnBurst,
 ): Promise<AgentTurnResult> {
   const now = deps.now ?? (() => new Date().toISOString());
+  // El MISMO reloj del run, en milisegundos. El presupuesto multimodal no
+  // merece un segundo reloj: es el tiempo de este turno, no otro tiempo.
+  const nowMs = (): number => new Date(now()).getTime();
 
   // 1. Elegibilidad. Antes de la base: un mensaje no elegible no deja rastro.
   const eligibility = evaluateAgentEligibility(message.customerPhone, deps.config);
@@ -249,10 +430,42 @@ export async function runAgentTurn(
     contextWindowStart(now()),
     CONTEXT_MAX_MESSAGES,
   );
+  // ── 6b. LA PARTE VISUAL DEL BURST (Fase 6D.2F.5C.5) ───────────────────────
+  //
+  // Se resuelven las imágenes de ESTA entrega, en su orden original. Si el
+  // resolver falla, `imageParts` queda vacío y el turno sigue: fail closed
+  // significa no ver la foto, nunca fingir que se vio (§10).
+  const inboundText = inboundTextOf(message);
+  const { parts: imageParts, failures: imageFailures } = await resolveBurstImages(
+    burst ?? [message],
+    deps,
+    runId,
+    nowMs,
+  );
+
+  // Un mensaje del cliente con foto y caption es UNA sola cosa, y así viaja:
+  // un `user` con sus partes. No se parte en dos turnos ni en dos mensajes.
+  const inboundParts: AgentModelContentPart[] = [...imageParts];
+  if (imageParts.length > 0 && inboundText !== '') {
+    inboundParts.push({ type: 'input_text', text: inboundText });
+  }
+  const inboundMultimodal: AgentModelMessage | null =
+    inboundParts.length > 0 ? { role: 'user', content: inboundParts } : null;
+
   const messages: AgentModelInput[] = [
     { role: 'system', content: deps.systemPrompt },
-    ...buildWorkingContext(history),
+    // El caption ya está persistido; si va a viajar pegado a su imagen, se
+    // quita de la cola del historial para no decirlo dos veces.
+    ...buildWorkingContext(history, {
+      dropTrailingUserText: inboundMultimodal !== null && inboundText !== '' ? inboundText : null,
+    }),
+    ...(inboundMultimodal ? [inboundMultimodal] : []),
   ];
+
+  // Aviso de que hubo foto y no se pudo mirar. Ver `MEDIA_FAILURE_NOTICE`.
+  if (imageFailures > 0) {
+    messages.push({ role: 'system', content: MEDIA_FAILURE_NOTICE });
+  }
 
   const actions = deps.actions ?? [];
   let toolRounds = 0;
@@ -429,7 +642,19 @@ export async function runAgentTurn(
         // Vista distinta del MISMO historial. Sin la prosa de los salientes:
         // decidir no necesita saber cómo se redactó antes, y esa prosa es
         // precisamente lo único que se puede imitar.
-        ...buildSelectionContext(history, { inboundText: message.content }),
+        ...buildSelectionContext(history, {
+          inboundText,
+          // La ronda de DECIDIR también ve la foto: sin ella, "¿qué hamburguesa
+          // es esta?" no tiene referente y elegir capacidad sería adivinar.
+          inboundParts: inboundMultimodal?.content,
+        }),
+        // Y si NO se pudo mirar, decidir tiene que saberlo tanto como redactar:
+        // sin esto, la ronda de decisión trataría un mensaje con foto como si
+        // fuera solo texto y elegiría capacidad sobre un mensaje que no es el
+        // que llegó.
+        ...(imageFailures > 0
+          ? [{ role: 'system' as const, content: MEDIA_FAILURE_NOTICE }]
+          : []),
       ],
       {
         maxOutputTokens: deps.maxOutputTokens,
@@ -490,7 +715,9 @@ export async function runAgentTurn(
         // El entrante REAL del turno. El paso 2b ya garantizó que es texto no
         // vacío. Va aquí, y no como argumento de la acción, para que ninguna
         // decisión de política pueda salir de lo que el modelo escriba.
-        inboundText: message.content,
+        // Con una foto sin caption esto es cadena vacía, y debe serlo: no se
+        // fabrica texto del cliente para que una herramienta tenga qué leer.
+        inboundText,
       });
       userVisibleEffectConfirmed = executed.userVisibleEffectConfirmed;
       // Observabilidad saneada: NOMBRE de la acción y si se ejecutó. Nunca los

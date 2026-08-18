@@ -590,9 +590,10 @@ async function persistInbound(
 async function runAgentTurnSafely(
   channel: AgentChannelPort,
   message: ProvenanceMessage,
+  burst: readonly ProvenanceMessage[],
 ): Promise<string> {
   try {
-    const turn = await channel.runAgentTurn!(message);
+    const turn = await channel.runAgentTurn!(message, burst);
     return turn.result === 'skipped' ? `skipped:${turn.reason}` : turn.result;
   } catch (error) {
     log.error('agent_turn_failed', {
@@ -1167,7 +1168,15 @@ async function runBusiness(
     const anchor = pickTurnAnchor(results);
     let turn: string | null = null;
     if (anchor?.message && params.agentChannel?.runAgentTurn) {
-      turn = await runAgentTurnSafely(params.agentChannel, anchor.message);
+      // El BURST entero, en el orden de `data[]` (5C.5). El ancla decide DE QUÉ
+      // mensaje es el turno —y con ello la idempotencia—, pero lo que el modelo
+      // tiene que mirar puede estar en otro elemento: en `[foto, "¿qué
+      // hamburguesa es esta?"]` el ancla es el texto y la imagen es el otro.
+      // Solo entrantes reales del cliente; lo determinístico ya se atendió.
+      const burst = results
+        .filter((r) => r.message !== null)
+        .map((r) => r.message!) as readonly ProvenanceMessage[];
+      turn = await runAgentTurnSafely(params.agentChannel, anchor.message, burst);
     }
 
     if (normalized.batched) {

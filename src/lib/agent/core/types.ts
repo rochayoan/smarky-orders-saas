@@ -356,7 +356,16 @@ export interface AgentChannelPort {
    *
    * Solo se invoca cuando los flujos determinísticos YA declinaron el mensaje.
    */
-  runAgentTurn?(message: ProvenanceMessage): Promise<AgentTurnResult>;
+  /**
+   * `burst` son los entrantes de ESTA entrega en su orden original (5C.5).
+   * Opcional: sin él, el turno solo conoce su ancla — que es exactamente el
+   * comportamiento anterior. Se necesita porque los píxeles de una foto no
+   * están en el historial, solo su caption.
+   */
+  runAgentTurn?(
+    message: ProvenanceMessage,
+    burst?: readonly ProvenanceMessage[],
+  ): Promise<AgentTurnResult>;
 }
 
 /** Desenlace saneado de un turno: sin teléfono, sin texto, sin prompt. */

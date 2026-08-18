@@ -1,6 +1,7 @@
 import { normalizePhone } from '@/lib/phone';
 import { parseKapsoTimestamp } from '@/lib/kapso/message-history';
 import { isReactionMessage, reactionMetadata } from './reaction';
+import { isImageMessage, imageMetadata, parseImage, type ImageAttachment } from './image';
 
 /**
  * Clasificación de PROCEDENCIA de un evento de Kapso — módulo PURO (Fase 6D.2F.2B).
@@ -88,6 +89,16 @@ export interface ProvenanceMessage {
   content: string | null;
   contentType: ProvenanceContentType;
   metadata: Record<string, unknown> | null;
+  /**
+   * Adjunto de imagen del evento ACTUAL (Fase 6D.2F.5C.5), con sus referencias
+   * TRANSITORIAS de acceso.
+   *
+   * Viaja aparte de `metadata` a propósito: `metadata` es lo que se escribe en
+   * la base, y aquí dentro hay URLs con acceso al contenido del cliente que no
+   * pueden persistirse. Vive solo mientras se procesa esta entrega, que es
+   * exactamente el tiempo durante el que esas URLs sirven.
+   */
+  image?: ImageAttachment | null;
 }
 
 export type KapsoProvenance =
@@ -213,7 +224,18 @@ function buildMessage(
   // tecleado. La reacción se guarda entera, pero por `metadata`, que es donde
   // vive lo que pasó en el canal.
   const esReaccion = isReactionMessage(message);
-  const content = esReaccion ? null : extractContent(message, declaredType);
+  const esImagen = isImageMessage(message);
+
+  // La imagen usa su propio extractor de caption (5C.5): `extractContent` solo
+  // mira `image.caption`, y el contrato real trae además un respaldo
+  // estructural en `kapso.message_type_data.caption`. Lo que NUNCA se toca es
+  // `kapso.content`, que mezcla el caption del cliente con filename, tamaño y
+  // una URL de acceso a su foto.
+  const content = esReaccion
+    ? null
+    : esImagen
+      ? (parseImage(message)?.caption ?? null)
+      : extractContent(message, declaredType);
 
   // El CHECK `agent_messages_content_coherence` de 0014 exige texto real cuando
   // `content_type='text'`. Un `type:'text'` sin body utilizable no puede, por
@@ -238,7 +260,14 @@ function buildMessage(
     status: str(kapso?.status),
     content,
     contentType,
-    metadata: esReaccion ? reactionMetadata(message) : extractMetadata(message, contentType),
+    metadata: esReaccion
+      ? reactionMetadata(message)
+      : esImagen
+        ? imageMetadata(message)
+        : extractMetadata(message, contentType),
+    // Solo en entrantes con imagen. Las URLs de `transient` no se persisten:
+    // `imageMetadata` decide qué se guarda, y ahí no entra ninguna.
+    image: esImagen && inbound ? parseImage(message) : null,
   };
 }
 

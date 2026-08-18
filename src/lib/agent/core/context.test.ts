@@ -13,6 +13,12 @@ import {
   type ContextMessage,
 } from './context';
 
+/** Texto de un mensaje del modelo. Desde 5C.5 `content` puede ser partes. */
+function texto(content: unknown): string {
+  return typeof content === 'string' ? content : '';
+}
+
+
 /** El copy REAL del CTA, tal como se persiste en `agent_messages`. */
 const CTA_LITERAL = '🍔 Mira nuestro menú, elige tus productos y arma tu pedido.';
 
@@ -270,7 +276,7 @@ describe('context — automation: el hecho sí, el copy no', () => {
       'no lo envíes',
       'no repitas',
     ]) {
-      expect(evento.content.toLowerCase(), instruccion).not.toContain(instruccion);
+      expect(texto(evento.content).toLowerCase(), instruccion).not.toContain(instruccion);
     }
     // Ni una negación suelta: el evento no le dice al modelo qué no hacer.
     expect(evento.content).not.toMatch(/no/i);
@@ -432,7 +438,7 @@ describe('context — la decisión no ve la prosa que se puede imitar', () => {
       { inboundText: AHORA },
     );
 
-    expect(contexto.some((m) => m.content.includes('Te paso el menú'))).toBe(false);
+    expect(contexto.some((m) => texto(m.content).includes('Te paso el menú'))).toBe(false);
     expect(contexto).toContainEqual({
       role: 'system',
       content: 'Evento del canal: el asistente respondió al cliente.',
@@ -454,7 +460,7 @@ describe('context — la decisión no ve la prosa que se puede imitar', () => {
       { inboundText: AHORA },
     );
 
-    expect(contexto.some((m) => m.content.includes('Mira nuestro menú'))).toBe(false);
+    expect(contexto.some((m) => texto(m.content).includes('Mira nuestro menú'))).toBe(false);
     expect(contexto).toContainEqual({
       role: 'system',
       content: 'Evento del canal: el sistema envió un menú interactivo al cliente.',
@@ -489,7 +495,7 @@ describe('context — la decisión no ve la prosa que se puede imitar', () => {
       { inboundText: AHORA },
     );
 
-    expect(contexto.some((m) => m.content.includes('esperá'))).toBe(false);
+    expect(contexto.some((m) => texto(m.content).includes('esperá'))).toBe(false);
     expect(contexto).toContainEqual({
       role: 'system',
       content: 'Evento del canal: una persona del equipo respondió al cliente.',
@@ -867,5 +873,118 @@ describe('contexto — un tipo no textual no habla por el cliente', () => {
     expect(buildSelectionContext(historia, { inboundText: 'y bebidas?' })).toEqual([
       { role: 'user', content: 'y bebidas?' },
     ]);
+  });
+});
+
+// ── 5C.5: el caption sí es del cliente; los píxeles van por otro camino ─────
+
+describe('contexto — imágenes', () => {
+  it('15 · el caption histórico de una imagen SÍ entra como texto del cliente', () => {
+    // La diferencia con la reacción no es de grado: el caption lo TECLEÓ el
+    // cliente; la frase de una reacción la redacta Kapso.
+    const historia = [
+      msg({ actor: 'customer', content: 'Que hamburguesa es esta?', contentType: 'image' }),
+      msg({ actor: 'customer', content: 'gracias', contentType: 'text' }),
+    ];
+
+    expect(buildWorkingContext(historia)).toEqual([
+      { role: 'user', content: 'Que hamburguesa es esta?' },
+      { role: 'user', content: 'gracias' },
+    ]);
+  });
+
+  it('16 · una imagen SIN caption no aporta texto histórico', () => {
+    const historia = [
+      msg({ actor: 'customer', content: null, contentType: 'image' }),
+      msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
+    ];
+
+    expect(buildWorkingContext(historia)).toEqual([{ role: 'user', content: 'hola' }]);
+  });
+
+  it('17 · el contexto de selección se comporta igual', () => {
+    const historia = [
+      msg({ actor: 'customer', content: 'Que hamburguesa es esta?', contentType: 'image' }),
+      msg({ actor: 'customer', content: null, contentType: 'image' }),
+    ];
+
+    const contexto = buildSelectionContext(historia, { inboundText: 'y de tomar?' });
+
+    expect(contexto).toEqual([
+      { role: 'user', content: 'Que hamburguesa es esta?' },
+      { role: 'user', content: 'y de tomar?' },
+    ]);
+  });
+
+  it('18 · las reacciones históricas siguen excluidas', () => {
+    // 5C.5 abre la puerta a `image`, no a `unknown`. La protección de 5C.4 no
+    // se toca.
+    const historia = [
+      msg({ actor: 'customer', content: 'Reacted with ❤️ to message wamid.X', contentType: 'unknown' }),
+      msg({ actor: 'customer', content: 'Que hamburguesa es esta?', contentType: 'image' }),
+    ];
+
+    const redaccion = buildWorkingContext(historia);
+    const seleccion = buildSelectionContext(historia, { inboundText: 'hola' });
+
+    for (const contexto of [redaccion, seleccion]) {
+      expect(JSON.stringify(contexto)).not.toContain('Reacted with');
+    }
+  });
+
+  it('el caption que va pegado a su imagen no se dice dos veces', () => {
+    // El caption ya está persistido cuando corre el turno. Si además viaja con
+    // la imagen, la fila del historial sobra.
+    const historia = [
+      msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
+      msg({ actor: 'customer', content: 'Que hamburguesa es esta?', contentType: 'image' }),
+    ];
+
+    expect(buildWorkingContext(historia, { dropTrailingUserText: 'Que hamburguesa es esta?' })).toEqual([
+      { role: 'user', content: 'hola' },
+    ]);
+  });
+
+  it('solo se descarta la cola, nunca un mensaje anterior que dijera lo mismo', () => {
+    const historia = [
+      msg({ actor: 'customer', content: 'esta', contentType: 'text' }),
+      msg({ actor: 'customer', content: 'otra cosa', contentType: 'text' }),
+    ];
+
+    expect(buildWorkingContext(historia, { dropTrailingUserText: 'esta' })).toEqual([
+      { role: 'user', content: 'esta' },
+      { role: 'user', content: 'otra cosa' },
+    ]);
+  });
+
+  it('26 · con imagen, el entrante de la ronda de decisión viaja como partes', () => {
+    const partes = [
+      { type: 'input_image' as const, image_url: 'data:image/jpeg;base64,AAAA' },
+      { type: 'input_text' as const, text: 'Que hamburguesa es esta?' },
+    ];
+    const historia = [
+      msg({ actor: 'customer', content: 'Que hamburguesa es esta?', contentType: 'image' }),
+    ];
+
+    const contexto = buildSelectionContext(historia, {
+      inboundText: 'Que hamburguesa es esta?',
+      inboundParts: partes,
+    });
+
+    // Una sola entrada del cliente, con imagen y texto juntos: no dos.
+    expect(contexto).toEqual([{ role: 'user', content: partes }]);
+  });
+
+  it('27 · una imagen sin caption no fabrica texto de usuario', () => {
+    const partes = [{ type: 'input_image' as const, image_url: 'data:image/jpeg;base64,AAAA' }];
+
+    const contexto = buildSelectionContext([], { inboundText: '', inboundParts: partes });
+
+    expect(contexto).toEqual([{ role: 'user', content: partes }]);
+    expect(JSON.stringify(contexto)).not.toContain('input_text');
+  });
+
+  it('sin imagen y sin texto no se inventa un entrante vacío', () => {
+    expect(buildSelectionContext([], { inboundText: '' })).toEqual([]);
   });
 });

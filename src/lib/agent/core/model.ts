@@ -13,9 +13,29 @@
 /** Rol tal como lo entiende el modelo. Coincide con `agent_messages.role`. */
 export type AgentModelRole = 'system' | 'user' | 'assistant';
 
+/**
+ * Partes de un mensaje MULTIMODAL (Fase 6D.2F.5C.5).
+ *
+ * Los nombres son los de la Responses API —`input_text`, `input_image`,
+ * `image_url`— por la misma razón que `function_call` lo es más abajo: el
+ * adaptador envía los items TAL CUAL, sin traducir. Inventar aquí un vocabulario
+ * propio obligaría a mantener un mapeo que solo tiene un destino posible.
+ *
+ * `image_url` admite un data URL. En la práctica siempre lo es: el resolver
+ * descarga la imagen para no entregarle a OpenAI una credencial de acceso al
+ * contenido del cliente. Ver `core/media.ts`.
+ */
+export type AgentModelContentPart =
+  | { type: 'input_text'; text: string }
+  | { type: 'input_image'; image_url: string; detail?: 'auto' | 'low' | 'high' };
+
 export interface AgentModelMessage {
   role: AgentModelRole;
-  content: string;
+  /**
+   * Texto plano, o partes. Un mensaje con imagen y caption es UN mensaje con
+   * dos partes — nunca dos mensajes: el cliente mandó una sola cosa.
+   */
+  content: string | readonly AgentModelContentPart[];
 }
 
 /**
