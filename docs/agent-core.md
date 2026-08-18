@@ -13,7 +13,8 @@ exactamente como antes de la Fase 6D.2F.3.
 | Variable | Efecto | Valor en producción hoy |
 |---|---|---|
 | `AI_ENABLED` | Interruptor general. **Solo la cadena exacta `true` enciende el agente.** Ausente, vacía, `TRUE`, `1` o cualquier otra cosa lo dejan apagado. | `true` (solo para `AI_TEST_PHONE`) |
-| `AI_TEST_PHONE` | Único teléfono atendido, por **coincidencia exacta** de dígitos normalizados. Sin prefijos, listas ni comodines. | `59162139119` |
+| `AI_TEST_PHONES` | Teléfonos atendidos, separados por coma, por **coincidencia exacta** de dígitos normalizados. Sin prefijos ni comodines. Se recortan espacios y se ignoran entradas vacías. | `59162139119,59172654203` |
+| `AI_TEST_PHONE` | Forma anterior: un solo teléfono. **Respaldo** — solo se usa si `AI_TEST_PHONES` no está definida. | `59162139119` |
 | `OPENAI_API_KEY` | Credencial del modelo. Sin ella, el agente queda apagado (`not_configured`) y **no se hace ninguna llamada externa**. | configurada |
 | `OPENAI_MODEL` | Modelo a usar. Por defecto `gpt-4o-mini`. | `gpt-4.1-mini` |
 | `HUMAN_TAKEOVER_PAUSE_MINUTES` | Minutos que dura la pausa por takeover humano. Rango **1..1440**; ausente o inválida ⇒ **30**. No lanza nunca. | sin definir (⇒ 30) |
@@ -425,8 +426,8 @@ Ninguna combinación parcial amplía el alcance:
 | `AI_ENABLED` ausente | `disabled` — sin modelo, sin run |
 | `AI_ENABLED=false` | `disabled` |
 | `AI_ENABLED=true`, sin `OPENAI_API_KEY` | `not_configured` — sin llamada externa |
-| `AI_ENABLED=true`, sin `AI_TEST_PHONE` | `phone_not_allowed` — no se atiende a nadie |
-| `AI_ENABLED=true`, teléfono distinto | `phone_not_allowed` |
+| `AI_ENABLED=true`, sin `AI_TEST_PHONES` ni `AI_TEST_PHONE` | `phone_not_allowed` — no se atiende a nadie |
+| `AI_ENABLED=true`, teléfono fuera de la lista | `phone_not_allowed` |
 
 Un `no` **no crea `agent_runs`**: la tabla mide ejecuciones del agente, y
 anotar cada mensaje de cada cliente mientras el despliegue está limitado a un

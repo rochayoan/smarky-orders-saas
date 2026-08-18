@@ -351,7 +351,7 @@ function deps(over: Partial<AgentTurnDeps> = {}): AgentTurnDeps {
     runs: store,
     model: fakeModel({ ok: true, text: 'si, estamos abiertos', model: 'gpt-fake' }).model,
     send: fakeSend().send,
-    config: { enabled: true, testPhone: PHONE, hasApiKey: true },
+    config: { enabled: true, testPhones: [PHONE], hasApiKey: true },
     systemPrompt: 'eres el asistente de La Fija',
     now: () => '2026-08-15T12:00:05.000Z',
     ...over,
@@ -372,7 +372,7 @@ describe('run — nada llega a OpenAI si no debe', () => {
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, config: { enabled: false, testPhone: PHONE, hasApiKey: true } }),
+      deps({ model: model.model, send: send.send, config: { enabled: false, testPhones: [PHONE], hasApiKey: true } }),
     );
 
     expect(result).toEqual({ result: 'skipped', reason: 'disabled' });
@@ -405,7 +405,7 @@ describe('run — nada llega a OpenAI si no debe', () => {
     store.seedConversation();
     const result = await runAgentTurn(
       inbound(),
-      deps({ config: { enabled: true, testPhone: PHONE, hasApiKey: false } }),
+      deps({ config: { enabled: true, testPhones: [PHONE], hasApiKey: false } }),
     );
 
     expect(result).toEqual({ result: 'skipped', reason: 'not_configured' });

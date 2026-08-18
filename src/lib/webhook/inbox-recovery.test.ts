@@ -327,7 +327,7 @@ function realChannel(backend: FakeAgentBackend, model: AgentModel): AgentChannel
         runs: backend,
         model,
         send: NEVER_SEND,
-        config: { enabled: true, testPhone: PHONE_DIGITS, hasApiKey: true },
+        config: { enabled: true, testPhones: [PHONE_DIGITS], hasApiKey: true },
         systemPrompt: 'Sos el asistente de La Fija.',
         actions: [createSendMenuTool(backend.menuPort()), createAnswerDirectlyAction()],
       }),

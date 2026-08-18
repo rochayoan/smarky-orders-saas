@@ -58,9 +58,15 @@ const serverEnvSchema = z.object({
    *
    * AI_ENABLED es el interruptor general; solo la cadena 'true' lo enciende
    * (cualquier otro valor, incluido vacío, deja el agente apagado).
-   * AI_TEST_PHONE limita el despliegue a UN teléfono por coincidencia exacta.
+   *
+   * AI_TEST_PHONES limita el despliegue a una LISTA de teléfonos separados por
+   * coma, por coincidencia exacta de dígitos. AI_TEST_PHONE es la forma
+   * anterior —un solo número— y se conserva como respaldo: si AI_TEST_PHONES no
+   * está definida (o está vacía, que aquí es lo mismo), se usa aquella. Ninguna
+   * de las dos habilita a nadie por omisión.
    */
   AI_ENABLED: optionalString,
+  AI_TEST_PHONES: optionalString,
   AI_TEST_PHONE: optionalString,
   /**
    * Minutos que dura la pausa por takeover humano (Fase 6D.2F.5C.1).
