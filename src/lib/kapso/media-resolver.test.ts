@@ -367,3 +367,130 @@ describe('media-resolver — topes y desenlaces', () => {
     expect(guion.fn).not.toHaveBeenCalled();
   });
 });
+
+// == El redirect REAL de Kapso a R2 (primer smoke de Vision, 18-08-2026) =====
+
+/**
+ * Lo que de verdad pasa en Production: `app.kapso.ai` responde 302 hacia su
+ * bucket de Cloudflare R2, y es ese host el que sirve los bytes.
+ *
+ * El primer smoke real fallo aqui con `blocked_url` porque el R2 no estaba en la
+ * lista blanca. Estos tests fijan el flujo corregido y, sobre todo, fijan que
+ * arreglarlo NO abrio R2 en general.
+ */
+const R2_OBSERVADO =
+  'https://kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com';
+
+describe('media-resolver — redirect de Kapso a su R2', () => {
+  it('app.kapso.ai -> R2 observado: se sigue y entrega la imagen', async () => {
+    const guion = fetchGuion(
+      respuesta({
+        status: 302,
+        headers: { location: R2_OBSERVADO + '/whatsapp/obj.jpg?X-Amz-Signature=abc' },
+      }),
+      IMAGEN_OK,
+    );
+    stubFetch(guion);
+
+    const res = await createKapsoMediaResolver().resolveImage(soloKapso(), null);
+
+    expect(res).toMatchObject({ ok: true, source: 'transient_kapso', mimeType: 'image/jpeg' });
+    expect(guion.fn).toHaveBeenCalledTimes(2);
+    expect(guion.llamadas[1].url).toContain('r2.cloudflarestorage.com');
+  });
+
+  it('la X-API-Key NO viaja al R2: es Cloudflare, no Kapso', async () => {
+    // Con `redirect: 'follow'` nuestra credencial habria salido hacia R2 sin que
+    // nadie lo decidiera. Por eso los saltos se siguen a mano.
+    const guion = fetchGuion(
+      respuesta({ status: 302, headers: { location: R2_OBSERVADO + '/obj.jpg' } }),
+      IMAGEN_OK,
+    );
+    stubFetch(guion);
+
+    await createKapsoMediaResolver().resolveImage(soloKapso(), null);
+
+    expect(guion.llamadas[0].headers['X-API-Key']).toBe(API_KEY);
+    expect(guion.llamadas[1].headers['X-API-Key']).toBeUndefined();
+    // Y ninguna otra cabecera nuestra se cuela en el segundo salto.
+    expect(Object.keys(guion.llamadas[1].headers)).toEqual([]);
+  });
+
+  it('un redirect a OTRO bucket de R2 sigue bloqueado', async () => {
+    // Arreglar el caso real no puede convertirse en "cualquier cuenta de R2".
+    const ajenos = [
+      'https://otro-bucket.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com/x.jpg',
+      'https://kapso-ai-prod.0000000000000000000000000000000.r2.cloudflarestorage.com/x.jpg',
+      'https://evil.r2.cloudflarestorage.com/x.jpg',
+    ];
+
+    for (const destino of ajenos) {
+      const guion = fetchGuion(
+        respuesta({ status: 302, headers: { location: destino } }),
+        IMAGEN_OK,
+      );
+      stubFetch(guion);
+
+      const soloUna: ImageAttachment = {
+        ...adjunto(),
+        transient: { kapsoMediaUrl: KAPSO_MEDIA_URL, link: null, metaUrl: null },
+      };
+      const res = await createKapsoMediaResolver().resolveImage(soloUna, null);
+
+      expect(res, destino).toEqual({ ok: false, error: 'blocked_url' });
+      // Y nunca se llamo al bucket ajeno.
+      expect(guion.fn.mock.calls.length, destino).toBe(1);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('un redirect del R2 hacia fuera tampoco se sigue', async () => {
+    // Tercer salto: la puerta se cruza igual, no solo en los dos primeros.
+    const guion = fetchGuion(
+      respuesta({ status: 302, headers: { location: R2_OBSERVADO + '/obj.jpg' } }),
+      respuesta({ status: 302, headers: { location: 'https://evil.example.com/x.jpg' } }),
+      IMAGEN_OK,
+    );
+    stubFetch(guion);
+
+    expect(await createKapsoMediaResolver().resolveImage(soloKapso(), null)).toEqual({
+      ok: false,
+      error: 'blocked_url',
+    });
+    expect(guion.fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('el R2 como referencia DIRECTA tambien vale', async () => {
+    // Si algun dia el payload trajera ya la URL de R2, no hay que tocar nada.
+    const guion = fetchGuion(IMAGEN_OK);
+    stubFetch(guion);
+
+    const directo: ImageAttachment = {
+      ...adjunto(),
+      transient: { kapsoMediaUrl: R2_OBSERVADO + '/obj.jpg', link: null, metaUrl: null },
+    };
+
+    expect(await createKapsoMediaResolver().resolveImage(directo, null)).toMatchObject({
+      ok: true,
+      source: 'transient_kapso',
+    });
+    expect(guion.llamadas[0].headers['X-API-Key']).toBeUndefined();
+  });
+
+  it('reproduce el FALLO original: sin el host, todo cae a unavailable', async () => {
+    // El smoke real: kapso redirige a un host no permitido -> blocked_url, y el
+    // fallback a Meta responde 4xx -> unavailable. Aqui se comprueba que ese
+    // encadenamiento sigue existiendo cuando el destino NO esta en la lista.
+    const guion = fetchGuion(
+      respuesta({ status: 302, headers: { location: 'https://desconocido.example/x.jpg' } }),
+      respuesta({ status: 404 }),
+    );
+    stubFetch(guion);
+
+    const res = await createKapsoMediaResolver().resolveImage(adjunto(), null);
+
+    expect(res).toEqual({ ok: false, error: 'unavailable' });
+    // Salto 1 a kapso (bloqueado antes del 2.o), luego el candidato de Meta.
+    expect(guion.fn).toHaveBeenCalledTimes(2);
+  });
+});

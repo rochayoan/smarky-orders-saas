@@ -14,11 +14,16 @@
  *
  * ── Lista blanca, no lista negra ────────────────────────────────────────────
  *
- * Los hosts salen ÚNICAMENTE de los payloads reales capturados el 18-08-2026:
- * `app.kapso.ai` (Kapso) y `lookaside.fbsbx.com` (lookaside de Meta). No se
- * añade ninguno por analogía ni "por si acaso". Si mañana Kapso sirve desde otro
+ * Los hosts salen ÚNICAMENTE de tráfico REAL observado el 18-08-2026 — dos
+ * payloads capturados y el primer smoke de Vision en Production. No se añade
+ * ninguno por analogía ni "por si acaso". Si mañana Kapso sirve desde otro
  * dominio, la descarga fallará como `unavailable` y el log dirá qué hostname
  * apareció — que es un fallo ruidoso y corregible, no un agujero silencioso.
+ *
+ * Así se descubrió el host de R2: el primer smoke real falló con
+ * `agent_media_url_blocked / host_not_allowed / redirect_hop=1`, y ese log dijo
+ * exactamente a dónde redirige `app.kapso.ai`. La política no se relajó para que
+ * dejara de fallar; se añadió el host que el fallo identificó.
  *
  * Coincidencia EXACTA, nunca por sufijo: `endsWith('kapso.ai')` aceptaría
  * `kapso.ai.evil.com`… y también `evil-app.kapso.ai` si alguien controlara un
@@ -32,8 +37,36 @@
  * agente HTTP propio. Se documenta en vez de insinuar que está cubierto.
  */
 
-/** Hosts observados en payloads REALES. Ninguno más. */
-export const ALLOWED_MEDIA_HOSTS: readonly string[] = ['app.kapso.ai', 'lookaside.fbsbx.com'];
+/**
+ * Almacenamiento R2 al que redirige `app.kapso.ai` (observado en el primer smoke
+ * real de Vision, 18-08-2026).
+ *
+ * Se escribe ENTERO, con el id de cuenta y el bucket, y NO como
+ * `*.r2.cloudflarestorage.com`. Ese comodín aceptaría el bucket de cualquier
+ * cliente de Cloudflare R2 del mundo: R2 sirve todas las cuentas bajo el mismo
+ * dominio, así que un patrón por sufijo ahí no acota nada — convertiría la
+ * lista blanca en «cualquiera que tenga una cuenta de R2».
+ *
+ * El precio de la exactitud es real y conocido: si Kapso cambia de bucket o de
+ * cuenta, la descarga vuelve a fallar con `agent_media_url_blocked` y el
+ * hostname nuevo en el log. Es un fallo ruidoso de una línea de arreglo, y se
+ * prefiere a un agujero silencioso.
+ */
+const KAPSO_R2_HOST =
+  'kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com';
+
+/**
+ * Hosts observados en tráfico REAL. Ninguno más, y ninguno por analogía.
+ *
+ *   app.kapso.ai          la URL que viene en el payload (`kapso.media_url`)
+ *   KAPSO_R2_HOST         a donde REDIRIGE la anterior — es quien sirve los bytes
+ *   lookaside.fbsbx.com   el lookaside de Meta (`image.url`)
+ */
+export const ALLOWED_MEDIA_HOSTS: readonly string[] = [
+  'app.kapso.ai',
+  KAPSO_R2_HOST,
+  'lookaside.fbsbx.com',
+];
 
 /** Puertos admitidos: solo el de HTTPS. Vacío = 443 implícito. */
 const ALLOWED_PORTS: readonly string[] = ['', '443'];
@@ -159,11 +192,19 @@ export function checkMediaUrl(raw: string): MediaUrlCheck {
  * perfectamente legítimo, y arrastrar la cabecera hasta allí sería entregarle
  * nuestra credencial a Meta.
  *
+ * Y esto ya no es teórico: el primer smoke real mostró que `app.kapso.ai`
+ * RESPONDE CON UN REDIRECT a su almacenamiento en R2. Un `redirect: 'follow'`
+ * habría enviado nuestra `X-API-Key` a Cloudflare junto con la petición del
+ * objeto; preguntarlo por salto es lo que impide que salga de Kapso.
+ *
+ * La URL de R2 lleva su propia autorización firmada en la query, así que la
+ * cabecera allí no solo sobra: sería una credencial nuestra en manos de un
+ * tercero, a cambio de nada.
+ *
  * NOTA sobre lo que aún no está demostrado: que `kapso.media_url` EXIJA la clave
- * es una hipótesis razonable —es un endpoint del panel de Kapso— pero no está
- * confirmada ni por documentación verificada ni por una descarga real. Mandarla
- * a su propio host no tiene coste si sobra; la primera prueba en Production dirá
- * qué referencia funciona de verdad.
+ * sigue siendo hipótesis. El smoke confirmó que ese host redirige, no que
+ * rechace una petición sin clave — nunca se probó sin ella. Mandarla a su propio
+ * host no tiene coste si sobra.
  */
 export function shouldSendKapsoKey(hostname: string): boolean {
   return hostname.toLowerCase() === 'app.kapso.ai';

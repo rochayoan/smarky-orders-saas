@@ -8,6 +8,13 @@ import {
 import { KAPSO_MEDIA_URL, META_LOOKASIDE_URL } from './channel/image.fixtures';
 
 /**
+ * El host de R2 al que `app.kapso.ai` redirigio en el PRIMER SMOKE REAL de
+ * Vision (18-08-2026). Es el que sirve los bytes.
+ */
+const KAPSO_R2_OBSERVADO =
+  'https://kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com';
+
+/**
  * POLÍTICA DE URL DE MEDIA — SSRF (endurecimiento pre-push de 5C.5).
  *
  * El resolutor hace `fetch` desde el servidor hacia una URL que eligió quien
@@ -24,10 +31,31 @@ describe('media-url-policy — lo que SÍ pasa', () => {
     });
   });
 
-  it('la lista blanca tiene exactamente los dos hosts observados', () => {
+  it('la lista blanca tiene exactamente los hosts observados, ni uno mas', () => {
     // Si alguien añade uno, que sea una decisión visible en un diff, no un
     // efecto colateral de tocar otra cosa.
-    expect([...ALLOWED_MEDIA_HOSTS]).toEqual(['app.kapso.ai', 'lookaside.fbsbx.com']);
+    expect([...ALLOWED_MEDIA_HOSTS]).toEqual([
+      'app.kapso.ai',
+      'kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com',
+      'lookaside.fbsbx.com',
+    ]);
+  });
+
+  it('el R2 exacto de Kapso pasa: es quien sirve los bytes de verdad', () => {
+    // Observado en el primer smoke real de Vision: `app.kapso.ai` redirige aquí.
+    expect(checkMediaUrl(KAPSO_R2_OBSERVADO + '/whatsapp/obj?X-Amz-Signature=abc')).toEqual({
+      ok: true,
+      hostname: 'kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com',
+    });
+  });
+
+  it('la firma en la query no estorba: no son credenciales embebidas', () => {
+    // Las URLs de R2 llevan su autorizacion en la query. Lo que se rechaza es
+    // el userinfo (`https://user:pass@host`), que es otra cosa.
+    const firmada =
+      KAPSO_R2_OBSERVADO +
+      '/x.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=k&X-Amz-Signature=deadbeef';
+    expect(checkMediaUrl(firmada).ok).toBe(true);
   });
 
   it('el puerto 443 explícito y las mayúsculas del host no molestan', () => {
@@ -122,6 +150,13 @@ describe('media-url-policy — hosts desconocidos', () => {
       'kapso.ai',
       'lookaside.fbsbx.com.evil.com',
       'notlookaside.fbsbx.com',
+      // R2 sirve TODAS las cuentas bajo el mismo dominio: un comodin por sufijo
+      // aceptaria el bucket de cualquier cliente de Cloudflare del mundo.
+      'r2.cloudflarestorage.com',
+      'otro-bucket.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com',
+      'kapso-ai-prod.0000000000000000000000000000000.r2.cloudflarestorage.com',
+      'kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com.evil.com',
+      'evil.kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com',
     ]) {
       expect(checkMediaUrl(`https://${host}/media/x`), host).toMatchObject({ ok: false });
     }
@@ -157,5 +192,11 @@ describe('media-url-policy — la clave solo va a Kapso', () => {
     expect(shouldSendKapsoKey('APP.KAPSO.AI')).toBe(true);
     expect(shouldSendKapsoKey('lookaside.fbsbx.com')).toBe(false);
     expect(shouldSendKapsoKey('evil-app.kapso.ai')).toBe(false);
+    // Y sobre todo NO al R2: es Cloudflare, no Kapso, y la URL ya viene firmada.
+    expect(
+      shouldSendKapsoKey(
+        'kapso-ai-prod.d77f1e59818b5ed2ec009d1a9116b255.r2.cloudflarestorage.com',
+      ),
+    ).toBe(false);
   });
 });
