@@ -356,7 +356,7 @@ function deps(over: Partial<AgentTurnDeps> = {}): AgentTurnDeps {
     runs: store,
     model: fakeModel({ ok: true, text: 'si, estamos abiertos', model: 'gpt-fake' }).model,
     send: fakeSend().send,
-    config: { enabled: true, testPhones: [PHONE], hasApiKey: true },
+    config: { enabled: true, accessMode: 'allowlist', testPhones: [PHONE], hasApiKey: true },
     systemPrompt: 'eres el asistente de La Fija',
     now: () => '2026-08-15T12:00:05.000Z',
     ...over,
@@ -377,7 +377,7 @@ describe('run — nada llega a OpenAI si no debe', () => {
 
     const result = await runAgentTurn(
       inbound(),
-      deps({ model: model.model, send: send.send, config: { enabled: false, testPhones: [PHONE], hasApiKey: true } }),
+      deps({ model: model.model, send: send.send, config: { enabled: false, accessMode: 'allowlist', testPhones: [PHONE], hasApiKey: true } }),
     );
 
     expect(result).toEqual({ result: 'skipped', reason: 'disabled' });
@@ -410,7 +410,7 @@ describe('run — nada llega a OpenAI si no debe', () => {
     store.seedConversation();
     const result = await runAgentTurn(
       inbound(),
-      deps({ config: { enabled: true, testPhones: [PHONE], hasApiKey: false } }),
+      deps({ config: { enabled: true, accessMode: 'allowlist', testPhones: [PHONE], hasApiKey: false } }),
     );
 
     expect(result).toEqual({ result: 'skipped', reason: 'not_configured' });
@@ -2985,5 +2985,179 @@ describe('run — observabilidad multimodal (§6)', () => {
     // Lo que SÍ debe estar: forma y desenlace.
     expect(todo).toContain('agent_image_resolved');
     expect(todo).toContain('transient_kapso');
+  });
+});
+
+// ── DEMO ABIERTA: abrir el modo mueve UNA puerta, no las demás ─────────────
+
+/**
+ * Config de demo abierta: lista VACÍA a propósito. Si algún test pasara con
+ * `accessMode: 'all'` y también con `'allowlist'`, no estaría probando el modo.
+ */
+const ABIERTO = { enabled: true, accessMode: 'all', testPhones: [], hasApiKey: true } as const;
+
+/** Conversación de un cliente cualquiera que NUNCA estuvo en ninguna lista. */
+function seedTercero(state: AgentConversationState = 'active'): void {
+  store.conversations.push({
+    id: 'conv-1',
+    customer_phone: OTRO_PHONE,
+    state,
+    pause_expires_at: null,
+    first_ai_message_at: null,
+    last_ai_message_at: null,
+  });
+}
+
+describe('run — accessMode all abre a cualquier teléfono', () => {
+  it('un teléfono que NO está en la lista recibe respuesta', async () => {
+    seedTercero();
+    const model = fakeModel({ ok: true, text: 'hola, si estamos abiertos', model: 'gpt-fake' });
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ customerPhone: OTRO_PHONE, content: 'Hola' }),
+      deps({ model: model.model, send: send.send, config: ABIERTO }),
+    );
+
+    expect(result).toMatchObject({ result: 'replied' });
+    expect(send.calls).toHaveLength(1);
+    expect(store.runs).toHaveLength(1);
+    expect(store.runs[0].status).toBe('completed');
+  });
+
+  it('el MISMO caso en allowlist con lista vacía no responde a nadie', async () => {
+    // El contraste que hace que el test de arriba signifique algo.
+    seedTercero();
+    const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ customerPhone: OTRO_PHONE, content: 'Hola' }),
+      deps({
+        model: model.model,
+        send: send.send,
+        config: { enabled: true, accessMode: 'allowlist', testPhones: [], hasApiKey: true },
+      }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'phone_not_allowed' });
+    expect(model.calls).toEqual([]);
+    expect(store.runs).toEqual([]);
+  });
+});
+
+describe('run — las demás barreras siguen en pie con accessMode all', () => {
+  it('AI_ENABLED=false: ni modelo, ni run, ni envío', async () => {
+    seedTercero();
+    const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ customerPhone: OTRO_PHONE }),
+      deps({
+        model: model.model,
+        send: send.send,
+        config: { ...ABIERTO, enabled: false },
+      }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'disabled' });
+    expect(model.calls).toEqual([]);
+    expect(store.runs).toEqual([]);
+  });
+
+  it('conversación PAUSADA: skipped_paused, sin modelo ni envío', async () => {
+    seedTercero('paused');
+    const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ customerPhone: OTRO_PHONE }),
+      deps({ model: model.model, send: send.send, config: ABIERTO }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(model.calls).toEqual([]);
+    expect(send.calls).toEqual([]);
+    expect(store.runs[0]).toMatchObject({
+      status: 'skipped_paused',
+      skippedAtBarrier: 'pre_openai',
+    });
+  });
+
+  it('TAKEOVER humano: la IA se calla igual que antes', async () => {
+    // El takeover no es una barrera aparte: se materializa escribiendo
+    // `state='paused'` con `pause_reason='human_whatsapp_business_app'`. Lo que
+    // se comprueba aquí es que abrir el modo no le quita efecto a ese estado.
+    seedTercero('paused');
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ customerPhone: OTRO_PHONE, content: 'sigue ahi?' }),
+      deps({ send: send.send, config: ABIERTO }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(send.calls).toEqual([]);
+    expect(store.messages.filter((m) => m.actor === 'ai')).toHaveLength(0);
+  });
+
+  it('una REACCIÓN de un teléfono cualquiera sigue siendo silenciosa', async () => {
+    // 5C.4 sigue intacto: el tipo de contenido decide, no el teléfono. Y se
+    // para ANTES del claim, así que ni siquiera hay run.
+    seedTercero();
+    const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ customerPhone: OTRO_PHONE, contentType: 'unknown', content: null }),
+      deps({ model: model.model, send: send.send, config: ABIERTO }),
+    );
+
+    expect(result).toEqual({ result: 'skipped', reason: 'unsupported_content' });
+    expect(model.calls).toEqual([]);
+    expect(store.runs).toEqual([]);
+  });
+
+  it('abrir el modo no cambia QUÉ tipos forman turno', async () => {
+    // La frontera con las rutas determinísticas se defiende por tipo de
+    // contenido, no por teléfono: si `all` colara audios o ubicaciones, el
+    // agente empezaría a pisar caminos que no son suyos.
+    for (const contentType of ['audio', 'video', 'document', 'sticker'] as const) {
+      store = new FakeStore();
+      seedTercero();
+      const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
+
+      const result = await runAgentTurn(
+        inbound({ customerPhone: OTRO_PHONE, contentType, content: null }),
+        deps({ model: model.model, config: ABIERTO }),
+      );
+
+      expect(result, contentType).toEqual({ result: 'skipped', reason: 'unsupported_content' });
+      expect(model.calls, contentType).toEqual([]);
+    }
+  });
+
+  it('sin conversación previa no se inventa una', async () => {
+    // La persistencia del entrante corre antes y es fail-closed. Modo abierto
+    // no la sustituye.
+    const result = await runAgentTurn(
+      inbound({ customerPhone: OTRO_PHONE }),
+      deps({ config: ABIERTO }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'no_conversation' });
+    expect(store.runs).toEqual([]);
+  });
+
+  it('la idempotencia por WAMID no se relaja', async () => {
+    seedTercero();
+    const d = deps({ config: ABIERTO });
+
+    await runAgentTurn(inbound({ customerPhone: OTRO_PHONE }), d);
+    const segundo = await runAgentTurn(inbound({ customerPhone: OTRO_PHONE }), d);
+
+    expect(segundo.result).toBe('duplicate');
+    expect(store.runs).toHaveLength(1);
   });
 });

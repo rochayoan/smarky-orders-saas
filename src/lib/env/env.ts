@@ -66,6 +66,13 @@ const serverEnvSchema = z.object({
    * de las dos habilita a nadie por omisión.
    */
   AI_ENABLED: optionalString,
+  /**
+   * AI_ACCESS_MODE decide A QUIÉN atiende el agente: 'all' abre la demo a
+   * cualquier teléfono; cualquier otro valor —ausente, vacío o inválido— deja
+   * el modo 'allowlist'. Solo la cadena exacta 'all' abre nada, para que
+   * ninguna variable perdida ni ningún typo lo hagan por su cuenta.
+   */
+  AI_ACCESS_MODE: optionalString,
   AI_TEST_PHONES: optionalString,
   AI_TEST_PHONE: optionalString,
   /**

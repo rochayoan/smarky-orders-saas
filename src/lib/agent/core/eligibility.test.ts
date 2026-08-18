@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   evaluateAgentEligibility,
+  parseAccessMode,
   parseTestPhones,
   type AgentEligibilityConfig,
 } from './eligibility';
@@ -18,7 +19,7 @@ const TEST_PHONE = '59162139119';
 const SEGUNDO_PHONE = '59172654203';
 
 function config(over: Partial<AgentEligibilityConfig> = {}): AgentEligibilityConfig {
-  return { enabled: true, testPhones: [TEST_PHONE], hasApiKey: true, ...over };
+  return { enabled: true, accessMode: 'allowlist', testPhones: [TEST_PHONE], hasApiKey: true, ...over };
 }
 
 describe('eligibility — interruptores', () => {
@@ -139,5 +140,146 @@ describe('parseTestPhones — la forma CSV del entorno', () => {
     expect(evaluateAgentEligibility(TEST_PHONE, config({ testPhones: parseTestPhones(null) }))).toBe(
       'phone_not_allowed',
     );
+  });
+});
+
+// ── MODO DE ACCESO — demo abierta controlada (18-08-2026) ──────────────────
+
+/** Un teléfono real cualquiera: NO está en ninguna lista. */
+const TERCERO = '59170000001';
+
+describe('accessMode — allowlist sigue siendo un conjunto cerrado', () => {
+  const dos = () => config({ accessMode: 'allowlist' as const, testPhones: [TEST_PHONE, SEGUNDO_PHONE] });
+
+  it('permite el PRIMER teléfono', () => {
+    expect(evaluateAgentEligibility(TEST_PHONE, dos())).toBe('eligible');
+  });
+
+  it('permite el SEGUNDO teléfono', () => {
+    expect(evaluateAgentEligibility(SEGUNDO_PHONE, dos())).toBe('eligible');
+  });
+
+  it('RECHAZA un tercero', () => {
+    expect(evaluateAgentEligibility(TERCERO, dos())).toBe('phone_not_allowed');
+  });
+
+  it('AI_TEST_PHONE legacy sigue funcionando: un solo número por parseTestPhones', () => {
+    // Es lo que hace `service.ts` cuando AI_TEST_PHONES no está definida.
+    const legacy = config({
+      accessMode: 'allowlist',
+      testPhones: parseTestPhones('59162139119'),
+    });
+
+    expect(evaluateAgentEligibility(TEST_PHONE, legacy)).toBe('eligible');
+    expect(evaluateAgentEligibility(SEGUNDO_PHONE, legacy)).toBe('phone_not_allowed');
+  });
+});
+
+describe('accessMode — all abre la demo', () => {
+  const abierto = (over: Partial<AgentEligibilityConfig> = {}) =>
+    config({ accessMode: 'all' as const, ...over });
+
+  it('permite el primer teléfono de la lista', () => {
+    expect(evaluateAgentEligibility(TEST_PHONE, abierto())).toBe('eligible');
+  });
+
+  it('permite el segundo teléfono de la lista', () => {
+    expect(evaluateAgentEligibility(SEGUNDO_PHONE, abierto())).toBe('eligible');
+  });
+
+  it('permite un TERCER teléfono arbitrario que no está en ninguna lista', () => {
+    expect(evaluateAgentEligibility(TERCERO, abierto())).toBe('eligible');
+    for (const cualquiera of ['59171234567', '5491123456789', '12025550147']) {
+      expect(evaluateAgentEligibility(cualquiera, abierto()), cualquiera).toBe('eligible');
+    }
+  });
+
+  it('la lista deja de consultarse: vacía o llena, da igual', () => {
+    // Es lo que permite el rollback sin recordar números: la lista sigue ahí,
+    // simplemente no se mira.
+    expect(evaluateAgentEligibility(TERCERO, abierto({ testPhones: [] }))).toBe('eligible');
+    expect(
+      evaluateAgentEligibility(TERCERO, abierto({ testPhones: [TEST_PHONE, SEGUNDO_PHONE] })),
+    ).toBe('eligible');
+  });
+
+  it('un teléfono VACÍO sigue rechazado: sin identidad no hay a quién contestar', () => {
+    // Ni siquiera la demo abierta atiende a un mensaje sin número: todo el
+    // resto del turno —conversación, idempotencia, envío— cuelga de él.
+    expect(evaluateAgentEligibility('', abierto())).toBe('phone_not_allowed');
+  });
+});
+
+describe('accessMode — los interruptores mandan sobre el modo', () => {
+  it('AI_ENABLED=false bloquea también en modo all', () => {
+    expect(
+      evaluateAgentEligibility(TERCERO, config({ accessMode: 'all', enabled: false })),
+    ).toBe('disabled');
+  });
+
+  it('sin clave de OpenAI, modo all tampoco llama a nadie', () => {
+    expect(
+      evaluateAgentEligibility(TERCERO, config({ accessMode: 'all', hasApiKey: false })),
+    ).toBe('not_configured');
+  });
+});
+
+describe('parseAccessMode — abrir es explícito, cerrar es el default', () => {
+  it('solo la cadena exacta "all" abre', () => {
+    expect(parseAccessMode('all')).toBe('all');
+  });
+
+  it('AUSENTE => allowlist', () => {
+    expect(parseAccessMode(undefined)).toBe('allowlist');
+    expect(parseAccessMode(null)).toBe('allowlist');
+  });
+
+  it('VACÍO => allowlist', () => {
+    expect(parseAccessMode('')).toBe('allowlist');
+    expect(parseAccessMode('   ')).toBe('allowlist');
+  });
+
+  it('INVÁLIDO => allowlist, nunca se abre por accidente', () => {
+    // Mayúsculas, sinónimos, valores de otra variable, typos: todos cierran.
+    for (const raro of [
+      'ALL',
+      'All',
+      ' all',
+      'all ',
+      'todos',
+      'true',
+      '1',
+      'allowlist',
+      'open',
+      'public',
+      'a',
+      'null',
+      'undefined',
+    ]) {
+      expect(parseAccessMode(raro), raro).toBe('allowlist');
+    }
+  });
+
+  it('el modo por defecto atiende exactamente a la lista, ni más ni menos', () => {
+    const porDefecto = config({
+      accessMode: parseAccessMode(undefined),
+      testPhones: parseTestPhones('59162139119,59172654203'),
+    });
+
+    expect(evaluateAgentEligibility(TEST_PHONE, porDefecto)).toBe('eligible');
+    expect(evaluateAgentEligibility(SEGUNDO_PHONE, porDefecto)).toBe('eligible');
+    expect(evaluateAgentEligibility(TERCERO, porDefecto)).toBe('phone_not_allowed');
+  });
+
+  it('ninguna combinación de listas vacías abre el agente', () => {
+    // El accidente que este diseño existe para impedir: borrar AI_TEST_PHONES
+    // y que "sin lista" pasara a significar "todos".
+    for (const raw of [undefined, null, '', ' , , ']) {
+      const cfg = config({
+        accessMode: parseAccessMode(undefined),
+        testPhones: parseTestPhones(raw),
+      });
+      expect(evaluateAgentEligibility(TERCERO, cfg), String(raw)).toBe('phone_not_allowed');
+    }
   });
 });

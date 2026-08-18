@@ -20,7 +20,12 @@ import { runAgentTurn } from './core/run';
 import { createOpenAiModel, OPENAI_DEFAULT_MODEL } from './openai/adapter';
 import { createKapsoMediaResolver } from '@/lib/kapso/media-resolver';
 import { LA_FIJA_MAX_OUTPUT_TOKENS, LA_FIJA_SYSTEM_PROMPT } from './business/prompt';
-import { parseTestPhones, type AgentEligibilityConfig } from './core/eligibility';
+import {
+  parseAccessMode,
+  parseTestPhones,
+  type AgentAccessMode,
+  type AgentEligibilityConfig,
+} from './core/eligibility';
 import type { AgentChannelPort, AgentSendPort, ResumeAgentResult } from './core/types';
 
 /**
@@ -148,6 +153,7 @@ function createAgentActions(): AgentTool[] {
 /** Configuración del agente leída del entorno. Nunca se registra ni se expone. */
 function readAgentEnv(): {
   enabled: boolean;
+  accessMode: AgentAccessMode;
   testPhones: readonly string[];
   apiKey: string | null;
   model: string;
@@ -157,10 +163,15 @@ function readAgentEnv(): {
     // Fail-closed: solo la cadena exacta 'true' enciende el agente. Ausente,
     // vacía, 'TRUE', '1' o cualquier otra cosa lo dejan apagado.
     enabled: env.AI_ENABLED === 'true',
+    // A quién se atiende. Mismo criterio: solo 'all' abre, todo lo demás cierra.
+    accessMode: parseAccessMode(env.AI_ACCESS_MODE),
     // `AI_TEST_PHONES` manda; `AI_TEST_PHONE` es el respaldo de la forma
     // anterior. El `??` basta para distinguirlas porque el esquema del entorno
     // ya convierte la cadena vacía en `undefined`: una variable presente pero
     // vacía es, en todo el proyecto, lo mismo que ausente.
+    //
+    // Se lee SIEMPRE, también en modo `all`, donde no se consulta: así volver a
+    // `allowlist` es cambiar una palabra y no reconstruir la lista de memoria.
     testPhones: parseTestPhones(env.AI_TEST_PHONES ?? env.AI_TEST_PHONE),
     apiKey: env.OPENAI_API_KEY ?? null,
     model: env.OPENAI_MODEL ?? OPENAI_DEFAULT_MODEL,
@@ -171,6 +182,7 @@ function readAgentEligibility(): AgentEligibilityConfig {
   const cfg = readAgentEnv();
   return {
     enabled: cfg.enabled,
+    accessMode: cfg.accessMode,
     testPhones: cfg.testPhones,
     hasApiKey: cfg.apiKey !== null && cfg.apiKey !== '',
   };

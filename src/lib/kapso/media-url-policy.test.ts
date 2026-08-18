@@ -49,8 +49,11 @@ describe('media-url-policy — protocolo', () => {
   });
 
   it('file: y data: no son transportes de descarga', () => {
-    expect(checkMediaUrl('file:///etc/passwd').reason).toBe('not_https');
-    expect(checkMediaUrl('data:image/jpeg;base64,AAAA').reason).toBe('not_https');
+    expect(checkMediaUrl('file:///etc/passwd')).toMatchObject({ ok: false, reason: 'not_https' });
+    expect(checkMediaUrl('data:image/jpeg;base64,AAAA')).toMatchObject({
+      ok: false,
+      reason: 'not_https',
+    });
   });
 
   it('un data URL que venga del WEBHOOK no entra por la puerta', () => {
