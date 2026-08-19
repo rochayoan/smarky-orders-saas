@@ -18,6 +18,14 @@ exactamente como antes de la Fase 6D.2F.3.
 | `OPENAI_API_KEY` | Credencial del modelo. Sin ella, el agente queda apagado (`not_configured`) y **no se hace ninguna llamada externa**. | configurada |
 | `OPENAI_MODEL` | Modelo a usar. Por defecto `gpt-4o-mini`. | `gpt-4.1-mini` |
 | `HUMAN_TAKEOVER_PAUSE_MINUTES` | Minutos que dura la pausa por takeover humano. Rango **1..1440**; ausente o inválida ⇒ **30**. No lanza nunca. | sin definir (⇒ 30) |
+| `AI_GUARD_MODE` | Conversation Guard: `off` \| `observe` \| `enforce`. **Solo la cadena exacta `enforce` habilita efectos reales**; solo `off` lo apaga del todo. Ausente, vacía o con un typo ⇒ `observe`, que mide y registra sin actuar. | `enforce` |
+| `AI_GUARD_PAUSE_MINUTES` | Minutos que dura la pausa automática del Guard. Rango **1..1440**; ausente o inválida ⇒ **30**. No lanza nunca. | sin definir (⇒ 30) |
+
+`AI_GUARD_MODE` cae hacia `observe` y no hacia `enforce`, al revés que el resto
+de interruptores de este documento. La razón es que aquí lo caro es **efectuar**:
+una pausa automática sobre un cliente real que no hizo nada. En `AI_ENABLED` o en
+el modo de acceso, lo caro era abrir. En los dos casos hace falta una cadena
+exacta para llegar al lado caro; lo que cambia es cuál es ese lado.
 
 El valor por defecto se deja en `gpt-4o-mini` a propósito: si `OPENAI_MODEL`
 desapareciera del entorno, el `agent_runs.model` lo delataría en vez de fingir
@@ -597,6 +605,18 @@ en el camino de salida del agente y **no** en el webhook.
 **Carrera residual, reconocida:** entre la comprobación y la llamada HTTP quedan
 milisegundos en los que la pausa podría escribirse. No se cierra en esta fase.
 
+Desde 6D.2F.6 hay un **tercer** escritor de pausas además del takeover humano y
+del panel: el Conversation Guard, con `source=system` y `reason=guard.<regla>`.
+Reutiliza este mismo mecanismo a propósito — así hereda la garantía de que la
+pausa detiene al agente y no al negocio, en vez de tener que ganársela otra vez.
+
+Y un takeover humano **gana** a una pausa del Guard: `takeOverPause` reescribe
+motivo y origen y reinicia el reloj desde el mensaje de la persona. Sin eso, el
+Guard pausaba 30 min, alguien escribía en el minuto 29 y al 30 el agente volvía a
+hablar por encima de quien estaba atendiendo. La atribución cambia siempre; el
+vencimiento **nunca se acorta**. Una pausa indefinida del panel no se toca: el
+cortafuegos es el prefijo `guard.`.
+
 ### La pausa por takeover VENCE (6D.2F.5C.1)
 
 Era indefinida y solo la levantaba un `POST /api/internal/agent/resume`. El coste
@@ -681,6 +701,120 @@ el propio UPDATE, no en un leer-comparar-escribir. Una intervención humana pued
 alargar el takeover o dejarlo como está; nunca acortarlo. `not_extended` lo
 distingue de `not_renewable`.
 
+## Conversation Guard (6D.2F.6)
+
+Contiene bucles, floods y respuestas repetitivas con una policy **determinística
+del backend**. El modelo no participa: ni decide, ni aporta señales. Todo lo que
+se mira es estructural —quién habló, en qué orden, con qué texto exacto, cuántos
+turnos hubo— y por tanto discutible con datos, no con opiniones.
+
+Fuera quedan, a propósito y para siempre: preguntas tontas, cliente molesto,
+preguntas repetidas legítimas, mala ortografía y lenguaje informal.
+
+### Los tres niveles
+
+| Nivel | Reglas | Efecto |
+|---|---|---|
+| `normal` | ninguna se cumple | nada |
+| `containment` | `turn_rate` (`turns_5m >= 10`) · `customer_repeat` (`cRep >= 3`) · `self_repeat` (`aiRep >= 2`) | **anti-eco, y nada más** |
+| `auto_pause` | `turn_flood` (`turns_30m >= 40`) · `repeat_loop` (`cRep >= 5` **y** `turns_5m >= 4`) | pausa durable de 30 min |
+
+Las condiciones de `auto_pause` son **conjuntivas** a propósito: ninguna señal
+sola basta para callar al agente frente a un cliente que podría ser real.
+
+**CONTAINMENT tiene un solo efecto: no se envía un texto idéntico —tras
+normalización mínima— al último que ya mandamos.** La comparación es igualdad
+exacta, nunca parecido: un umbral de similitud es una perilla subjetiva y aquí se
+decide callarse. El run cierra `completed` sin mensaje, que es un estado que ya
+existía (`finishSilently`).
+
+Se evaluó y se descartó que la contención retirase `send_menu` del catálogo: ese
+experimento ya se hizo con el cooldown de 15 min y se revirtió en 6D.2F.5B porque
+bloqueaba interacciones legítimas.
+
+### Sin estado propio
+
+El nivel se **recalcula entero en cada turno** desde `agent_runs` y
+`agent_messages`. No hay contador, ni caché, ni fila nueva: por eso un reinicio
+serverless no pierde protección —no hay nada en memoria que perder— y por eso un
+intento de escritura fallido se repara solo en el turno siguiente.
+
+**Sin migración.** `pause_source` ya admitía `system`, `pause_reason` acepta el
+formato `guard.<regla>`, y `completed` con `response_message_id` NULL ya existía.
+
+### Cuenta RUNS, no mensajes
+
+Un lote de cinco mensajes legítimos produce **un** run, así que el turno lógico
+ya está materializado en la base y no hay que reconstruirlo. Contar mensajes
+habría convertido una ráfaga normal en cinco infracciones.
+
+Qué cuenta como turno (`isGuardCountableRun`):
+
+| Estado | ¿Cuenta? |
+|---|---|
+| `completed` | sí, siempre |
+| `failed` / `send_unknown` | **solo con `tool_rounds >= 1`** |
+| `skipped_paused` | nunca |
+| `processing` / `sending` | nunca; el turno actual se suma aparte, por id |
+
+`tool_rounds` es la única evidencia durable de que el modelo llegó a responder:
+`run.ts` la escribe a 1 justo después de una ronda de decisión buena. Sin ese
+filtro, cuarenta fallos de OpenAI —culpa nuestra— pausarían a un cliente que no
+hizo nada.
+
+### Dónde corre
+
+**Paso 5c de `runAgentTurn`**: después de la barrera de pausa, antes del acuse de
+lectura. De esa posición salen tres garantías sin escribir código para
+conseguirlas: no puede pisar un takeover humano (una conversación pausada ya
+retornó), un WAMID duplicado no llega (paró en el claim) y las rutas
+determinísticas ni se rozan (se atendieron antes del turno). Y si el Guard pausa,
+**no se marca como leído**: no se acusa recibo de lo que no se va a atender.
+
+### Por qué NO existe `guard.bot_loop`
+
+Existió, y Production demostró que estaba mal pensada. Miraba la **alternancia
+final** customer↔ai, partiendo de que una máquina contesta a todo.
+
+El fallo era de raíz: **una conversación sana también es alternancia estricta**.
+El cliente escribe, contestamos, el cliente escribe. La señal era alta justamente
+en las conversaciones que más hay que proteger, y saturaba con el tamaño de la
+ventana de contexto (24 mensajes ⇒ 12 pares).
+
+El falso positivo real (19-08-2026, run `3ae95ca4`): alternancia 10,
+`customer_repeat_run` 3, `ai_repeat_run` 1, `turns_5m` **1**. Una conversación
+lenta en la que el cliente preguntó lo mismo tres veces y recibió tres respuestas
+**distintas**. Se le pausó media hora.
+
+Para cualquier conversación de más de seis turnos la regla se degradaba a
+`customer_repeat_run >= 3`, que es el umbral de **contención**: el diseño de tres
+niveles se colapsaba a dos.
+
+No se sustituyó por otra heurística, ni se le añadió `turns_5m`. No hace falta:
+
+| Clase de bucle | Qué lo caza |
+|---|---|
+| autorespondedor de texto fijo | `repeat_loop` — el texto idéntico hace crecer la racha sin techo |
+| otro agente que varía el texto | `turn_flood` — el volumen no mira el contenido |
+| nosotros atascados | `self_repeat` → anti-eco, y el bucle se queda sin combustible |
+
+### Lo que el Guard NO cubre
+
+Es **por conversación**. Un flood repartido entre muchos números pasa entero por
+debajo; acotarlo exige un presupuesto global. Y acota coste de IA, no de envíos
+de las rutas determinísticas.
+
+Los umbrales son **iniciales y experimentales**: se calibraron con un ciclo en
+`observe` sobre tráfico real, no son un hecho medido definitivo.
+
+### Observabilidad
+
+`conversation_guard_evaluated` (siempre, con `mode`, `level`, `rule` y las
+métricas), `conversation_guard_containment`, `conversation_guard_auto_pause` y
+`conversation_guard_echo_suppressed`. Correlación por **`runId` y nada más**:
+`agent_runs` ya enlaza con la conversación, así que el teléfono no aparece. Sin
+texto del cliente, sin WAMID.
+
 ## Estados de `agent_runs`
 
 `processing` → `sending` → `completed` | `failed` | `skipped_paused` |
@@ -704,7 +838,11 @@ se reenvía a ciegas. Se usa en dos situaciones distintas, que se distinguen por
   `system_outbound` y no persistido. `agent_runs` no tiene columna para un WAMID
   saliente, así que esa reconciliación tendrá que venir del evento del proveedor.
 - Recuperación de runs colgados en `processing` / `sending`.
-- Multimodal: imágenes con caption, audio y transcripción.
+- Multimodal: **imágenes ya soportadas** (6D.2F.5C.5, con y sin caption).
+  Pendientes audio y su transcripción, documentos y vídeo.
+- Presupuesto **global** contra un flood repartido entre muchos números: el
+  Conversation Guard es por conversación y no lo cubre. Hace falta antes de
+  abrir el acceso general (`AI_ACCESS_MODE=all`).
 - Los cuatro `agent_messages` de IA con el copy del CTA (16-08-2026) siguen en
   la base — son historia real del canal y no se tocan. Salen de la ventana solos
   cuando dejan de estar entre los mensajes recientes.
