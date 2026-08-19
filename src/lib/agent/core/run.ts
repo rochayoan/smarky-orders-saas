@@ -436,6 +436,12 @@ export async function runAgentTurn(
   // resolver falla, `imageParts` queda vacío y el turno sigue: fail closed
   // significa no ver la foto, nunca fingir que se vio (§10).
   const inboundText = inboundTextOf(message);
+  // Cuántas fotos SIN CAPTION trae esta entrega. Sus píxeles viajan aquí, así
+  // que el historial no debe anunciarlas además como evento de canal — eso es
+  // para las históricas, donde no queda nada más (Fase 6D.2F.5C.5A).
+  const imagenesSinCaptionDelBurst = (burst ?? [message]).filter(
+    (m) => m.image != null && (m.content ?? '').trim() === '',
+  ).length;
   const { parts: imageParts, failures: imageFailures } = await resolveBurstImages(
     burst ?? [message],
     deps,
@@ -458,6 +464,7 @@ export async function runAgentTurn(
     // quita de la cola del historial para no decirlo dos veces.
     ...buildWorkingContext(history, {
       dropTrailingUserText: inboundMultimodal !== null && inboundText !== '' ? inboundText : null,
+      currentBurstImages: imagenesSinCaptionDelBurst,
     }),
     ...(inboundMultimodal ? [inboundMultimodal] : []),
   ];
@@ -647,6 +654,7 @@ export async function runAgentTurn(
           // La ronda de DECIDIR también ve la foto: sin ella, "¿qué hamburguesa
           // es esta?" no tiene referente y elegir capacidad sería adivinar.
           inboundParts: inboundMultimodal?.content,
+          currentBurstImages: imagenesSinCaptionDelBurst,
         }),
         // Y si NO se pudo mirar, decidir tiene que saberlo tanto como redactar:
         // sin esto, la ronda de decisión trataría un mensaje con foto como si

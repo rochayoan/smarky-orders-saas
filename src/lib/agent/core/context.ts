@@ -135,6 +135,76 @@ export function isCustomerConversationalText(
 }
 
 /**
+ * Lo que el modelo lee cuando el cliente mandó una FOTO Y NO ESCRIBIÓ NADA
+ * (Fase 6D.2F.5C.5A).
+ *
+ * ── El agujero que cierra ───────────────────────────────────────────────────
+ *
+ * Una imagen sin caption se persiste con `content = NULL`, así que hasta ahora
+ * no se proyectaba en absoluto: el turno siguiente no sabía que hubiera
+ * existido. Ante "¿qué ves en la imagen que te mandé?" el modelo no tenía
+ * delante ni el rastro de una imagen — el mensaje del cliente hablaba de algo
+ * que, para el contexto, nunca había ocurrido.
+ *
+ * ── Por qué es un HECHO y no una descripción ────────────────────────────────
+ *
+ * La línea dice DOS cosas, las dos verificables desde la base: que hubo una
+ * imagen, y que aquí no se puede ver. Nada más. No dice qué contiene, ni que se
+ * analizara, ni nombra productos, precios, ingredientes ni nada visual — eso
+ * exigiría haberla mirado, y no se miró.
+ *
+ * La segunda mitad no es un adorno. Sin ella, "el cliente envió una imagen" es
+ * una invitación a describirla de memoria: el modelo podría suponer que la vio
+ * en algún momento. Decir que no está disponible es la diferencia entre un
+ * modelo que pide que se la reenvíen y uno que se inventa lo que había.
+ *
+ * Rol `system`, como el resto de eventos de canal: no lo dijo el cliente ni el
+ * asistente, ocurrió.
+ */
+export const CUSTOMER_IMAGE_EVENT_LINE =
+  'Evento del canal: el cliente envió una imagen. No se puede ver en este turno.';
+
+/**
+ * ¿Una imagen del cliente que llegó SIN caption?
+ *
+ * Es el único caso que produce evento: con caption ya viaja el texto que el
+ * cliente escribió, y añadir una línea encima sería ruido sobre un turno que ya
+ * está representado.
+ */
+function esImagenSinCaption(message: ContextMessage): boolean {
+  return (
+    message.actor === 'customer' &&
+    message.contentType === 'image' &&
+    (message.content === null || message.content.trim() === '')
+  );
+}
+
+/**
+ * Índices de las ÚLTIMAS `cuantas` imágenes sin caption del cliente.
+ *
+ * Son las del BURST ACTUAL: sus píxeles viajan por el camino multimodal en este
+ * mismo turno, así que anunciarlas además como evento sería decir "el cliente
+ * envió una imagen" justo al lado de la imagen. El evento es para las
+ * HISTÓRICAS, que es donde no queda nada más.
+ *
+ * Se cuentan desde el final porque el historial es cronológico y el burst es lo
+ * último que se persistió. Si alguna no estuviera todavía en el historial se
+ * salta menos, nunca de más: el peor caso es una línea redundante, no una
+ * imagen anunciada como ausente cuando el modelo la está viendo.
+ */
+function indicesDelBurstActual(
+  messages: readonly ContextMessage[],
+  cuantas: number,
+): ReadonlySet<number> {
+  const indices = new Set<number>();
+  if (cuantas <= 0) return indices;
+  for (let i = messages.length - 1; i >= 0 && indices.size < cuantas; i -= 1) {
+    if (esImagenSinCaption(messages[i])) indices.add(i);
+  }
+  return indices;
+}
+
+/**
  * Lo que el modelo lee cuando el sistema hizo algo por su cuenta.
  * `null` = no hay nada que contarle y la fila se omite del contexto.
  *
@@ -180,6 +250,12 @@ export interface WorkingContextOptions {
    * exactamente: nunca se borra un mensaje anterior que dijera lo mismo.
    */
   dropTrailingUserText?: string | null;
+  /**
+   * Cuántas imágenes SIN CAPTION del burst actual viajan como píxeles en este
+   * turno (Fase 6D.2F.5C.5A). Esas no se anuncian como evento de canal: se
+   * están viendo. Ver `indicesDelBurstActual`.
+   */
+  currentBurstImages?: number;
 }
 
 /**
@@ -219,8 +295,12 @@ export function buildWorkingContext(
   const max = options.maxMessages ?? CONTEXT_MAX_MESSAGES;
   if (max <= 0) return [];
 
+  const delBurstActual = indicesDelBurstActual(messages, options.currentBurstImages ?? 0);
+
   const projected = messages
-    .map((m): AgentModelMessage | null => {
+    .map((m, i): AgentModelMessage | null => {
+      // Las del burst actual no se anuncian: sus píxeles van en este turno.
+      if (delBurstActual.has(i)) return null;
       // Un automatismo entra por lo que HIZO, no por lo que decía: su contenido
       // no se mira, así que tampoco se le exige tener texto.
       if (m.actor === 'automation') {
@@ -231,7 +311,11 @@ export function buildWorkingContext(
       // sticker, un audio o una reacción se omiten, y nunca se sustituyen por un
       // marcador inventado. Ver `isCustomerConversationalText`.
       if (m.actor === 'customer') {
-        return isCustomerConversationalText(m) ? { role: 'user', content: m.content } : null;
+        if (isCustomerConversationalText(m)) return { role: 'user', content: m.content };
+        // Una foto HISTÓRICA sin caption deja constancia de que existió. Ver
+        // `CUSTOMER_IMAGE_EVENT_LINE`.
+        if (esImagenSinCaption(m)) return { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE };
+        return null;
       }
       // Salientes escritos por nosotros (`ai`, `human`): sin cambios. El texto
       // lo redactamos aquí, no el proveedor, y es lo que evita que el agente
@@ -318,6 +402,11 @@ export interface SelectionContextOptions {
    */
   inboundText: string;
   maxMessages?: number;
+  /**
+   * Igual que en el contexto de redacción: las imágenes del burst actual no se
+   * anuncian, porque sus píxeles ya viajan en `inboundParts`.
+   */
+  currentBurstImages?: number;
 }
 
 /**
@@ -398,14 +487,22 @@ export function buildSelectionContext(
   // Por POSICIÓN, nunca por contenido: aquí no hay nada que mire las palabras.
   const antecedente = lastAssistantIndex(visible);
 
+  const delBurstActual = indicesDelBurstActual(visible, options.currentBurstImages ?? 0);
+
   const projected = visible
     .map((m, i): AgentModelMessage | null => {
+      if (delBurstActual.has(i)) return null;
       if (m.actor === 'customer') {
         // Misma política que el contexto de redacción, y por la misma razón: si
         // las dos ventanas no coincidieran en qué cuenta como palabras del
         // cliente, la ronda de decisión podría elegir capacidad leyendo una
         // frase que Kapso redactó por una reacción.
-        return isCustomerConversationalText(m) ? { role: 'user', content: m.content } : null;
+        if (isCustomerConversationalText(m)) return { role: 'user', content: m.content };
+        // Decidir también necesita saber que hubo una foto antes: sin eso, "¿qué
+        // ves en la que te mandé?" no tiene referente y la capacidad se elegiría
+        // sobre un mensaje que parece hablar de nada.
+        if (esImagenSinCaption(m)) return { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE };
+        return null;
       }
       // El último saliente escrito conserva su texto: es lo que resuelve "sí",
       // "dale" y "y esa cuánto cuesta?".

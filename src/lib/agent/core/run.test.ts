@@ -3161,3 +3161,100 @@ describe('run — las demás barreras siguen en pie con accessMode all', () => {
     expect(store.runs).toHaveLength(1);
   });
 });
+
+// == 5C.5A · la foto anterior deja constancia, la actual sigue viajando ======
+
+describe('run — imagen historica vs imagen del burst (5C.5A)', () => {
+  it('3 · la foto del burst llega como input_image y NO se anuncia ademas', async () => {
+    store.seedConversation();
+    // El historial ya tiene la foto: se persiste antes de que corra el turno.
+    store.history = [
+      {
+        actor: 'customer',
+        role: 'user',
+        content: null,
+        contentType: 'image',
+        messageTimestamp: '2026-08-15T12:00:00.000Z',
+      },
+    ];
+    const model = fakeModel({ ok: true, text: 'se ve rica', model: 'gpt-fake' });
+
+    const foto = inboundImagen();
+    await runAgentTurn(
+      foto,
+      deps({ model: model.model, send: fakeSend().send, media: resolverOk().port }),
+      [foto],
+    );
+
+    const dump = JSON.stringify(model.calls[0]);
+    // Los pixeles SI viajan...
+    expect(dump).toContain('input_image');
+    // ...y no se dice ademas que "no se puede ver": el modelo la esta viendo.
+    expect(dump).not.toContain('No se puede ver en este turno');
+  });
+
+  it('una foto ANTERIOR sin caption si llega como evento, y con la pregunta', async () => {
+    store.seedConversation();
+    // Turno 1 dejo la foto. Turno 2 es solo texto: sus pixeles ya no estan.
+    store.history = [
+      {
+        actor: 'customer',
+        role: 'user',
+        content: null,
+        contentType: 'image',
+        messageTimestamp: '2026-08-15T11:59:00.000Z',
+      },
+    ];
+    const model = fakeModel({ ok: true, text: 'reenviamela porfa', model: 'gpt-fake' });
+
+    const pregunta = inbound({ content: 'Que ves en la imagen que te mande?' });
+    await runAgentTurn(
+      pregunta,
+      deps({ model: model.model, send: fakeSend().send, media: resolverOk().port }),
+      [pregunta],
+    );
+
+    const dump = JSON.stringify(model.calls[0]);
+    // El modelo sabe que hubo una imagen...
+    expect(dump).toContain('el cliente envió una imagen');
+    // ...que no puede ver...
+    expect(dump).toContain('No se puede ver en este turno');
+    // ...y NO se le reinyectan pixeles viejos.
+    expect(dump).not.toContain('input_image');
+    // Ni se descargo nada: la memoria visual historica no existe.
+    expect(JSON.stringify(model.calls[0])).not.toContain('data:image');
+  });
+
+  it('la foto historica no arrastra URL, filename ni metadata al modelo', async () => {
+    store.seedConversation();
+    store.history = [
+      {
+        actor: 'customer',
+        role: 'user',
+        content: null,
+        contentType: 'image',
+        messageTimestamp: '2026-08-15T11:59:00.000Z',
+      },
+    ];
+    const model = fakeModel({ ok: true, text: 'ok', model: 'gpt-fake' });
+
+    const pregunta = inbound({ content: 'y la foto?' });
+    await runAgentTurn(pregunta, deps({ model: model.model, send: fakeSend().send }), [pregunta]);
+
+    const dump = JSON.stringify(model.calls[0]);
+    for (const prohibido of ['http', 'base64', 'media_url', 'sha256', 'foto.jpg', 'image/jpeg']) {
+      expect(dump, prohibido).not.toContain(prohibido);
+    }
+  });
+
+  it('un turno sin imagenes, ni actuales ni historicas, no cambia en nada', async () => {
+    store.seedConversation();
+    const model = fakeModel({ ok: true, text: 'si', model: 'gpt-fake' });
+
+    await runAgentTurn(inbound({ content: 'estan abiertos?' }), deps({ model: model.model }));
+
+    const dump = JSON.stringify(model.calls[0]);
+    expect(dump).not.toContain('envió una imagen');
+    expect(dump).not.toContain('input_image');
+  });
+});

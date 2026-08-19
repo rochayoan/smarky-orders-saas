@@ -8,6 +8,7 @@ import {
   contextWindowStart,
   toAutomationAction,
   CONTEXT_MAX_MESSAGES,
+  CUSTOMER_IMAGE_EVENT_LINE,
   CONTEXT_WINDOW_HOURS,
   SELECTION_CONTEXT_MAX_MESSAGES,
   type ContextMessage,
@@ -893,13 +894,18 @@ describe('contexto — imágenes', () => {
     ]);
   });
 
-  it('16 · una imagen SIN caption no aporta texto histórico', () => {
+  it('16 · una imagen SIN caption deja constancia de que existio (5C.5A)', () => {
+    // Antes desaparecia del contexto: el turno siguiente no sabia que hubiera
+    // existido una foto, y "que ves en la que te mande?" hablaba de nada.
     const historia = [
       msg({ actor: 'customer', content: null, contentType: 'image' }),
       msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
     ];
 
-    expect(buildWorkingContext(historia)).toEqual([{ role: 'user', content: 'hola' }]);
+    expect(buildWorkingContext(historia)).toEqual([
+      { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE },
+      { role: 'user', content: 'hola' },
+    ]);
   });
 
   it('17 · el contexto de selección se comporta igual', () => {
@@ -912,6 +918,7 @@ describe('contexto — imágenes', () => {
 
     expect(contexto).toEqual([
       { role: 'user', content: 'Que hamburguesa es esta?' },
+      { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE },
       { role: 'user', content: 'y de tomar?' },
     ]);
   });
@@ -986,5 +993,136 @@ describe('contexto — imágenes', () => {
 
   it('sin imagen y sin texto no se inventa un entrante vacío', () => {
     expect(buildSelectionContext([], { inboundText: '' })).toEqual([]);
+  });
+});
+
+// == 5C.5A · la foto anterior deja constancia =================================
+
+describe('contexto — imagen historica sin caption (5C.5A)', () => {
+  it('1 · aparece como evento de canal SEGURO, en las dos ventanas', () => {
+    const historia = [
+      msg({ actor: 'customer', content: null, contentType: 'image' }),
+      msg({ actor: 'customer', content: 'Que ves en la imagen que te mande?' }),
+    ];
+
+    const redaccion = buildWorkingContext(historia);
+    const seleccion = buildSelectionContext(historia, {
+      inboundText: 'Que ves en la imagen que te mande?',
+    });
+
+    for (const [cual, contexto] of [['redaccion', redaccion], ['seleccion', seleccion]] as const) {
+      const evento = contexto.find((m) => m.role === 'system');
+      expect(evento, cual).toEqual({ role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE });
+      // Rol `system`: no lo dijo el cliente ni el asistente, ocurrio.
+      expect(contexto.some((m) => m.role === 'user' && texto(m.content) === CUSTOMER_IMAGE_EVENT_LINE), cual).toBe(false);
+    }
+  });
+
+  it('la linea no afirma NADA sobre el contenido visual', () => {
+    // Lo que dice: que hubo una imagen y que aqui no se puede ver. Nada mas.
+    const prohibido = [
+      'hamburguesa', 'producto', 'precio', 'Bs', 'ingrediente', 'gluten',
+      'celiac', 'comprobante', 'pago', 'http', 'jpg', 'jpeg', 'image/',
+      'base64', 'Image attached', 'bytes',
+    ];
+    for (const palabra of prohibido) {
+      expect(CUSTOMER_IMAGE_EVENT_LINE.toLowerCase(), palabra).not.toContain(palabra.toLowerCase());
+    }
+    // Y dice las dos cosas que si son ciertas.
+    expect(CUSTOMER_IMAGE_EVENT_LINE).toContain('envió una imagen');
+    expect(CUSTOMER_IMAGE_EVENT_LINE).toContain('No se puede ver en este turno');
+  });
+
+  it('2 · con caption se conserva el caption REAL, sin evento encima', () => {
+    // El caption ya representa ese turno: anadir una linea seria ruido.
+    const historia = [
+      msg({ actor: 'customer', content: 'Que hamburguesa es esta?', contentType: 'image' }),
+    ];
+
+    expect(buildWorkingContext(historia)).toEqual([
+      { role: 'user', content: 'Que hamburguesa es esta?' },
+    ]);
+  });
+
+  it('3 · las del BURST ACTUAL no se anuncian: sus pixeles van en este turno', () => {
+    const historia = [
+      msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
+      msg({ actor: 'customer', content: null, contentType: 'image' }),
+    ];
+
+    expect(buildWorkingContext(historia, { currentBurstImages: 1 })).toEqual([
+      { role: 'user', content: 'hola' },
+    ]);
+    expect(
+      buildSelectionContext(historia, { inboundText: '', currentBurstImages: 1 }),
+    ).toEqual([{ role: 'user', content: 'hola' }]);
+  });
+
+  it('3b · una HISTORICA sobrevive aunque el burst traiga otra', () => {
+    // Solo se descuenta la ultima: la de antes sigue dejando constancia.
+    const historia = [
+      msg({ actor: 'customer', content: null, contentType: 'image' }), // historica
+      msg({ actor: 'customer', content: 'y esta?', contentType: 'text' }),
+      msg({ actor: 'customer', content: null, contentType: 'image' }), // del burst
+    ];
+
+    expect(buildWorkingContext(historia, { currentBurstImages: 1 })).toEqual([
+      { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE },
+      { role: 'user', content: 'y esta?' },
+    ]);
+  });
+
+  it('7 · el orden historico se preserva', () => {
+    const historia = [
+      msg({ actor: 'customer', content: 'primero', contentType: 'text' }),
+      msg({ actor: 'customer', content: null, contentType: 'image' }),
+      msg({ actor: 'ai', content: 'tercero' }),
+      msg({ actor: 'customer', content: 'cuarto', contentType: 'text' }),
+    ];
+
+    expect(buildWorkingContext(historia)).toEqual([
+      { role: 'user', content: 'primero' },
+      { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE },
+      { role: 'assistant', content: 'tercero' },
+      { role: 'user', content: 'cuarto' },
+    ]);
+  });
+
+  it('4/5/6 · reacciones fuera, prosa del proveedor fuera, sin metadata', () => {
+    const historia = [
+      // Reaccion: 5C.4 intacto.
+      msg({ actor: 'customer', content: REACCION_ADD, contentType: 'unknown' }),
+      // Una imagen cuyo `content` trajera la frase compuesta de Kapso NO puede
+      // existir por la persistencia, pero si existiera no viajaria como evento.
+      msg({ actor: 'customer', content: null, contentType: 'image' }),
+      msg({ actor: 'customer', content: 'hola', contentType: 'text' }),
+    ];
+
+    const contexto = buildWorkingContext(historia);
+    const dump = JSON.stringify(contexto);
+
+    expect(dump).not.toContain('Reacted with');
+    expect(dump).not.toContain('Image attached');
+    expect(dump).not.toContain('http');
+    expect(dump).not.toContain('base64');
+    expect(dump).not.toContain('media_url');
+    expect(dump).not.toContain('sha256');
+    // El evento si esta, una sola vez.
+    expect(contexto.filter((m) => texto(m.content) === CUSTOMER_IMAGE_EVENT_LINE)).toHaveLength(1);
+  });
+
+  it('8 · el recorte sigue contando lo que de verdad viaja', () => {
+    // El evento ocupa un hueco de la ventana, como cualquier mensaje proyectado.
+    const historia = Array.from({ length: 30 }, (_, i) =>
+      i % 2 === 0
+        ? msg({ actor: 'customer', content: null, contentType: 'image' })
+        : msg({ actor: 'customer', content: `t${i}`, contentType: 'text' }),
+    );
+
+    const contexto = buildWorkingContext(historia);
+
+    expect(contexto).toHaveLength(CONTEXT_MAX_MESSAGES);
+    // Y el ultimo sigue siendo el mas reciente: no se reordena nada.
+    expect(texto(contexto[contexto.length - 1].content)).toBe('t29');
   });
 });
