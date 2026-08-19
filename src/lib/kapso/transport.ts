@@ -3,6 +3,7 @@ import {
   buildImagePayload,
   buildLocationRequestPayload,
   buildMenuCtaPayload,
+  buildReadWithTypingPayload,
   buildTextPayload,
   kapsoSendResponseSchema,
 } from './messages';
@@ -33,6 +34,27 @@ export type KapsoSendResult =
 
 /** Alias histórico (Fase 3.3A): el resultado es el mismo para todo envío. */
 export type SendLocationResult = KapsoSendResult;
+
+/**
+ * Presupuesto del acuse de lectura (Fase 6D.2F.5C.6). Corto a propósito: es un
+ * detalle de UX dentro de un turno que ya cuesta ~11 s, y esperar diez segundos
+ * por un doble check azul sería pagar con la respuesta del cliente.
+ */
+export const READ_RECEIPT_TIMEOUT_MS = 2_000;
+
+/**
+ * Desenlace de marcar leído. Deliberadamente NO reutiliza `KapsoSendResult`:
+ * aquel exige `messages[0].id`, y esta llamada no devuelve ningún WAMID porque
+ * no crea ningún mensaje. Reutilizarlo habría convertido cada éxito en
+ * `invalid_response`.
+ */
+export type KapsoReadReceiptResult =
+  | { ok: true; status: number }
+  | {
+      ok: false;
+      error: 'invalid_message_id' | 'http_error' | 'timeout' | 'network_error';
+      status?: number;
+    };
 
 export interface KapsoTransportConfig {
   apiKey: string;
@@ -212,6 +234,71 @@ export function createKapsoTransport(cfg: KapsoTransportConfig) {
       return postMessage(buildMenuCtaPayload(to, options?.menuUrl), {
         phoneNumberId: options?.phoneNumberId,
       });
+    },
+
+    /**
+     * Marca un ENTRANTE como leído y enciende el indicador de escritura, en UNA
+     * sola llamada (Fase 6D.2F.5C.6).
+     *
+     * ── Por qué no pasa por `postMessage` ─────────────────────────────────────
+     *
+     * Porque `postMessage` valida la respuesta contra `kapsoSendResponseSchema`,
+     * que exige `messages[0].id`. Aquí no se crea ningún mensaje y no hay WAMID
+     * que devolver: pasar por ahí habría clasificado cada éxito como
+     * `invalid_response`, y el fallo habría sido invisible — un log de error
+     * sobre una operación que en realidad funcionó.
+     *
+     * ── El éxito es el STATUS, no la forma del cuerpo ─────────────────────────
+     *
+     * Cualquier 2xx cuenta. No se parsea el JSON, no se exige `{"success":true}`
+     * y un cuerpo vacío o inesperado no convierte un 2xx en error. Es lo
+     * correcto para algo cosmético: el proveedor puede cambiar la forma de su
+     * respuesta sin que se nos apague un acuse de lectura que sí funcionaba.
+     *
+     * No lanza NUNCA. Un fallo aquí no puede tumbar un turno del agente.
+     */
+    async markAsReadWithTyping(
+      inboundWamid: string,
+      options?: SendOptions,
+    ): Promise<KapsoReadReceiptResult> {
+      let payload: ReturnType<typeof buildReadWithTypingPayload>;
+      try {
+        payload = buildReadWithTypingPayload(inboundWamid);
+      } catch {
+        // WAMID vacío: no se gasta una petición.
+        return { ok: false, error: 'invalid_message_id' };
+      }
+
+      const phoneNumberId = options?.phoneNumberId || cfg.phoneNumberId;
+      const timeoutMs = options?.timeoutMs ?? READ_RECEIPT_TIMEOUT_MS;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const res = await fetchImpl(`${cfg.baseUrl}/${phoneNumberId}/messages`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': cfg.apiKey,
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        // El cuerpo no se lee: no hay nada ahí que necesitemos, y no leerlo es
+        // una razón menos para que algo falle.
+        return res.ok
+          ? { ok: true, status: res.status }
+          : { ok: false, error: 'http_error', status: res.status };
+      } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+          return { ok: false, error: 'timeout' };
+        }
+        return { ok: false, error: 'network_error' };
+      } finally {
+        clearTimeout(timer);
+      }
     },
   };
 }

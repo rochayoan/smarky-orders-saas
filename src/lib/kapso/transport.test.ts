@@ -611,3 +611,159 @@ describe('createKapsoTransport.sendImage (6D.1)', () => {
     expect(captured).toHaveLength(0);
   });
 });
+
+// == 5C.6 · acuse de lectura + "escribiendo..." ==============================
+
+const WAMID_IN = 'wamid.HBgLNTk_INBOUND_1';
+
+describe('createKapsoTransport.markAsReadWithTyping', () => {
+  it('2/18 · UNA sola llamada con el body EXACTO del contrato', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { success: true }, captured),
+    });
+
+    const res = await client.markAsReadWithTyping(WAMID_IN);
+
+    expect(res).toEqual({ ok: true, status: 200 });
+    // UNA peticion: read y typing van juntos, no en dos viajes.
+    expect(captured).toHaveLength(1);
+    expect(captured[0].url).toBe('https://api.kapso.ai/meta/whatsapp/v24.0/pnid-1/messages');
+    expect(captured[0].method).toBe('POST');
+    expect(captured[0].headers['x-api-key']).toBe('test-api-key');
+    expect(captured[0].body).toEqual({
+      messaging_product: 'whatsapp',
+      status: 'read',
+      message_id: WAMID_IN,
+      typing_indicator: { type: 'text' },
+    });
+    // No lleva `to`: el destinatario sale del mensaje que se marca.
+    expect(captured[0].body).not.toHaveProperty('to');
+  });
+
+  it('responde por el phone_number_id del evento, no por el del entorno', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { success: true }, captured),
+    });
+
+    await client.markAsReadWithTyping(WAMID_IN, { phoneNumberId: 'pnid-otro' });
+
+    expect(captured[0].url).toBe('https://api.kapso.ai/meta/whatsapp/v24.0/pnid-otro/messages');
+  });
+
+  it('10/11/12 · CUALQUIER 2xx es exito, sea cual sea el cuerpo', async () => {
+    // Es la trampa que habria escondido `kapsoSendResponseSchema`: exige
+    // `messages[0].id`, que aqui no existe, y habria convertido cada exito en
+    // `invalid_response`.
+    const cuerpos: [string, unknown, number][] = [
+      ['{"success":true}', { success: true }, 200],
+      ['otro JSON valido', { whatever: 'algo', nested: { x: 1 } }, 200],
+      ['sin body', null, 200],
+      ['array', [], 200],
+      ['204 sin contenido', null, 204],
+      ['202 aceptado', { queued: true }, 202],
+    ];
+
+    for (const [nombre, body, status] of cuerpos) {
+      const client = createKapsoTransport({ ...CONFIG, fetchImpl: fakeFetch(status, body) });
+      expect(await client.markAsReadWithTyping(WAMID_IN), nombre).toEqual({ ok: true, status });
+    }
+  });
+
+  it('el cuerpo de la respuesta NI SE LEE', async () => {
+    // Un `json()` que lanzara no puede convertir un 2xx en fallo.
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: (async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new Error('no es json');
+          },
+        }) as unknown as Response) as typeof fetch,
+    });
+
+    expect(await client.markAsReadWithTyping(WAMID_IN)).toEqual({ ok: true, status: 200 });
+  });
+
+  it('13/14 · 4xx y 5xx son fallos tipados, con su status', async () => {
+    for (const status of [400, 401, 404, 429, 500, 503]) {
+      const client = createKapsoTransport({ ...CONFIG, fetchImpl: fakeFetch(status, {}) });
+      expect(await client.markAsReadWithTyping(WAMID_IN), String(status)).toEqual({
+        ok: false,
+        error: 'http_error',
+        status,
+      });
+    }
+  });
+
+  it('15 · el timeout es propio y corto: 2 s, no los 10 del envio', async () => {
+    let recibido: number | undefined;
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        // Se mide el presupuesto observando cuando aborta la senal.
+        const signal = init?.signal;
+        return await new Promise<Response>((_resolve, reject) => {
+          const t0 = Date.now();
+          signal?.addEventListener('abort', () => {
+            recibido = Date.now() - t0;
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          });
+        });
+      }) as typeof fetch,
+    });
+
+    const res = await client.markAsReadWithTyping(WAMID_IN, { timeoutMs: 20 });
+
+    expect(res).toEqual({ ok: false, error: 'timeout' });
+    expect(recibido).toBeLessThan(500);
+  });
+
+  it('un fallo de red es tipado, no una excepcion', async () => {
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: (async () => {
+        throw new Error('ECONNRESET');
+      }) as typeof fetch,
+    });
+
+    expect(await client.markAsReadWithTyping(WAMID_IN)).toEqual({
+      ok: false,
+      error: 'network_error',
+    });
+  });
+
+  it('un WAMID vacio no gasta una peticion', async () => {
+    const captured: Captured[] = [];
+    const client = createKapsoTransport({
+      ...CONFIG,
+      fetchImpl: fakeFetch(200, { success: true }, captured),
+    });
+
+    for (const vacio of ['', '   ']) {
+      expect(await client.markAsReadWithTyping(vacio), JSON.stringify(vacio)).toEqual({
+        ok: false,
+        error: 'invalid_message_id',
+      });
+    }
+    expect(captured).toHaveLength(0);
+  });
+
+  it('17 · el envio normal no cambia: sigue exigiendo messages[0].id', async () => {
+    // Guardia: relajar la validacion del acuse no puede relajar la del envio,
+    // donde el WAMID SI es la prueba de que el mensaje salio.
+    const client = createKapsoTransport({ ...CONFIG, fetchImpl: fakeFetch(200, { success: true }) });
+
+    expect(await client.sendText('59170000001', 'hola')).toEqual({
+      ok: false,
+      error: 'invalid_response',
+    });
+  });
+});

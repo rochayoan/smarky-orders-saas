@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  buildReadWithTypingPayload,
   buildImagePayload,
   buildLocationRequestPayload,
   buildTextPayload,
@@ -136,5 +137,33 @@ describe('buildImagePayload (6D.1)', () => {
 
   it('PAYMENT_QR_URL es la URL pública https del QR fijo', () => {
     expect(PAYMENT_QR_URL).toBe('https://la-fija-orders.vercel.app/payment/qr.png');
+  });
+});
+
+describe('buildReadWithTypingPayload (5C.6)', () => {
+  it('la forma EXACTA del contrato oficial de Kapso', () => {
+    expect(buildReadWithTypingPayload('wamid.ABC')).toEqual({
+      messaging_product: 'whatsapp',
+      status: 'read',
+      message_id: 'wamid.ABC',
+      typing_indicator: { type: 'text' },
+    });
+  });
+
+  it('read y typing van en el MISMO cuerpo: una llamada, no dos', () => {
+    const payload = buildReadWithTypingPayload('wamid.ABC');
+
+    expect(payload.status).toBe('read');
+    expect(payload.typing_indicator.type).toBe('text');
+  });
+
+  it('no lleva `to`: el destinatario sale del mensaje que se marca', () => {
+    expect(buildReadWithTypingPayload('wamid.ABC')).not.toHaveProperty('to');
+  });
+
+  it('un WAMID vacio lanza, para que el transporte no gaste una peticion', () => {
+    for (const vacio of ['', '   ']) {
+      expect(() => buildReadWithTypingPayload(vacio)).toThrow();
+    }
   });
 });

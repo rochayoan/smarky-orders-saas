@@ -3258,3 +3258,264 @@ describe('run — imagen historica vs imagen del burst (5C.5A)', () => {
     expect(dump).not.toContain('input_image');
   });
 });
+
+// == 5C.6 · acuse de lectura + "escribiendo..." ==============================
+
+/** Puerto de acuse que registra cada llamada. */
+function fakeReadReceipt(
+  result: { ok: boolean; error?: string; status?: number } = { ok: true, status: 200 },
+) {
+  const calls: { wamid: string; phoneNumberId: string }[] = [];
+  return {
+    calls,
+    port: {
+      async markReadAndTyping(wamid: string, phoneNumberId: string) {
+        calls.push({ wamid, phoneNumberId });
+        return result;
+      },
+    },
+  };
+}
+
+describe('run — acuse de lectura: solo cuando la IA VA a atender (5C.6)', () => {
+  it('1 · turno elegible y activo: EXACTAMENTE una llamada', async () => {
+    store.seedConversation();
+    const read = fakeReadReceipt();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: fakeSend().send, readReceipt: read.port }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(read.calls).toHaveLength(1);
+  });
+
+  it('2 · se marca el WAMID del ancla y el phone_number_id del evento', async () => {
+    store.seedConversation();
+    const read = fakeReadReceipt();
+
+    await runAgentTurn(inbound(), deps({ send: fakeSend().send, readReceipt: read.port }));
+
+    expect(read.calls[0]).toEqual({ wamid: WAMID_IN, phoneNumberId: 'pnid-1' });
+  });
+
+  it('3 · un lote de 3 produce UNA llamada, con el WAMID del ancla', async () => {
+    store.seedConversation();
+    const read = fakeReadReceipt();
+
+    const m1 = inbound({ providerMessageId: 'wamid.B1', content: 'hola' });
+    const m2 = inbound({ providerMessageId: 'wamid.B2', content: 'estan?' });
+    const ancla = inbound({ providerMessageId: 'wamid.B3', content: 'me atienden?' });
+
+    await runAgentTurn(
+      ancla,
+      deps({ send: fakeSend().send, readReceipt: read.port }),
+      [m1, m2, ancla],
+    );
+
+    expect(read.calls).toHaveLength(1);
+    expect(read.calls[0].wamid).toBe('wamid.B3');
+  });
+
+  it('4 · conversación PAUSADA: cero llamadas', async () => {
+    store.seedConversation('paused');
+    const read = fakeReadReceipt();
+
+    const result = await runAgentTurn(inbound(), deps({ readReceipt: read.port }));
+
+    expect(result).toMatchObject({ reason: 'paused' });
+    expect(read.calls).toEqual([]);
+  });
+
+  it('5 · TAKEOVER humano: cero. Lo atiende una persona, no nosotros', async () => {
+    // El takeover se materializa como state paused con
+    // pause_reason=human_whatsapp_business_app.
+    store.seedConversation('paused');
+    const read = fakeReadReceipt();
+
+    await runAgentTurn(inbound({ content: 'sigue ahi?' }), deps({ readReceipt: read.port }));
+
+    expect(read.calls).toEqual([]);
+  });
+
+  it('6 · DUPLICADO: cero en la reentrega', async () => {
+    store.seedConversation();
+    const read = fakeReadReceipt();
+    const d = deps({ send: fakeSend().send, readReceipt: read.port });
+
+    await runAgentTurn(inbound(), d);
+    expect(read.calls).toHaveLength(1);
+
+    const segundo = await runAgentTurn(inbound(), d);
+
+    expect(segundo.result).toBe('duplicate');
+    // Sigue habiendo UNA sola: la reentrega no vuelve a marcar.
+    expect(read.calls).toHaveLength(1);
+  });
+
+  it('7 · REACCIÓN: cero', async () => {
+    store.seedConversation();
+    const read = fakeReadReceipt();
+
+    const result = await runAgentTurn(
+      inbound({ contentType: 'unknown', content: null }),
+      deps({ readReceipt: read.port }),
+    );
+
+    expect(result).toEqual({ result: 'skipped', reason: 'unsupported_content' });
+    expect(read.calls).toEqual([]);
+  });
+
+  it('8 · no elegible: cero, en todas sus formas', async () => {
+    const casos = [
+      ['AI_ENABLED=false', { enabled: false, accessMode: 'allowlist', testPhones: [PHONE], hasApiKey: true }],
+      ['telefono fuera', { enabled: true, accessMode: 'allowlist', testPhones: [OTRO_PHONE], hasApiKey: true }],
+      ['sin clave', { enabled: true, accessMode: 'allowlist', testPhones: [PHONE], hasApiKey: false }],
+    ] as const;
+
+    for (const [caso, config] of casos) {
+      store = new FakeStore();
+      store.seedConversation();
+      const read = fakeReadReceipt();
+
+      await runAgentTurn(inbound(), deps({ config, readReceipt: read.port }));
+
+      expect(read.calls, caso).toEqual([]);
+    }
+  });
+
+  it('8b · contenido no elegible (audio, video, documento, sticker): cero', async () => {
+    for (const contentType of ['audio', 'video', 'document', 'sticker'] as const) {
+      store = new FakeStore();
+      store.seedConversation();
+      const read = fakeReadReceipt();
+
+      await runAgentTurn(
+        inbound({ contentType, content: null }),
+        deps({ readReceipt: read.port }),
+      );
+
+      expect(read.calls, contentType).toEqual([]);
+    }
+  });
+
+  it('8c · sin conversación previa: cero', async () => {
+    const read = fakeReadReceipt();
+
+    const result = await runAgentTurn(inbound(), deps({ readReceipt: read.port }));
+
+    expect(result).toMatchObject({ reason: 'no_conversation' });
+    expect(read.calls).toEqual([]);
+  });
+
+  it('9 · sin phone_number_id no se marca, y el turno CONTINÚA', async () => {
+    // Va en la RUTA del endpoint. Marcar por el numero equivocado es peor que
+    // no marcar.
+    store.seedConversation();
+    const read = fakeReadReceipt();
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ providerPhoneNumberId: null }),
+      deps({ send: send.send, readReceipt: read.port }),
+    );
+
+    expect(read.calls).toEqual([]);
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+  });
+});
+
+describe('run — el acuse es BEST-EFFORT de verdad (5C.6)', () => {
+  it('13/14/15 · un fallo NO cambia el desenlace del run', async () => {
+    const fallos = [
+      { ok: false, error: 'http_error', status: 400 },
+      { ok: false, error: 'http_error', status: 500 },
+      { ok: false, error: 'timeout' },
+      { ok: false, error: 'network_error' },
+      { ok: false, error: 'not_configured' },
+    ];
+
+    for (const fallo of fallos) {
+      store = new FakeStore();
+      store.seedConversation();
+      const read = fakeReadReceipt(fallo);
+      const send = fakeSend();
+
+      const result = await runAgentTurn(
+        inbound(),
+        deps({ send: send.send, readReceipt: read.port }),
+      );
+
+      const etiqueta = `${fallo.error}${fallo.status ?? ''}`;
+      expect(result.result, etiqueta).toBe('replied');
+      expect(send.calls, etiqueta).toHaveLength(1);
+      // El run cierra limpio: ni el estado ni el error_code se enteran.
+      expect(store.runs[0].status, etiqueta).toBe('completed');
+      expect(store.runs[0].errorCode, etiqueta).toBeNull();
+    }
+  });
+
+  it('un puerto que LANZA tampoco tumba el turno', async () => {
+    store.seedConversation();
+    const send = fakeSend();
+    const explota = {
+      async markReadAndTyping(): Promise<{ ok: boolean }> {
+        throw new Error('boom');
+      },
+    };
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: send.send, readReceipt: explota }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(store.runs[0].status).toBe('completed');
+  });
+
+  it('16 · no crea ningún agent_message', async () => {
+    store.seedConversation();
+    const read = fakeReadReceipt();
+
+    await runAgentTurn(inbound(), deps({ send: fakeSend().send, readReceipt: read.port }));
+
+    // Solo el saliente de IA. El acuse no es un mensaje conversacional.
+    expect(store.messages).toHaveLength(1);
+    expect(store.messages[0].actor).toBe('ai');
+  });
+
+  it('sin puerto cableado el turno funciona exactamente igual', async () => {
+    store.seedConversation();
+    const send = fakeSend();
+
+    const result = await runAgentTurn(inbound(), deps({ send: send.send }));
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+  });
+
+  it('se marca ANTES del modelo, no después de responder', async () => {
+    // El sentido del acuse es que el cliente lo vea YA, no 11 s mas tarde.
+    store.seedConversation();
+    const orden: string[] = [];
+    const model: AgentModel = {
+      model: 'gpt-fake',
+      async complete() {
+        orden.push('modelo');
+        return { ok: true, text: 'hola', model: 'gpt-fake' };
+      },
+    };
+    const read = {
+      async markReadAndTyping() {
+        orden.push('read');
+        return { ok: true, status: 200 };
+      },
+    };
+
+    await runAgentTurn(inbound(), deps({ model, send: fakeSend().send, readReceipt: read }));
+
+    expect(orden[0]).toBe('read');
+  });
+});

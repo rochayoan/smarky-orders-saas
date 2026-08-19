@@ -208,3 +208,41 @@ export const kapsoSendResponseSchema = z.object({
 });
 
 export type KapsoSendResponse = z.infer<typeof kapsoSendResponseSchema>;
+
+
+/**
+ * ACUSE DE LECTURA con indicador de escritura (Fase 6D.2F.5C.6).
+ *
+ * Contrato oficial de Kapso, sobre el MISMO endpoint de mensajes: marcar leído
+ * no tiene ruta propia, es otro cuerpo en `/{phone_number_id}/messages`.
+ *
+ *     { messaging_product, status: 'read', message_id, typing_indicator }
+ *
+ * ── Por qué van juntos y no en dos llamadas ─────────────────────────────────
+ *
+ * Porque el contrato los pone en el mismo cuerpo. Separarlos serían dos viajes
+ * de red dentro de un turno que ya cuesta ~11 s, para conseguir exactamente lo
+ * mismo. Y el orden natural es el correcto: el cliente ve el doble check y los
+ * puntos suspensivos a la vez, que es justo lo que ocurre cuando lee una persona.
+ *
+ * `typing_indicator` se descarta solo —al enviar nosotros el mensaje, o a los
+ * ~25 s— así que NO hay que apagarlo. No existe un "stop typing" que se nos
+ * pueda quedar colgado si el turno muere a mitad: ese es el motivo por el que
+ * esto puede ser best-effort sin dejar basura.
+ *
+ * `message_id` es el WAMID del ENTRANTE. No lleva `to`: el destinatario se
+ * deduce del mensaje que se marca.
+ */
+export function buildReadWithTypingPayload(inboundWamid: string) {
+  if (inboundWamid.trim() === '') {
+    throw new Error('buildReadWithTypingPayload: inboundWamid must not be empty');
+  }
+  return {
+    messaging_product: 'whatsapp',
+    status: 'read',
+    message_id: inboundWamid,
+    typing_indicator: {
+      type: 'text',
+    },
+  } as const;
+}

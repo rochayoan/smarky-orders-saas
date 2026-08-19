@@ -16,7 +16,7 @@ import { handleHumanTakeover, humanTakeoverPauseMinutes } from './control/takeov
 import { resolveExpiredPause } from './control/pause-expiry';
 import { resumeAgentConversation } from './control/resume';
 import { persistCustomerInbound } from './memory/persist-inbound';
-import { runAgentTurn } from './core/run';
+import { runAgentTurn, type AgentReadReceiptPort } from './core/run';
 import { createOpenAiModel, OPENAI_DEFAULT_MODEL } from './openai/adapter';
 import { createKapsoMediaResolver } from '@/lib/kapso/media-resolver';
 import { LA_FIJA_MAX_OUTPUT_TOKENS, LA_FIJA_SYSTEM_PROMPT } from './business/prompt';
@@ -92,6 +92,9 @@ export function createAgentChannel(): AgentChannelPort {
           // Vision (5C.5). Su ausencia sería el interruptor de apagado: sin
           // resolver, el turno no mira ninguna foto y avisa de que no pudo.
           media: createKapsoMediaResolver(),
+          // Acuse de lectura + "escribiendo…" (5C.6). Best-effort: el core no
+          // mira el resultado y su ausencia no es un error.
+          readReceipt: createKapsoReadReceiptPort(),
         },
         burst,
       );
@@ -202,6 +205,32 @@ function createKapsoSendPort(): AgentSendPort {
       return result.ok
         ? { ok: true, wamid: result.wamid }
         : { ok: false, error: result.error, status: result.status };
+    },
+  };
+}
+
+/**
+ * Acuse de lectura + indicador de escritura (Fase 6D.2F.5C.6).
+ *
+ * Traduce el resultado tipado del transporte a la forma mínima que el core
+ * espera. Se traga cualquier excepción —incluida la de configuración que lanza
+ * `getKapsoClient()` si faltan credenciales— porque el contrato del puerto es
+ * no lanzar: el turno tiene que seguir aunque esto no funcione.
+ */
+function createKapsoReadReceiptPort(): AgentReadReceiptPort {
+  return {
+    async markReadAndTyping(inboundWamid, phoneNumberId) {
+      try {
+        const result = await getKapsoClient().markAsReadWithTyping(inboundWamid, {
+          phoneNumberId,
+        });
+        return result.ok
+          ? { ok: true, status: result.status }
+          : { ok: false, error: result.error, status: result.status };
+      } catch {
+        // Sin `error.message`: podría traer detalle técnico del cliente HTTP.
+        return { ok: false, error: 'not_configured' };
+      }
     },
   };
 }

@@ -107,7 +107,26 @@ export interface AgentTurnDeps {
    * Production nadie lo pasa.
    */
   mediaLimits?: TurnMediaLimits;
+  /**
+   * Acuse de lectura + indicador de escritura (Fase 6D.2F.5C.6). Ausente = el
+   * turno no marca nada y se comporta exactamente como antes: es el interruptor
+   * de apagado, y su ausencia NO es un error.
+   */
+  readReceipt?: AgentReadReceiptPort;
   now?: () => string;
+}
+
+/**
+ * Puerto del ACUSE DE LECTURA (Fase 6D.2F.5C.6).
+ *
+ * Devuelve un resultado tipado y NUNCA lanza: quien lo implemente tiene que
+ * tragarse sus propios errores. Un doble check azul no puede tumbar un turno.
+ */
+export interface AgentReadReceiptPort {
+  markReadAndTyping(
+    inboundWamid: string,
+    phoneNumberId: string,
+  ): Promise<{ ok: boolean; error?: string; status?: number }>;
 }
 
 /**
@@ -244,6 +263,58 @@ async function resolveBurstImages(
   }
 
   return { parts, failures };
+}
+
+/**
+ * Marca el entrante como leído y enciende «escribiendo…». Best-effort absoluto.
+ *
+ * Se llama con el WAMID del ANCLA y una sola vez por turno, aunque la entrega
+ * haya traído un lote: el ancla es el mensaje que la IA está atendiendo y del
+ * que sale `source_message_id`. Marcar los demás elementos sería marcar
+ * mensajes que pudo atender una ruta determinística —o una reacción—, y no se
+ * apoya en ningún comportamiento implícito del proveedor sobre «los anteriores».
+ *
+ * No devuelve nada A PROPÓSITO: si devolviera algo, alguien acabaría
+ * ramificando sobre ello. Los fallos solo existen en el log.
+ */
+async function markReadBestEffort(
+  message: ProvenanceMessage,
+  deps: AgentTurnDeps,
+  runId: string,
+): Promise<void> {
+  const puerto = deps.readReceipt;
+  const wamid = message.providerMessageId;
+  const phoneNumberId = message.providerPhoneNumberId;
+
+  // Sin puerto cableado no hay acuse. Sin `phone_number_id` tampoco: va en la
+  // RUTA del endpoint, y el del entorno podría ser otro número — marcar por el
+  // número equivocado es peor que no marcar.
+  if (!puerto || wamid === null || phoneNumberId === null || phoneNumberId === '') return;
+
+  log.info('agent_read_typing_attempt', { runId, has_phone_number_id: true });
+
+  const empezado = Date.now();
+  try {
+    const resultado = await puerto.markReadAndTyping(wamid, phoneNumberId);
+    log.info('agent_read_typing_result', {
+      runId,
+      ok: resultado.ok,
+      duration_ms: Date.now() - empezado,
+      ...(resultado.error === undefined ? {} : { error: resultado.error }),
+      ...(resultado.status === undefined
+        ? {}
+        : { status_class: `${Math.floor(resultado.status / 100)}xx` }),
+    });
+  } catch {
+    // El puerto no debería lanzar, pero si lo hiciera, el turno sigue. Un doble
+    // check azul jamás puede costar la respuesta del cliente.
+    log.warn('agent_read_typing_result', {
+      runId,
+      ok: false,
+      error: 'threw',
+      duration_ms: Date.now() - empezado,
+    });
+  }
 }
 
 /**
@@ -422,6 +493,29 @@ export async function runAgentTurn(
     });
     return { result: 'skipped', reason: 'paused', runId };
   }
+
+  // ── 5b. ACUSE DE LECTURA + "escribiendo…" (Fase 6D.2F.5C.6) ───────────────
+  //
+  // AQUÍ y no antes. Este punto es la primera vez en todo el pipeline en que
+  // «la IA va a atender este mensaje» es verdad, y lo es porque TODO lo que
+  // podría desmentirlo ya se comprobó y devolvió:
+  //
+  //   gate de acceso (1) · datos mínimos (2) · tipo elegible (2b) ·
+  //   conversación existente (3) · idempotencia (4) · pausa y takeover (5)
+  //
+  // Marcar antes de cualquiera de esas barreras sería decirle al cliente «te
+  // leímos» sobre un mensaje que quizá tenía que atender una persona. El
+  // entrante, además, ya está persistido: lo hizo el webhook antes de llamar
+  // aquí, así que el acuse nunca va por delante del registro.
+  //
+  // BEST-EFFORT, y de verdad: el resultado no se mira. No cambia el estado del
+  // run, no escribe `error_code`, no impide el modelo ni el envío, y no deja
+  // ninguna fila. Es UX, no lógica de negocio.
+  //
+  // El indicador de escritura se apaga solo —al enviar nosotros la respuesta, o
+  // a los ~25 s—, así que un turno que muera a mitad no deja al cliente viendo
+  // «escribiendo…» para siempre. Por eso esto puede fallar sin dejar basura.
+  await markReadBestEffort(message, deps, runId);
 
   // 6. Ventanas de contexto. UNA lectura de la base, dos proyecciones: decidir
   // y redactar no necesitan lo mismo, y `buildSelectionContext` explica por qué.
