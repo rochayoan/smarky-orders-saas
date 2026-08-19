@@ -19,6 +19,11 @@ import { persistCustomerInbound } from './memory/persist-inbound';
 import { runAgentTurn, type AgentReadReceiptPort } from './core/run';
 import { createOpenAiModel, OPENAI_DEFAULT_MODEL } from './openai/adapter';
 import { createKapsoMediaResolver } from '@/lib/kapso/media-resolver';
+import {
+  guardPauseMinutes,
+  parseGuardMode,
+  type AgentGuardConfig,
+} from '@/lib/agent/guard/config';
 import { LA_FIJA_MAX_OUTPUT_TOKENS, LA_FIJA_SYSTEM_PROMPT } from './business/prompt';
 import {
   parseAccessMode,
@@ -95,6 +100,9 @@ export function createAgentChannel(): AgentChannelPort {
           // Acuse de lectura + "escribiendo…" (5C.6). Best-effort: el core no
           // mira el resultado y su ausencia no es un error.
           readReceipt: createKapsoReadReceiptPort(),
+          // Conversation Guard (6D.2F.6). El modo llega ya interpretado: el
+          // core no lee el entorno, igual que no lo lee para el prompt.
+          guard: readGuardConfig(),
         },
         burst,
       );
@@ -178,6 +186,21 @@ function readAgentEnv(): {
     testPhones: parseTestPhones(env.AI_TEST_PHONES ?? env.AI_TEST_PHONE),
     apiKey: env.OPENAI_API_KEY ?? null,
     model: env.OPENAI_MODEL ?? OPENAI_DEFAULT_MODEL,
+  };
+}
+
+/**
+ * Configuración del Conversation Guard leída del entorno (Fase 6D.2F.6).
+ *
+ * Los dos valores caen a un default seguro ante cualquier basura: `observe`
+ * —que mide sin actuar— y 30 minutos. Ninguna variable mal escrita puede
+ * pausar a un cliente, y ninguna variable ausente puede tumbar el webhook.
+ */
+function readGuardConfig(): AgentGuardConfig {
+  const env = getServerEnv();
+  return {
+    mode: parseGuardMode(env.AI_GUARD_MODE),
+    pauseMinutes: guardPauseMinutes(env.AI_GUARD_PAUSE_MINUTES),
   };
 }
 

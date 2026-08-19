@@ -1,8 +1,10 @@
 import type { ProvenanceMessage } from '@/lib/kapso/channel/provenance';
+import { GUARD_PAUSE_REASON_PREFIX } from '@/lib/agent/guard/config';
 import {
   PAUSE_REASON_HUMAN_BUSINESS_APP,
   type AgentStore,
   type HumanTakeoverResult,
+  type TakeoverPauseOutcome,
 } from '@/lib/agent/core/types';
 
 /**
@@ -210,13 +212,36 @@ export async function handleHumanTakeover(
   // El guard de tipo va en el store: solo se renueva una pausa que sea de este
   // mismo takeover. Una pausa indefinida puesta a mano desde otro sitio no se
   // convierte en temporal porque alguien escriba desde la app.
+  let pauseOutcome: TakeoverPauseOutcome = pause;
   if (pause === 'already_paused' && inserted === 'inserted') {
-    await store.renewPause({
+    const renewed = await store.renewPause({
       agentConversationId: conversation.id,
       pauseExpiresAt,
       reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
       source: 'business_app',
     });
+
+    // ── Un takeover humano GANA a una pausa del Guard (Fase 6D.2F.6) ────────
+    //
+    // `not_renewable` significa "la pausa vigente es de otro tipo". Para un "IA
+    // OFF" indefinido del panel esa negativa es la respuesta correcta y aquí no
+    // cambia nada: `takeOverPause` solo entra sobre motivos `guard.*`.
+    //
+    // Para una pausa del Guard, en cambio, quedarse quieto era un agujero real:
+    // el Guard pausa 30 min, la persona escribe en el minuto 29, y al 30 el
+    // agente volvía a hablar por encima de ella. La pausa automática la puso una
+    // heurística nuestra; quien está atendiendo es una persona. Gana la persona.
+    if (renewed === 'not_renewable') {
+      const takenOver = await store.takeOverPause({
+        agentConversationId: conversation.id,
+        fromReasonPrefix: GUARD_PAUSE_REASON_PREFIX,
+        pausedAt: messageTimestamp,
+        pauseExpiresAt,
+        reason: PAUSE_REASON_HUMAN_BUSINESS_APP,
+        source: 'business_app',
+      });
+      if (takenOver === 'taken_over') pauseOutcome = 'taken_over';
+    }
   }
 
   const controlEvent = await store.insertControlEvent({
@@ -236,7 +261,7 @@ export async function handleHumanTakeover(
     result: 'ok',
     conversationId: conversation.id,
     message: inserted,
-    pause,
+    pause: pauseOutcome,
     controlEvent,
   };
 }

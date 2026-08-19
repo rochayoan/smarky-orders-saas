@@ -1,4 +1,9 @@
-import { RESUME_REASON_TAKEOVER_EXPIRED, type AgentStore } from '@/lib/agent/core/types';
+import { GUARD_PAUSE_REASON_PREFIX } from '@/lib/agent/guard/config';
+import {
+  RESUME_REASON_GUARD_EXPIRED,
+  RESUME_REASON_TAKEOVER_EXPIRED,
+  type AgentStore,
+} from '@/lib/agent/core/types';
 import { isPauseExpired } from './pause-gate';
 import { resumeAgentConversation, type ResumeAttribution } from './resume';
 
@@ -48,6 +53,29 @@ export const EXPIRED_TAKEOVER_RESUME: ResumeAttribution = {
   reason: RESUME_REASON_TAKEOVER_EXPIRED,
 };
 
+/** Resume automático al vencer una pausa del Conversation Guard (6D.2F.6). */
+export const EXPIRED_GUARD_RESUME: ResumeAttribution = {
+  source: 'system',
+  reason: RESUME_REASON_GUARD_EXPIRED,
+};
+
+/**
+ * A qué se atribuye ESTE resume.
+ *
+ * No es cosmético. `agent_control_events` es append-only y es la única fuente
+ * para reconstruir por qué el agente calló y por qué volvió; escribir
+ * `human_takeover_expired` al vencer una pausa automática nuestra sería meter un
+ * dato falso en un registro de auditoría, y sin forma de distinguirlo después.
+ *
+ * El motivo de la pausa ya viaja en el estado que se acaba de leer, así que
+ * decidirlo no cuesta ninguna consulta nueva.
+ */
+function attributionFor(pauseReason: string | null): ResumeAttribution {
+  return pauseReason !== null && pauseReason.startsWith(GUARD_PAUSE_REASON_PREFIX)
+    ? EXPIRED_GUARD_RESUME
+    : EXPIRED_TAKEOVER_RESUME;
+}
+
 export type PauseExpiryOutcome =
   /** No estaba pausada, o su pausa sigue vigente. No se escribió nada. */
   | 'not_expired'
@@ -79,7 +107,7 @@ export async function resolveExpiredPause(
     customerPhone,
     store,
     now,
-    EXPIRED_TAKEOVER_RESUME,
+    attributionFor(state.pauseReason),
   );
 
   if (result.result !== 'ok') return 'no_conversation';

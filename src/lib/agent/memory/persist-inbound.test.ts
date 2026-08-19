@@ -101,6 +101,9 @@ class InboundOnlyStore implements AgentStore {
   async renewPause(): Promise<never> {
     throw new Error('el historial entrante no debe renovar ninguna pausa');
   }
+  async takeOverPause(): Promise<never> {
+    throw new Error('el historial entrante no debe tomar el control de una pausa');
+  }
   async resumeConversation(): Promise<never> {
     throw new Error('el historial entrante no debe reanudar');
   }

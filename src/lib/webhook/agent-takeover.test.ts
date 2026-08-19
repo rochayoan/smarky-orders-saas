@@ -26,6 +26,8 @@ import type {
   PauseConversationInput,
   PauseConversationResult,
   RenewPauseInput,
+  TakeOverPauseInput,
+  TakeOverPauseResult,
   RenewPauseResult,
   ResumeConversationInput,
   ResumeConversationResult,
@@ -156,6 +158,22 @@ class MemoryAgentStore implements AgentStore {
     return 'renewed';
   }
 
+  async takeOverPause(input: TakeOverPauseInput): Promise<TakeOverPauseResult> {
+    const row = this.conversations.find((c) => c.id === input.agentConversationId)!;
+    if (row.state !== 'paused' || !row.pause_reason?.startsWith(input.fromReasonPrefix)) {
+      return 'not_applicable';
+    }
+    // Reinicia el reloj salvo que eso acortase la protección; la atribución
+    // cambia siempre. Ver `takeOverPause` en el repositorio real.
+    if (row.pause_expires_at === null || row.pause_expires_at < input.pauseExpiresAt) {
+      row.paused_at = input.pausedAt;
+      row.pause_expires_at = input.pauseExpiresAt;
+    }
+    row.pause_reason = input.reason;
+    row.pause_source = input.source;
+    return 'taken_over';
+  }
+
   async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
     const row = this.conversations.find((c) => c.id === input.agentConversationId)!;
     if (row.state !== 'paused') return 'already_active';
@@ -245,6 +263,7 @@ function failOnce(store: MemoryAgentStore, step: keyof AgentStore): AgentStore {
       guard('touchHumanMessageAt', () => store.touchHumanMessageAt(id, ts)),
     pauseConversation: (i) => guard('pauseConversation', () => store.pauseConversation(i)),
     renewPause: (i) => guard('renewPause', () => store.renewPause(i)),
+    takeOverPause: (i) => guard('takeOverPause', () => store.takeOverPause(i)),
     resumeConversation: (i) => guard('resumeConversation', () => store.resumeConversation(i)),
     insertControlEvent: (i) => guard('insertControlEvent', () => store.insertControlEvent(i)),
     hasResumeEvent: (id, ts) => guard('hasResumeEvent', () => store.hasResumeEvent(id, ts)),

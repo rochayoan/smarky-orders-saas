@@ -38,6 +38,14 @@ export const RESUME_REASON_MANUAL_API = 'manual_api_resume';
  */
 export const RESUME_REASON_TAKEOVER_EXPIRED = 'human_takeover_expired';
 
+/**
+ * Motivo del resume automático al vencer una pausa del Conversation Guard
+ * (6D.2F.6). Distinto del anterior a propósito: en el historial tiene que
+ * poder leerse si calló el agente porque una persona tomó el control o porque
+ * una heurística nuestra lo contuvo. Mismo formato `[A-Za-z0-9._:-]{1,64}`.
+ */
+export const RESUME_REASON_GUARD_EXPIRED = 'guard_pause_expired';
+
 export interface AgentConversationRef {
   id: string;
   state: AgentConversationState;
@@ -128,6 +136,45 @@ export interface RenewPauseInput {
 }
 
 /**
+ * TOMA DE CONTROL de una pausa que NO es humana (Fase 6D.2F.6).
+ *
+ * Existe por un caso concreto y peligroso: el Guard pausa en T0, una persona
+ * escribe desde WhatsApp Business App en T0+29, y en T0+30 vence la pausa del
+ * Guard — el agente volvería a hablar mientras alguien está atendiendo.
+ *
+ * `renewPause` no puede resolverlo: su guard de tipo exige que la pausa vigente
+ * sea del MISMO motivo, y una pausa `guard.*` no lo es, así que devuelve
+ * `not_renewable` y no toca nada. Esa negativa es correcta para un "IA OFF"
+ * indefinido del panel —una decisión explícita de una persona no se convierte
+ * en temporal porque alguien escriba— pero es exactamente lo contrario de lo
+ * que hace falta frente a una pausa automática nuestra.
+ *
+ * Por eso esto es una operación distinta y no un parámetro más de aquella: la
+ * regla que implementa es que un takeover humano GANA a una pausa del Guard.
+ */
+export interface TakeOverPauseInput {
+  agentConversationId: string;
+  /**
+   * Solo se toma el control de una pausa cuyo motivo empiece por esto. Es el
+   * cortafuegos que impide que un mensaje humano pise una pausa del panel: solo
+   * las del Guard llevan el prefijo `guard.`.
+   */
+  fromReasonPrefix: string;
+  /** Inicio del takeover: el instante del mensaje humano. */
+  pausedAt: string;
+  /** Vencimiento nuevo, calculado desde ese mismo instante. */
+  pauseExpiresAt: string;
+  reason: string;
+  source: AgentControlSource;
+}
+
+/**
+ * `taken_over`      la pausa pasó a ser un takeover humano.
+ * `not_applicable`  no estaba pausada, o su pausa no era del Guard. No se tocó.
+ */
+export type TakeOverPauseResult = 'taken_over' | 'not_applicable';
+
+/**
  * `renewed`       el vencimiento se movió hacia adelante.
  * `not_extended`  la pausa es renovable, pero ya vencía DESPUÉS: no se acorta.
  * `not_renewable` no estaba pausada, o la pausa vigente es de otro tipo.
@@ -189,6 +236,12 @@ export interface AgentStore {
    * devuelve `not_renewable` sin escribir nada.
    */
   renewPause(input: RenewPauseInput): Promise<RenewPauseResult>;
+  /**
+   * Convierte una pausa del Guard en un takeover humano. Guardada por
+   * `state='paused'` Y por el prefijo del motivo: cualquier otra pausa —humana
+   * o del panel— sale por `not_applicable` sin escribir nada.
+   */
+  takeOverPause(input: TakeOverPauseInput): Promise<TakeOverPauseResult>;
   /**
    * Transición `paused → active`: limpia TODOS los campos de pausa y sella
    * `resumed_at`. Guardada por `state='paused'`, así que solo una ejecución
@@ -257,6 +310,21 @@ export interface FinishAgentRunInput {
 }
 
 /**
+ * Vista estrecha de un run, para contar turnos (Fase 6D.2F.6).
+ *
+ * `toolRounds` viaja porque es la ÚNICA evidencia durable de que el modelo
+ * llegó a responder: `run.ts` la escribe a 1 justo después de una ronda de
+ * decisión buena. Sin ella no se puede distinguir un `failed` porque OpenAI
+ * devolvió 503 —culpa nuestra— de un `failed` tras un turno real.
+ */
+export interface AgentRunSummary {
+  id: string;
+  status: AgentRunStatus;
+  toolRounds: number;
+  createdAt: string;
+}
+
+/**
  * Acceso a datos del CICLO DE EJECUCIÓN. Separado de `AgentStore` a propósito:
  * persistir historial y controlar pausas son cosas que ocurren siempre,
  * mientras que ejecutar un turno del agente solo ocurre para los mensajes
@@ -283,6 +351,22 @@ export interface AgentRunStore {
     sinceIso: string,
     limit: number,
   ): Promise<ContextMessage[]>;
+  /**
+   * Runs recientes de la conversación, para el Conversation Guard (6D.2F.6).
+   *
+   * Proyección MÍNIMA: lo justo para contar turnos. Sin `source_message_id`
+   * —que es un WAMID—, sin `error_code` y sin nada del contenido. Lo que no se
+   * lee no puede acabar en un log.
+   *
+   * Es la razón por la que el Guard cuenta RUNS y no mensajes: un lote de cinco
+   * mensajes legítimos produce un solo run, así que el turno lógico que hay que
+   * medir ya está materializado en la base y no hay que reconstruirlo.
+   */
+  loadRecentRuns(
+    agentConversationId: string,
+    sinceIso: string,
+    limit: number,
+  ): Promise<AgentRunSummary[]>;
   /** `agent_messages.id` a partir del WAMID; sirve para enlazar el run. */
   findMessageIdByProviderMessageId(providerMessageId: string): Promise<string | null>;
   /** Avanza `first/last_ai_message_at` respetando la pareja que exige 0014. */
@@ -312,7 +396,14 @@ export type TakeoverRejection = 'missing_phone' | 'missing_message_id';
  * no escribió NADA: ni mensaje, ni pausa, ni evento. Es distinto de
  * `already_paused`, que sí intentó pausar y encontró la conversación pausada.
  */
-export type TakeoverPauseOutcome = PauseConversationResult | 'already_applied';
+export type TakeoverPauseOutcome =
+  | PauseConversationResult
+  | 'already_applied'
+  /**
+   * Había una pausa del Guard y este mensaje humano se quedó con ella: motivo,
+   * origen y vencimiento pasan a ser los del takeover. Ver `TakeOverPauseInput`.
+   */
+  | 'taken_over';
 
 export type HumanTakeoverResult =
   | {
@@ -376,7 +467,14 @@ export type AgentTurnSkipReason =
   | 'missing_message_id'
   /** Esta fase es SOLO texto: audio, imagen, documento… no llegan al modelo. */
   | 'unsupported_content'
-  | 'no_conversation';
+  | 'no_conversation'
+  /**
+   * El Conversation Guard pausó la conversación en ESTE turno (6D.2F.6). Se
+   * distingue de `paused` a propósito: aquella dice "alguien tenía el control";
+   * esta dice "acabamos de quitárnoslo nosotros". El run cierra igual, en
+   * `skipped_paused`/`pre_openai`, porque tampoco aquí se gastó nada.
+   */
+  | 'guard_paused';
 
 export type AgentTurnResult =
   /** No se llamó al modelo. Salvo `paused`, tampoco se creó ningún run. */
@@ -390,6 +488,15 @@ export type AgentTurnResult =
    * No hay saliente de IA porque no había texto, y no se inventa uno.
    */
   | { result: 'completed_silent'; runId: string }
+  /**
+   * CONTAINMENT: el texto redactado era idéntico al último que ya mandamos, así
+   * que no se envió (Fase 6D.2F.6).
+   *
+   * No es `completed_silent`: allí el cliente SÍ recibió algo real y por eso el
+   * silencio es una respuesta completa. Aquí no recibió nada, y llamarlo igual
+   * convertiría dos desenlaces opuestos en la misma línea de log.
+   */
+  | { result: 'guard_suppressed'; runId: string }
   | { result: 'failed'; runId: string; error: string }
   /** El envío pudo haber salido. NUNCA se reintenta a ciegas. */
   | { result: 'send_unknown'; runId: string; error: string };

@@ -24,6 +24,7 @@ import type {
   AgentConversationRef,
   AgentPauseState,
   AgentRunStore,
+  AgentRunSummary,
   AgentSendPort,
   AgentStore,
   ClaimAgentRunInput,
@@ -155,6 +156,9 @@ class FakeAgentBackend implements AgentStore, AgentRunStore {
   async renewPause(): Promise<never> {
     throw new Error('el turno del agente jamás renueva una pausa');
   }
+  async takeOverPause(): Promise<never> {
+    throw new Error('el turno del agente jamás toma el control de una pausa');
+  }
   async resumeConversation(): Promise<never> {
     throw new Error('el turno del agente jamás reanuda');
   }
@@ -218,6 +222,11 @@ class FakeAgentBackend implements AgentStore, AgentRunStore {
     run.skippedAtBarrier = input.skippedAtBarrier ?? null;
     if (input.model !== undefined && input.model !== null) run.model = input.model;
     if (input.toolRounds !== undefined) run.toolRounds = input.toolRounds;
+  }
+
+  async loadRecentRuns(): Promise<AgentRunSummary[]> {
+    // Sin Guard cableado en estas pruebas, nunca se llama.
+    return [];
   }
 
   async loadRecentMessages(): Promise<ContextMessage[]> {

@@ -13,6 +13,7 @@ import type {
   PauseConversationInput,
   PauseConversationResult,
   RenewPauseInput,
+  TakeOverPauseResult,
   RenewPauseResult,
   ResumeConversationInput,
   ResumeConversationResult,
@@ -161,6 +162,10 @@ class FakeAgentStore implements AgentStore {
     row.pause_expires_at = input.pauseExpiresAt;
     assertStateInvariant(row);
     return 'renewed';
+  }
+
+  async takeOverPause(): Promise<TakeOverPauseResult> {
+    throw new Error('el resume jamás toma el control de una pausa');
   }
 
   async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {

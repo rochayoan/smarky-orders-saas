@@ -6,6 +6,8 @@ import {
   type AgentTurnDeps,
 } from './run';
 import { CONTEXT_MAX_MESSAGES } from './context';
+import type { AgentGuardConfig } from '@/lib/agent/guard/config';
+import { GUARD_THRESHOLDS } from '@/lib/agent/guard/policy';
 import type {
   AgentModel,
   AgentModelInput,
@@ -24,10 +26,13 @@ import type {
   ClaimAgentRunInput,
   ClaimAgentRunResult,
   FinishAgentRunInput,
+  AgentRunSummary,
   InsertAgentMessageInput,
+  InsertControlEventInput,
   InsertMessageResult,
-
+  PauseConversationInput,
   PauseConversationResult,
+  TakeOverPauseResult,
   UpsertConversationInput,
 } from './types';
 import type { ContextMessage } from './context';
@@ -113,6 +118,12 @@ class FakeStore implements AgentStore, AgentRunStore {
   history: ContextMessage[] = [];
   /** Argumentos con los que se pidió la ventana de contexto. */
   contextQueries: { since: string; limit: number }[] = [];
+  /** Pausas escritas y eventos de control, para el Conversation Guard (6D.2F.6). */
+  pauses: PauseConversationInput[] = [];
+  controlEvents: InsertControlEventInput[] = [];
+  /** Runs que devuelve `loadRecentRuns`. Los siembran los tests del Guard. */
+  recentRuns: AgentRunSummary[] = [];
+  runQueries: { since: string; limit: number }[] = [];
 
   private seq = 0;
 
@@ -166,16 +177,38 @@ class FakeStore implements AgentStore, AgentRunStore {
 
   async touchCustomerMessageAt(): Promise<void> {}
   async touchHumanMessageAt(): Promise<void> {}
-  async pauseConversation(): Promise<PauseConversationResult> {
-    return 'already_paused';
+  async pauseConversation(input: PauseConversationInput): Promise<PauseConversationResult> {
+    const row = this.conversations.find((c) => c.id === input.agentConversationId)!;
+    // UPDATE ... where state='active', igual que 0014.
+    if (row.state !== 'active') return 'already_paused';
+    row.state = 'paused';
+    row.pause_expires_at = input.pauseExpiresAt;
+    this.pauses.push(input);
+    return 'paused';
   }
   async renewPause(): Promise<'renewed' | 'not_extended' | 'not_renewable'> {
     return 'not_renewable';
   }
+  async takeOverPause(): Promise<TakeOverPauseResult> {
+    throw new Error('el turno del agente jamás toma el control de una pausa');
+  }
   async resumeConversation(): Promise<'resumed' | 'already_active'> {
     return 'already_active';
   }
-  async insertControlEvent(): Promise<'inserted' | 'duplicate'> {
+  async insertControlEvent(input: InsertControlEventInput): Promise<'inserted' | 'duplicate'> {
+    // UNIQUE parcial de 0014 (conversación, action, wamid) cuando hay WAMID.
+    if (
+      input.providerMessageId !== null &&
+      this.controlEvents.some(
+        (e) =>
+          e.agentConversationId === input.agentConversationId &&
+          e.action === input.action &&
+          e.providerMessageId === input.providerMessageId,
+      )
+    ) {
+      return 'duplicate';
+    }
+    this.controlEvents.push(input);
     return 'inserted';
   }
   async hasResumeEvent(): Promise<boolean> {
@@ -253,6 +286,15 @@ class FakeStore implements AgentStore, AgentRunStore {
     return this.history
       .filter((m) => m.messageTimestamp >= sinceIso)
       .slice(-limit);
+  }
+
+  async loadRecentRuns(
+    _conversationId: string,
+    sinceIso: string,
+    limit: number,
+  ): Promise<AgentRunSummary[]> {
+    this.runQueries.push({ since: sinceIso, limit });
+    return this.recentRuns.filter((r) => r.createdAt >= sinceIso).slice(0, limit);
   }
 
   async findMessageIdByProviderMessageId(providerMessageId: string): Promise<string | null> {
@@ -3517,5 +3559,533 @@ describe('run — el acuse es BEST-EFFORT de verdad (5C.6)', () => {
     await runAgentTurn(inbound(), deps({ model, send: fakeSend().send, readReceipt: read }));
 
     expect(orden[0]).toBe('read');
+  });
+});
+
+// == 6D.2F.6 · Conversation Guard ============================================
+
+const AHORA_RUN = '2026-08-15T12:00:05.000Z';
+
+function haceMin(minutos: number): string {
+  return new Date(Date.parse(AHORA_RUN) - minutos * 60_000).toISOString();
+}
+
+/** N runs contables, todos dentro de la ventana de 30 min. */
+function runsReales(n: number, minutosAtras = 2): AgentRunSummary[] {
+  return Array.from({ length: n }, (_, i) => ({
+    id: `run-real-${i}`,
+    status: 'completed' as const,
+    toolRounds: 1,
+    createdAt: haceMin(minutosAtras),
+  }));
+}
+
+function guardCfg(over: Partial<AgentGuardConfig> = {}): AgentGuardConfig {
+  return { mode: 'enforce', pauseMinutes: 30, ...over };
+}
+
+function mensajeHistorial(
+  actor: ContextMessage['actor'],
+  content: string | null,
+  minutosAtras: number,
+  contentType: ContextMessage['contentType'] = 'text',
+): ContextMessage {
+  return {
+    actor,
+    role: actor === 'customer' ? 'user' : 'assistant',
+    content,
+    contentType,
+    messageTimestamp: haceMin(minutosAtras),
+  };
+}
+
+describe('run — Conversation Guard: apagado por omisión (6D.2F.6)', () => {
+  it('sin `guard` cableado no se consulta NADA y el turno es el de siempre', async () => {
+    store.seedConversation();
+    const send = fakeSend();
+
+    const result = await runAgentTurn(inbound(), deps({ send: send.send }));
+
+    expect(result.result).toBe('replied');
+    expect(store.runQueries).toEqual([]);
+    expect(store.pauses).toEqual([]);
+  });
+
+  it('`mode: off` tampoco consulta: cero coste', async () => {
+    store.seedConversation();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: fakeSend().send, guard: guardCfg({ mode: 'off' }) }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(store.runQueries).toEqual([]);
+  });
+});
+
+describe('run — Guard: una conversación normal nunca se pausa (6D.2F.6)', () => {
+  it('primer mensaje de un cliente: NORMAL', async () => {
+    store.seedConversation();
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: send.send, guard: guardCfg() }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+    expect(store.pauses).toEqual([]);
+    expect(store.controlEvents).toEqual([]);
+  });
+
+  it('2-3 mensajes rápidos legítimos no activan nada', async () => {
+    store.seedConversation();
+    store.history = [
+      mensajeHistorial('customer', 'hola', 3),
+      mensajeHistorial('ai', 'hola! contame', 3),
+      mensajeHistorial('customer', 'tienen hamburguesas?', 2),
+      mensajeHistorial('ai', 'si, tenemos tres', 2),
+      mensajeHistorial('customer', 'y papas?', 1),
+    ];
+    store.recentRuns = runsReales(3);
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: fakeSend().send, guard: guardCfg() }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(store.pauses).toEqual([]);
+  });
+
+  it('la MISMA pregunta legítima repetida dos veces no contiene ni pausa', async () => {
+    store.seedConversation();
+    store.history = [
+      mensajeHistorial('customer', 'a que hora cierran?', 3),
+      mensajeHistorial('ai', 'a las 23:00', 2),
+      mensajeHistorial('customer', 'A que hora cierran?', 1),
+    ];
+
+    const send = fakeSend();
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: send.send, guard: guardCfg() }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+  });
+
+  it('un LOTE grande legítimo es UN turno, no cinco infracciones', async () => {
+    store.seedConversation();
+    // Cinco mensajes reales del cliente en el historial…
+    store.history = [
+      mensajeHistorial('customer', 'hola', 1),
+      mensajeHistorial('customer', 'buenas', 1),
+      mensajeHistorial('customer', 'estan?', 1),
+      mensajeHistorial('customer', 'queria pedir', 1),
+      mensajeHistorial('customer', 'me atienden?', 1),
+    ];
+    // …y un umbral de volumen ridículamente bajo: 2 turnos.
+    const bajo = { ...GUARD_THRESHOLDS, turnFlood30m: 2 };
+
+    const burst = [
+      inbound({ providerMessageId: 'wamid.B1', content: 'hola' }),
+      inbound({ providerMessageId: 'wamid.B2', content: 'buenas' }),
+      inbound({ providerMessageId: 'wamid.B3', content: 'estan?' }),
+      inbound({ providerMessageId: 'wamid.B4', content: 'queria pedir' }),
+      inbound({ providerMessageId: 'wamid.B5', content: 'me atienden?' }),
+    ];
+
+    const result = await runAgentTurn(
+      burst[4],
+      deps({ send: fakeSend().send, guard: guardCfg({ thresholds: bajo }) }),
+      burst,
+    );
+
+    // Un lote = un run = UN turno. Cinco mensajes no son cinco turnos.
+    expect(result.result).toBe('replied');
+    expect(store.pauses).toEqual([]);
+  });
+
+  it('las REACCIONES no cuentan como repetición', async () => {
+    store.seedConversation();
+    store.history = [
+      mensajeHistorial('customer', 'hola', 5),
+      // Cinco reacciones: `content_type='unknown'`, `content = NULL`.
+      mensajeHistorial('customer', null, 4, 'unknown'),
+      mensajeHistorial('customer', null, 3, 'unknown'),
+      mensajeHistorial('customer', null, 2, 'unknown'),
+      mensajeHistorial('customer', null, 1, 'unknown'),
+      mensajeHistorial('customer', null, 1, 'unknown'),
+    ];
+    store.recentRuns = runsReales(5);
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: fakeSend().send, guard: guardCfg() }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(store.pauses).toEqual([]);
+  });
+});
+
+describe('run — Guard: AUTO_PAUSE (6D.2F.6)', () => {
+  /** Historial de un bucle: alternancia sostenida y el cliente repitiéndose. */
+  function historialDeBucle(): ContextMessage[] {
+    const h: ContextMessage[] = [];
+    for (let i = 12; i > 0; i -= 1) {
+      h.push(
+        i % 2 === 0
+          ? mensajeHistorial('customer', 'estoy fuera de la oficina', i)
+          : mensajeHistorial('ai', `respuesta ${i}`, i),
+      );
+    }
+    return h;
+  }
+
+  it('bot-loop objetivo: pausa, sin gastar modelo y sin enviar nada', async () => {
+    store.seedConversation();
+    store.history = historialDeBucle();
+    const model = fakeModel({ ok: true, text: 'no deberia llamarse', model: 'gpt-fake' });
+    const send = fakeSend();
+    const read = fakeReadReceipt();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'estoy fuera de la oficina' }),
+      deps({
+        model: model.model,
+        send: send.send,
+        readReceipt: read.port,
+        guard: guardCfg(),
+      }),
+    );
+
+    expect(result).toEqual({ result: 'skipped', reason: 'guard_paused', runId: 'run-1' });
+    // Ni modelo, ni envío, ni acuse de lectura: no se atiende este turno.
+    expect(model.calls).toHaveLength(0);
+    expect(send.calls).toHaveLength(0);
+    expect(read.calls).toEqual([]);
+    // Y el run cierra sin haber gastado nada.
+    expect(store.runs[0].status).toBe('skipped_paused');
+    expect(store.runs[0].skippedAtBarrier).toBe('pre_openai');
+  });
+
+  it('la pausa se escribe con motivo estructurado, origen system y vencimiento', async () => {
+    store.seedConversation();
+    store.history = historialDeBucle();
+
+    await runAgentTurn(
+      inbound({ content: 'estoy fuera de la oficina' }),
+      deps({ guard: guardCfg() }),
+    );
+
+    expect(store.pauses).toHaveLength(1);
+    expect(store.pauses[0]).toMatchObject({
+      pausedAt: AHORA_RUN,
+      pauseExpiresAt: '2026-08-15T12:30:05.000Z',
+      reason: 'guard.bot_loop',
+      source: 'system',
+    });
+    // El motivo encaja en el CHECK de 0014 sin traducirlo.
+    expect(/^[A-Za-z0-9._:-]{1,64}$/.test(store.pauses[0].reason)).toBe(true);
+  });
+
+  it('deja evento de control anclado en el WAMID, y nunca un resume', async () => {
+    store.seedConversation();
+    store.history = historialDeBucle();
+
+    await runAgentTurn(
+      inbound({ content: 'estoy fuera de la oficina' }),
+      deps({ guard: guardCfg() }),
+    );
+
+    expect(store.controlEvents).toHaveLength(1);
+    expect(store.controlEvents[0]).toMatchObject({
+      action: 'pause',
+      source: 'system',
+      reason: 'guard.bot_loop',
+      providerMessageId: WAMID_IN,
+      expiresAt: '2026-08-15T12:30:05.000Z',
+      metadata: { trigger: 'conversation_guard' },
+    });
+    // El Guard NO reanuda nunca. Ni el suyo, ni el de nadie.
+    expect(store.controlEvents.some((e) => e.action === 'resume')).toBe(false);
+  });
+
+  it('volumen sostenido: 39 turnos reales + el actual = turn_flood', async () => {
+    store.seedConversation();
+    store.recentRuns = runsReales(39);
+
+    const result = await runAgentTurn(inbound(), deps({ guard: guardCfg() }));
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'guard_paused' });
+    expect(store.pauses[0].reason).toBe('guard.turn_flood');
+  });
+
+  it('40 FALLOS DE INFRAESTRUCTURA no pausan a nadie', async () => {
+    store.seedConversation();
+    // `failed` con tool_rounds=0: el modelo ni llegó a responder. Es culpa
+    // nuestra, y el cliente no ha hecho nada.
+    store.recentRuns = Array.from({ length: 40 }, (_, i) => ({
+      id: `infra-${i}`,
+      status: 'failed' as const,
+      toolRounds: 0,
+      createdAt: haceMin(2),
+    }));
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: fakeSend().send, guard: guardCfg() }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(store.pauses).toEqual([]);
+  });
+
+  it('los runs `skipped_paused` tampoco cuentan', async () => {
+    store.seedConversation();
+    store.recentRuns = Array.from({ length: 45 }, (_, i) => ({
+      id: `pausado-${i}`,
+      status: 'skipped_paused' as const,
+      toolRounds: 0,
+      createdAt: haceMin(2),
+    }));
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: fakeSend().send, guard: guardCfg() }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(store.pauses).toEqual([]);
+  });
+
+  it('IDEMPOTENTE: la reentrega del mismo WAMID no pausa dos veces', async () => {
+    store.seedConversation();
+    store.recentRuns = runsReales(39);
+    const d = deps({ guard: guardCfg() });
+
+    const primero = await runAgentTurn(inbound(), d);
+    expect(primero).toMatchObject({ reason: 'guard_paused' });
+    expect(store.pauses).toHaveLength(1);
+    expect(store.controlEvents).toHaveLength(1);
+
+    // Segunda entrega del mismo mensaje: para en el claim, antes del Guard.
+    const segundo = await runAgentTurn(inbound(), d);
+
+    expect(segundo.result).toBe('duplicate');
+    expect(store.pauses).toHaveLength(1);
+    expect(store.controlEvents).toHaveLength(1);
+  });
+
+  it('un entrante DURANTE la pausa persiste pero no llama a OpenAI', async () => {
+    // La pausa ya está puesta (por el Guard o por quien sea): el turno muere en
+    // la barrera del paso 5, que es anterior al Guard.
+    store.seedConversation('paused');
+    const model = fakeModel({ ok: true, text: 'x', model: 'gpt-fake' });
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ model: model.model, guard: guardCfg() }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'paused' });
+    expect(model.calls).toHaveLength(0);
+    // El Guard ni se evaluó: una conversación pausada no llega hasta él.
+    expect(store.runQueries).toEqual([]);
+  });
+
+  it('el takeover humano tiene prioridad: el Guard no evalúa ni pisa nada', async () => {
+    store.seedConversation('paused');
+    store.recentRuns = runsReales(39);
+
+    await runAgentTurn(inbound(), deps({ guard: guardCfg() }));
+
+    expect(store.pauses).toEqual([]);
+    expect(store.controlEvents).toEqual([]);
+    expect(store.runQueries).toEqual([]);
+  });
+
+  it('la protección no vive en memoria: otra instancia decide igual', async () => {
+    // Dos ejecuciones frías, sin nada compartido salvo la base. Es lo que hace
+    // que un reinicio serverless no pierda protección.
+    const decidir = async (): Promise<string> => {
+      store = new FakeStore();
+      store.seedConversation();
+      store.recentRuns = runsReales(39);
+      const r = await runAgentTurn(inbound(), deps({ guard: guardCfg() }));
+      return r.result === 'skipped' ? r.reason : r.result;
+    };
+
+    expect(await decidir()).toBe('guard_paused');
+    expect(await decidir()).toBe('guard_paused');
+  });
+});
+
+describe('run — Guard: modo OBSERVE no toca nada (6D.2F.6)', () => {
+  it('con señales de pausa, mide pero NO pausa y responde igual', async () => {
+    store.seedConversation();
+    store.recentRuns = runsReales(39);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({ send: send.send, guard: guardCfg({ mode: 'observe' }) }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+    expect(store.pauses).toEqual([]);
+    expect(store.controlEvents).toEqual([]);
+    // Sí se evaluó: de eso va el modo.
+    expect(store.runQueries).toHaveLength(1);
+  });
+
+  it('en observe tampoco se suprime un eco', async () => {
+    store.seedConversation();
+    store.history = [
+      mensajeHistorial('ai', 'No te entendí', 3),
+      mensajeHistorial('customer', '?', 2),
+      mensajeHistorial('ai', 'No te entendí', 1),
+    ];
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({
+        model: fakeModel({ ok: true, text: 'No te entendí', model: 'gpt-fake' }).model,
+        send: send.send,
+        guard: guardCfg({ mode: 'observe' }),
+      }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+  });
+});
+
+describe('run — Guard: CONTAINMENT es SOLO anti-eco (6D.2F.6)', () => {
+  /** Nos hemos repetido: `ai_repeat_run = 2` → contención. */
+  function historialConEco(): ContextMessage[] {
+    return [
+      mensajeHistorial('ai', 'No te entendí', 3),
+      mensajeHistorial('customer', '?', 2),
+      mensajeHistorial('ai', 'no te entendí', 1),
+    ];
+  }
+
+  it('si el borrador REPITE nuestro último texto, no se envía', async () => {
+    store.seedConversation();
+    store.history = historialConEco();
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({
+        model: fakeModel({ ok: true, text: '  NO TE ENTENDÍ  ', model: 'gpt-fake' }).model,
+        send: send.send,
+        guard: guardCfg(),
+      }),
+    );
+
+    expect(result).toEqual({ result: 'guard_suppressed', runId: 'run-1' });
+    expect(send.calls).toHaveLength(0);
+    // El run cierra limpio y sin mensaje: no hubo nada que persistir.
+    expect(store.runs[0].status).toBe('completed');
+    expect(store.runs[0].errorCode).toBeNull();
+    expect(store.messages).toHaveLength(0);
+    // Suprimir NO es pausar.
+    expect(store.pauses).toEqual([]);
+  });
+
+  it('si el borrador es DISTINTO, se envía con normalidad', async () => {
+    store.seedConversation();
+    store.history = historialConEco();
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({
+        model: fakeModel({ ok: true, text: '¿Me lo repetís de otra forma?', model: 'gpt-fake' })
+          .model,
+        send: send.send,
+        guard: guardCfg(),
+      }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+  });
+
+  it('customer_repeat_run=3 con respuesta NUEVA: no se suprime nada', async () => {
+    store.seedConversation();
+    store.history = [
+      mensajeHistorial('customer', 'hola', 5),
+      mensajeHistorial('ai', 'Hola, ¿en qué te ayudo?', 4),
+      mensajeHistorial('customer', 'hola', 3),
+      mensajeHistorial('ai', 'Contame qué necesitás', 2),
+      mensajeHistorial('customer', 'HOLA', 1),
+    ];
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'hola' }),
+      deps({
+        model: fakeModel({ ok: true, text: '¿Querés ver la carta?', model: 'gpt-fake' }).model,
+        send: send.send,
+        guard: guardCfg(),
+      }),
+    );
+
+    // Hay contención (el cliente se repite), pero el anti-eco solo actúa sobre
+    // NUESTRO texto, y este es nuevo.
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+  });
+
+  it('sin contención, repetir el mismo texto se envía igual', async () => {
+    store.seedConversation();
+    store.history = [mensajeHistorial('ai', 'Buenas', 1)];
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound(),
+      deps({
+        model: fakeModel({ ok: true, text: 'Buenas', model: 'gpt-fake' }).model,
+        send: send.send,
+        guard: guardCfg(),
+      }),
+    );
+
+    // El anti-eco es un efecto de CONTENCIÓN, no una regla permanente.
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+  });
+});
+
+describe('run — Guard: no estorba a nada crítico (6D.2F.6)', () => {
+  it('el acuse de lectura sigue ocurriendo cuando el Guard no pausa', async () => {
+    store.seedConversation();
+    store.recentRuns = runsReales(3);
+    const read = fakeReadReceipt();
+
+    await runAgentTurn(
+      inbound(),
+      deps({ send: fakeSend().send, readReceipt: read.port, guard: guardCfg() }),
+    );
+
+    expect(read.calls).toHaveLength(1);
+  });
+
+  it('la ventana de runs se pide anclada a 30 minutos', async () => {
+    store.seedConversation();
+
+    await runAgentTurn(inbound(), deps({ send: fakeSend().send, guard: guardCfg() }));
+
+    expect(store.runQueries).toEqual([{ since: '2026-08-15T11:30:05.000Z', limit: 64 }]);
   });
 });

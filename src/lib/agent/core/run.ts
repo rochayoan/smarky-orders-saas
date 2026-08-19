@@ -5,7 +5,16 @@ import {
   buildWorkingContext,
   contextWindowStart,
   CONTEXT_MAX_MESSAGES,
+  type ContextMessage,
 } from './context';
+import type { AgentGuardConfig } from '@/lib/agent/guard/config';
+import {
+  computeGuardMetrics,
+  guardRunsWindowStart,
+  normalizeForCompare,
+  GUARD_RUNS_LIMIT,
+} from '@/lib/agent/guard/metrics';
+import { decideGuard } from '@/lib/agent/guard/policy';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
 import { isPauseActive } from '@/lib/agent/control/pause-gate';
 import type {
@@ -113,6 +122,13 @@ export interface AgentTurnDeps {
    * de apagado, y su ausencia NO es un error.
    */
   readReceipt?: AgentReadReceiptPort;
+  /**
+   * Conversation Guard (Fase 6D.2F.6). Ausente = el turno no se evalúa y se
+   * comporta exactamente como antes: es el interruptor de apagado, y su
+   * ausencia NO es un error. Con `mode: 'off'` pasa lo mismo, pero desde el
+   * entorno y sin tocar el cableado.
+   */
+  guard?: AgentGuardConfig;
   now?: () => string;
 }
 
@@ -419,6 +435,174 @@ export const MEDIA_FAILURE_NOTICE =
   'Evento del canal: el cliente envió una imagen que no se pudo procesar. ' +
   'No afirmes nada sobre su contenido visual.';
 
+/** Lo que el Guard le deja al resto del turno. Nada más que esto. */
+interface GuardOutcome {
+  /** Hay que aplicar el anti-eco en la redacción. */
+  containment: boolean;
+  /** La conversación quedó pausada: este turno no responde. */
+  autoPaused: boolean;
+  /** Último texto nuestro, normalizado. Es contra lo que compara el anti-eco. */
+  lastAiNormalized: string | null;
+}
+
+const GUARD_INACTIVE: GuardOutcome = {
+  containment: false,
+  autoPaused: false,
+  lastAiNormalized: null,
+};
+
+/**
+ * CONVERSATION GUARD (Fase 6D.2F.6).
+ *
+ * Determinístico de principio a fin: mide, decide con umbrales fijos y, como
+ * mucho, escribe una pausa. El modelo no participa — ni decide, ni aporta
+ * señales. Bloquear a alguien no puede depender de una opinión.
+ *
+ * ── Los tres modos ──────────────────────────────────────────────────────────
+ *
+ *   off      ni siquiera se evalúa: cero consultas.
+ *   observe  se evalúa y se REGISTRA lo que se habría hecho. Nada más. Es como
+ *            se calibran unos umbrales que hoy son razonados, no medidos.
+ *   enforce  se actúa.
+ *
+ * ── Por qué los fallos de escritura no rompen el turno ──────────────────────
+ *
+ * Si la pausa no se puede escribir, el turno se detiene igualmente y el
+ * siguiente mensaje volverá a evaluar desde cero. Eso lo permite que el Guard
+ * NO tenga estado propio: no hay contador que se desincronice, así que un
+ * intento fallido se repara solo en el turno siguiente.
+ */
+async function evaluateConversationGuard(params: {
+  history: readonly ContextMessage[];
+  deps: AgentTurnDeps;
+  conversationId: string;
+  runId: string;
+  /** WAMID del ancla. Es la clave de idempotencia del evento de control. */
+  anchorMessageId: string;
+  now: () => string;
+}): Promise<GuardOutcome> {
+  const { history, deps, conversationId, runId, anchorMessageId, now } = params;
+
+  const config = deps.guard;
+  if (config === undefined || config.mode === 'off') return GUARD_INACTIVE;
+
+  const nowIso = now();
+  const runs = await deps.runs.loadRecentRuns(
+    conversationId,
+    guardRunsWindowStart(nowIso),
+    GUARD_RUNS_LIMIT,
+  );
+
+  const metrics = computeGuardMetrics({
+    history,
+    runs,
+    currentRunId: runId,
+    nowIso,
+    historyLimit: CONTEXT_MAX_MESSAGES,
+    runsLimit: GUARD_RUNS_LIMIT,
+  });
+  const decision = decideGuard(metrics, config.thresholds);
+  const enforcing = config.mode === 'enforce';
+
+  // Correlación por `runId` y nada más: `agent_runs` ya enlaza con la
+  // conversación, así que el teléfono no necesita aparecer. Y no aparece ni un
+  // texto: las métricas son números, que es justo lo que hay que calibrar.
+  log.info('conversation_guard_evaluated', {
+    runId,
+    mode: config.mode,
+    level: decision.level,
+    rule: decision.rule,
+    turns_5m: metrics.turns5m,
+    turns_30m: metrics.turns30m,
+    customer_repeat_run: metrics.customerRepeatRun,
+    ai_repeat_run: metrics.aiRepeatRun,
+    alternation_pairs: metrics.alternationPairs,
+    history_size: metrics.historySize,
+    saturated: metrics.saturated,
+  });
+
+  if (decision.level === 'normal') {
+    return { ...GUARD_INACTIVE, lastAiNormalized: metrics.lastAiNormalized };
+  }
+
+  if (decision.level === 'containment') {
+    log.warn('conversation_guard_containment', {
+      runId,
+      rule: decision.rule,
+      enforced: enforcing,
+      turns_5m: metrics.turns5m,
+      customer_repeat_run: metrics.customerRepeatRun,
+      ai_repeat_run: metrics.aiRepeatRun,
+    });
+    return {
+      containment: enforcing,
+      autoPaused: false,
+      lastAiNormalized: metrics.lastAiNormalized,
+    };
+  }
+
+  // ── AUTO_PAUSE ────────────────────────────────────────────────────────────
+  const pauseMinutes = config.pauseMinutes;
+  const expiresAt = new Date(Date.parse(nowIso) + pauseMinutes * 60_000).toISOString();
+
+  log.warn('conversation_guard_auto_pause', {
+    runId,
+    rule: decision.rule,
+    enforced: enforcing,
+    pause_minutes: pauseMinutes,
+    expires_at: expiresAt,
+    turns_5m: metrics.turns5m,
+    turns_30m: metrics.turns30m,
+    customer_repeat_run: metrics.customerRepeatRun,
+    ai_repeat_run: metrics.aiRepeatRun,
+    alternation_pairs: metrics.alternationPairs,
+  });
+
+  if (!enforcing) {
+    // En `observe` no se pausa NI se contiene: el turno sigue exactamente igual
+    // que si el Guard no existiera. Solo queda la medición.
+    return { ...GUARD_INACTIVE, lastAiNormalized: metrics.lastAiNormalized };
+  }
+
+  // `decision.rule` es a la vez la regla y el motivo de la pausa: encaja tal
+  // cual en `agent_conversations_pause_reason_format` de 0014, sin traducir.
+  const reason = decision.rule ?? 'guard.unknown';
+
+  try {
+    await deps.store.pauseConversation({
+      agentConversationId: conversationId,
+      pausedAt: nowIso,
+      pauseExpiresAt: expiresAt,
+      reason,
+      source: 'system',
+    });
+  } catch {
+    // Sin `error.message`: puede traer detalle técnico de Supabase.
+    log.error('conversation_guard_pause_failed', { runId, rule: decision.rule });
+  }
+
+  try {
+    // El WAMID del ancla hace el evento IDEMPOTENTE por el UNIQUE parcial de
+    // 0014 `(conversación, action, provider_message_id)`: una reentrega del
+    // mismo lote no puede duplicar la fila de auditoría. Y no se pierde nada
+    // del historial anterior — la tabla es append-only.
+    await deps.store.insertControlEvent({
+      agentConversationId: conversationId,
+      action: 'pause',
+      source: 'system',
+      reason,
+      providerMessageId: anchorMessageId,
+      expiresAt,
+      // Solo estructura. Nunca texto del cliente ni teléfono.
+      metadata: { trigger: 'conversation_guard' },
+    });
+  } catch {
+    log.error('conversation_guard_control_event_failed', { runId, rule: decision.rule });
+  }
+
+  return { containment: false, autoPaused: true, lastAiNormalized: metrics.lastAiNormalized };
+}
+
 export async function runAgentTurn(
   message: ProvenanceMessage,
   deps: AgentTurnDeps,
@@ -494,19 +678,60 @@ export async function runAgentTurn(
     return { result: 'skipped', reason: 'paused', runId };
   }
 
-  // ── 5b. ACUSE DE LECTURA + "escribiendo…" (Fase 6D.2F.5C.6) ───────────────
+  // 5b. HISTORIAL. La MISMA lectura de siempre, adelantada: el Guard necesita
+  // mirar los últimos mensajes y no merece una consulta propia. Las dos
+  // proyecciones del contexto se construyen más abajo, sobre este mismo dato.
+  const history = await deps.runs.loadRecentMessages(
+    conversation.conversationId,
+    contextWindowStart(now()),
+    CONTEXT_MAX_MESSAGES,
+  );
+
+  // ── 5c. CONVERSATION GUARD (Fase 6D.2F.6) ─────────────────────────────────
+  //
+  // Va DESPUÉS de la barrera de pausa, y eso le da tres garantías sin escribir
+  // una línea para conseguirlas: no puede pisar un takeover humano (una
+  // conversación pausada ya retornó arriba), un WAMID duplicado no llega hasta
+  // aquí (paró en el claim) y las rutas determinísticas —ubicación, Flow, QR,
+  // CTA del menú— ni se rozan, porque se atendieron antes de este turno.
+  //
+  // Y va ANTES del acuse de lectura: si el Guard pausa, este turno no responde,
+  // y la política congelada de 5C.6 dice que no se marca como leído lo que no
+  // se va a atender.
+  const guard = await evaluateConversationGuard({
+    history,
+    deps,
+    conversationId: conversation.conversationId,
+    runId,
+    anchorMessageId: sourceMessageId,
+    now,
+  });
+
+  if (guard.autoPaused) {
+    await deps.runs.finishRun({
+      runId,
+      status: 'skipped_paused',
+      completedAt: now(),
+      skippedAtBarrier: 'pre_openai', // no se gastó nada
+    });
+    return { result: 'skipped', reason: 'guard_paused', runId };
+  }
+
+  // ── 5d. ACUSE DE LECTURA + "escribiendo…" (Fase 6D.2F.5C.6) ───────────────
   //
   // AQUÍ y no antes. Este punto es la primera vez en todo el pipeline en que
   // «la IA va a atender este mensaje» es verdad, y lo es porque TODO lo que
   // podría desmentirlo ya se comprobó y devolvió:
   //
   //   gate de acceso (1) · datos mínimos (2) · tipo elegible (2b) ·
-  //   conversación existente (3) · idempotencia (4) · pausa y takeover (5)
+  //   conversación existente (3) · idempotencia (4) · pausa y takeover (5) ·
+  //   Conversation Guard (5c)
   //
   // Marcar antes de cualquiera de esas barreras sería decirle al cliente «te
-  // leímos» sobre un mensaje que quizá tenía que atender una persona. El
-  // entrante, además, ya está persistido: lo hizo el webhook antes de llamar
-  // aquí, así que el acuse nunca va por delante del registro.
+  // leímos» sobre un mensaje que quizá tenía que atender una persona —o que el
+  // Guard acaba de decidir no atender. El entrante, además, ya está persistido:
+  // lo hizo el webhook antes de llamar aquí, así que el acuse nunca va por
+  // delante del registro.
   //
   // BEST-EFFORT, y de verdad: el resultado no se mira. No cambia el estado del
   // run, no escribe `error_code`, no impide el modelo ni el envío, y no deja
@@ -517,13 +742,8 @@ export async function runAgentTurn(
   // «escribiendo…» para siempre. Por eso esto puede fallar sin dejar basura.
   await markReadBestEffort(message, deps, runId);
 
-  // 6. Ventanas de contexto. UNA lectura de la base, dos proyecciones: decidir
-  // y redactar no necesitan lo mismo, y `buildSelectionContext` explica por qué.
-  const history = await deps.runs.loadRecentMessages(
-    conversation.conversationId,
-    contextWindowStart(now()),
-    CONTEXT_MAX_MESSAGES,
-  );
+  // 6. Dos proyecciones del historial: decidir y redactar no necesitan lo
+  // mismo, y `buildSelectionContext` explica por qué.
   // ── 6b. LA PARTE VISUAL DEL BURST (Fase 6D.2F.5C.5) ───────────────────────
   //
   // Se resuelven las imágenes de ESTA entrega, en su orden original. Si el
@@ -892,6 +1112,33 @@ export async function runAgentTurn(
       toolRounds,
     });
     return { result: 'failed', runId, error: 'model.empty_response' };
+  }
+
+  // ── CONTAINMENT: ANTI-ECO (Fase 6D.2F.6) ──────────────────────────────────
+  //
+  // El único efecto de la contención, y solo en contención: si lo que íbamos a
+  // decir es EXACTAMENTE lo último que ya dijimos, no se manda. Es la respuesta
+  // a la amenaza «respuestas repetitivas», y es la única que el cliente ve.
+  //
+  // La comparación es igualdad tras normalización mínima, nunca parecido: un
+  // umbral de similitud es una perilla subjetiva, y aquí se decide callarse.
+  //
+  // Suprimir NO es `completed_silent`: allí el cliente ya había recibido algo
+  // real. Aquí no recibe nada, y el desenlace lo dice.
+  if (
+    guard.containment &&
+    guard.lastAiNormalized !== null &&
+    normalizeForCompare(finalText) === guard.lastAiNormalized
+  ) {
+    log.warn('conversation_guard_echo_suppressed', { runId });
+    await deps.runs.finishRun({
+      runId,
+      status: 'completed',
+      completedAt: now(),
+      model: resolvedModel,
+      toolRounds,
+    });
+    return { result: 'guard_suppressed', runId };
   }
 
   // BARRERA PRE-SEND (B): el texto final. Va lo más TARDE posible —después de

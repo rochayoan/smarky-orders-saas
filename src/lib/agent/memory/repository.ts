@@ -5,6 +5,7 @@ import type {
   AgentConversationRef,
   AgentPauseState,
   AgentRunStore,
+  AgentRunSummary,
   AgentStore,
   ClaimAgentRunInput,
   ClaimAgentRunResult,
@@ -19,6 +20,8 @@ import type {
   RenewPauseResult,
   ResumeConversationInput,
   ResumeConversationResult,
+  TakeOverPauseInput,
+  TakeOverPauseResult,
   UpsertConversationInput,
 } from '@/lib/agent/core/types';
 import type { AgentConversationState, AgentRunStatus } from '@/types';
@@ -220,6 +223,66 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
       return (alive.data?.length ?? 0) > 0 ? 'not_extended' : 'not_renewable';
     },
 
+    async takeOverPause(input: TakeOverPauseInput): Promise<TakeOverPauseResult> {
+      // Un takeover humano GANA a una pausa del Guard. Los dos guards del
+      // UPDATE son el contrato entero: sigue pausada, y su motivo es del Guard.
+      // Una pausa humana o un "IA OFF" del panel no entran por aquí jamás.
+      //
+      // ── Por qué son DOS sentencias y no una ──────────────────────────────
+      //
+      // Hay que conseguir dos cosas a la vez: que la atribución cambie SIEMPRE
+      // (si no, la fila seguiría diciendo `guard.*` mientras una persona
+      // atiende) y que la protección no se ACORTE nunca. Con los valores por
+      // defecto no chocan —el mensaje humano es posterior al inicio de la pausa
+      // del Guard, así que su vencimiento cae más tarde— pero con una pausa del
+      // Guard configurada más larga, o con un mensaje humano entregado fuera de
+      // orden, sí: el vencimiento nuevo podría ser anterior, y devolvería el
+      // control al agente antes de tiempo. Es la misma monotonía que protege
+      // `renewPause`, y por la misma razón.
+      //
+      // Así que primero se intenta el caso normal —tomar el control y reiniciar
+      // el reloj desde el mensaje humano— y solo si ese UPDATE no encaja por el
+      // guard de monotonía se toma el control CONSERVANDO el vencimiento largo
+      // que ya había. Las dos sentencias son atómicas y vuelven a comprobar sus
+      // guards, así que entre una y otra no cabe una carrera que gane.
+      const promoted = await supabase
+        .from('agent_conversations')
+        .update({
+          paused_at: input.pausedAt,
+          pause_expires_at: input.pauseExpiresAt,
+          pause_reason: input.reason,
+          pause_source: input.source,
+          resumed_at: null, // el CHECK de 0014 lo exige en 'paused'
+        })
+        .eq('id', input.agentConversationId)
+        .eq('state', 'paused')
+        .like('pause_reason', `${input.fromReasonPrefix}%`)
+        .or(`pause_expires_at.is.null,pause_expires_at.lt."${input.pauseExpiresAt}"`)
+        .select('id');
+
+      if (promoted.error) throw new Error(`agent.takeOverPause: ${promoted.error.message}`);
+      if ((promoted.data?.length ?? 0) > 0) return 'taken_over';
+
+      // La pausa del Guard duraba MÁS. Se cambia la atribución y se deja el
+      // vencimiento donde estaba; `paused_at` tampoco se toca, porque el CHECK
+      // `pause_expires_at > paused_at` ya se cumple con los valores actuales y
+      // moverlo hacia adelante podría romperlo.
+      const kept = await supabase
+        .from('agent_conversations')
+        .update({
+          pause_reason: input.reason,
+          pause_source: input.source,
+          resumed_at: null,
+        })
+        .eq('id', input.agentConversationId)
+        .eq('state', 'paused')
+        .like('pause_reason', `${input.fromReasonPrefix}%`)
+        .select('id');
+
+      if (kept.error) throw new Error(`agent.takeOverPause(keep): ${kept.error.message}`);
+      return (kept.data?.length ?? 0) > 0 ? 'taken_over' : 'not_applicable';
+    },
+
     async resumeConversation(input: ResumeConversationInput): Promise<ResumeConversationResult> {
       // Guardado por `state='paused'`: contraparte exacta del guard de la pausa.
       // Una reejecución no reescribe `resumed_at` ni falsea el momento en que se
@@ -413,6 +476,35 @@ export function createAgentStore(supabase: SupabaseClient): AgentStore & AgentRu
           };
         })
         .reverse();
+    },
+
+    async loadRecentRuns(
+      agentConversationId: string,
+      sinceIso: string,
+      limit: number,
+    ): Promise<AgentRunSummary[]> {
+      // Usa `ix_agent_runs_conversation (agent_conversation_id, created_at desc)`
+      // tal cual: mismo orden, mismo prefijo. Es una lectura de índice.
+      //
+      // SELECT estrecho a propósito: ni `source_message_id` (un WAMID) ni
+      // `error_code`. El Guard solo tiene que contar turnos, y lo que no se lee
+      // no puede filtrarse a un log.
+      const { data, error } = await supabase
+        .from('agent_runs')
+        .select('id, status, tool_rounds, created_at')
+        .eq('agent_conversation_id', agentConversationId)
+        .gte('created_at', sinceIso)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+
+      if (error) throw new Error(`agent.loadRecentRuns: ${error.message}`);
+
+      return (data ?? []).map((row) => ({
+        id: row.id as string,
+        status: row.status as AgentRunStatus,
+        toolRounds: (row.tool_rounds as number | null) ?? 0,
+        createdAt: row.created_at as string,
+      }));
     },
 
     async findMessageIdByProviderMessageId(providerMessageId: string): Promise<string | null> {

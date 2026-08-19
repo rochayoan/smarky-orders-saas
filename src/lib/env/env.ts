@@ -86,6 +86,22 @@ const serverEnvSchema = z.object({
    */
   HUMAN_TAKEOVER_PAUSE_MINUTES: optionalString,
   /**
+   * Conversation Guard (Fase 6D.2F.6): 'off' | 'observe' | 'enforce'.
+   *
+   * Solo la cadena exacta 'enforce' habilita efectos reales —contención y pausa
+   * automática—; ausente, vacía, con un typo o con cualquier otro valor queda
+   * en 'observe', que mide y registra sin actuar. La dirección del fail-safe es
+   * la contraria a AI_ACCESS_MODE porque lo peligroso también es lo contrario:
+   * allí era abrir a todos, aquí es pausar a un cliente real que no hizo nada.
+   */
+  AI_GUARD_MODE: optionalString,
+  /**
+   * Minutos que dura la pausa automática del Guard. Mismo criterio que
+   * HUMAN_TAKEOVER_PAUSE_MINUTES: cadena, interpretada por `guardPauseMinutes()`,
+   * que ante cualquier valor imposible cae al default (30) sin lanzar.
+   */
+  AI_GUARD_PAUSE_MINUTES: optionalString,
+  /**
    * ACK durable del webhook (Fase 6D.2F.5C.1). Solo la cadena 'true' lo
    * enciende; ausente o cualquier otro valor deja el procesamiento EN LÍNEA,
    * que es el comportamiento anterior a 5C.1.
