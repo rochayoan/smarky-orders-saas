@@ -136,6 +136,113 @@ export const AGENT_CONTROL_SOURCES = [
 ] as const;
 export type AgentControlSource = (typeof AGENT_CONTROL_SOURCES)[number];
 
+// ── Comprobantes de pago (0017) ──
+// Dominios del módulo Payment Proof. Deben coincidir EXACTAMENTE con los CHECK
+// de `supabase/migrations/0017_payment_proofs.sql`.
+
+/**
+ * Cómo se decidió la asociación del comprobante con un pedido.
+ *
+ *   `reply_to_qr`           el cliente respondió CITANDO el mensaje del QR:
+ *                           `message.context.id` coincide con
+ *                           `order_notifications.external_message_id`. Vínculo
+ *                           exacto, observado en Production el 19-08-2026.
+ *   `single_open_qr_order`  sin vínculo exacto, pero había exactamente UN
+ *                           pedido QR abierto para ese teléfono.
+ *   `ambiguous`             había dos o más. NO se elige ninguno y `order_id`
+ *                           queda `null`: adjudicar al azar sería peor que no
+ *                           adjudicar.
+ */
+export const PAYMENT_PROOF_MATCH_METHODS = [
+  'reply_to_qr',
+  'single_open_qr_order',
+  'ambiguous',
+] as const;
+export type PaymentProofMatchMethod = (typeof PAYMENT_PROOF_MATCH_METHODS)[number];
+
+/** Clase de archivo recibida. Es nuestra clasificación, no el MIME. */
+export const PAYMENT_PROOF_CONTENT_TYPES = ['image', 'document'] as const;
+export type PaymentProofContentType = (typeof PAYMENT_PROOF_CONTENT_TYPES)[number];
+
+/**
+ * Estado de la CAPTURA del archivo (Kapso → R2), separado del análisis.
+ *
+ * Existe porque el claim ocurre ANTES del efecto: la fila se inserta primero
+ * —`source_message_id` UNIQUE es el claim— y solo después se descarga y se
+ * sube. Sin este campo, «existe la fila» y «el archivo está a salvo» serían
+ * indistinguibles, y una reentrega del mismo WAMID daría por hecho un archivo
+ * que se perdió en un crash.
+ *
+ *   `capturing`  hay claim, NO hay archivo todavía.
+ *   `stored`     el objeto está en R2 y los campos `storage_*` lo dicen.
+ *   `failed`     no se pudo; `capture_error_code` dice por qué.
+ *
+ * El reintento NO tiene calendario propio: lo aporta `webhook_events` (0016),
+ * que ya reclama con lease y cuenta intentos. Ver [[0017_payment_proofs.sql]].
+ */
+export const PAYMENT_PROOF_CAPTURE_STATUSES = ['capturing', 'stored', 'failed'] as const;
+export type PaymentProofCaptureStatus = (typeof PAYMENT_PROOF_CAPTURE_STATUSES)[number];
+
+/**
+ * Dónde viven los bytes. Los binarios NO se guardan en Postgres.
+ *
+ * El campo existe con nombre neutral —y no `r2_key`— para que cambiar de
+ * proveedor no obligue a reinterpretar una columna bautizada como el proveedor
+ * de hoy.
+ */
+export const PAYMENT_PROOF_STORAGE_PROVIDERS = ['r2'] as const;
+export type PaymentProofStorageProvider = (typeof PAYMENT_PROOF_STORAGE_PROVIDERS)[number];
+
+/**
+ * Ciclo del análisis automático.
+ *
+ * `blocked` es el estado INICIAL, no `pending`: cuando la fila se crea todavía
+ * no hay bytes, y decir `pending` sería prometer un trabajo imposible. Solo se
+ * sale de ahí cuando `capture_status` llega a `stored`, y eso lo garantiza una
+ * constraint — el worker no puede descubrir una fila sin archivo ni aunque su
+ * consulta esté mal escrita.
+ *
+ * `failed` puede ser reintentable o terminal, y quien lo decide NO es este
+ * estado sino `analysis_next_attempt_at`:
+ *
+ *   `failed` + cita  → reintentable; el archivo ya está en R2, así que reintentar
+ *                      no cuesta otra descarga al proveedor.
+ *   `failed` sin cita → TERMINAL. Agotados los intentos, nadie lo reclama solo.
+ *
+ * Sin esa distinción, un comprobante que falle siempre volvería a analizarse en
+ * cada tick del cron y gastaría una llamada a OpenAI cada minuto.
+ */
+export const PAYMENT_PROOF_ANALYSIS_STATUSES = [
+  'blocked',
+  'pending',
+  'processing',
+  'completed',
+  'failed',
+] as const;
+export type PaymentProofAnalysisStatus = (typeof PAYMENT_PROOF_ANALYSIS_STATUSES)[number];
+
+/**
+ * Veredicto del modelo sobre QUÉ es el archivo. Es asistencia, nunca autoridad.
+ *
+ * `not_payment_proof` NO borra ni oculta nada: si el archivo llegó dentro de un
+ * contexto QR válido, se conserva y lo juzga una persona. Un modelo no destruye
+ * evidencia.
+ */
+export const PAYMENT_PROOF_CLASSIFICATIONS = [
+  'payment_proof',
+  'uncertain',
+  'not_payment_proof',
+] as const;
+export type PaymentProofClassification = (typeof PAYMENT_PROOF_CLASSIFICATIONS)[number];
+
+/** La ÚNICA autoridad sobre el pago. Solo la escribe el dashboard. */
+export const PAYMENT_PROOF_REVIEW_STATUSES = [
+  'pending_review',
+  'accepted',
+  'rejected',
+] as const;
+export type PaymentProofReviewStatus = (typeof PAYMENT_PROOF_REVIEW_STATUSES)[number];
+
 // ── Filas ──
 
 export interface MenuItem {
@@ -305,4 +412,126 @@ export interface AgentControlEvent {
   expires_at: string | null;
   metadata: Record<string, unknown> | null;
   created_at: string;
+}
+
+// ── Fila de comprobantes de pago (0017) ──
+
+/**
+ * Un comprobante de pago recibido por WhatsApp.
+ *
+ * La tabla es la fuente ESTRUCTURADA de verdad: qué llegó, de quién, a qué
+ * pedido corresponde y qué se pudo leer. Los BYTES no están aquí — viven en
+ * Cloudflare R2 privado y esta fila solo guarda su clave.
+ *
+ * La fila sobrevive a su archivo: R2 borra el objeto a los 30 días por
+ * Lifecycle, y todo lo demás —análisis, monto detectado, banco, referencia,
+ * asociación y la decisión humana— se conserva indefinidamente.
+ */
+export interface PaymentProof {
+  id: string;
+  /** Dígitos normalizados, mismo formato que `agent_conversations`. */
+  customer_phone: string;
+  /** WAMID del entrante que trajo el archivo. UNIQUE: la idempotencia entera. */
+  source_message_id: string;
+
+  /** `null` cuando no se pudo adjudicar con certeza (`match_method='ambiguous'`). */
+  order_id: string | null;
+  match_method: PaymentProofMatchMethod;
+  /** Cuántos pedidos QR abiertos había al decidir. Hace comprobable el veredicto. */
+  candidate_count: number;
+  /** WAMID del mensaje del QR que el cliente citó, si lo citó. */
+  context_message_id: string | null;
+
+  content_type: PaymentProofContentType;
+  media_id: string | null;
+  /** Para RECONOCER que dos filas traen el mismo archivo. NUNCA para deduplicar. */
+  media_sha256: string | null;
+  media_mime_type: string | null;
+  /** Base para medir consumo de almacenamiento. Sobrevive a la expiración del objeto. */
+  media_byte_size: number | null;
+  media_filename: string | null;
+
+  capture_status: PaymentProofCaptureStatus;
+  capture_error_code: string | null;
+  /** Nace en 1: la fila la crea quien va a hacer el trabajo. */
+  capture_attempt_count: number;
+  capture_max_attempts: number;
+  /**
+   * Desde cuándo se intenta. Distingue «alguien vivo lo está haciendo» de
+   * «murió a medias» cuando dos entregas distintas traen el mismo WAMID.
+   * `null` en cualquier estado que no sea `capturing`.
+   */
+  capture_claimed_at: string | null;
+
+  /** Los cuatro `storage_*` existen si y solo si `capture_status='stored'`. */
+  storage_provider: PaymentProofStorageProvider | null;
+  /** Namespace realmente usado. No es un tenant_id: es el prefijo de la clave. */
+  storage_namespace: string | null;
+  /**
+   * Solo la object key. Nunca una URL, un host, un token ni una firma.
+   *
+   * DETERMINÍSTICA: `<namespace>/<yyyy>/<mm>/<id>.<ext>`, derivada solo de datos
+   * durables de esta fila —namespace, el año y mes de `created_at`, el `id` y la
+   * extensión del MIME—, nunca de `now()` ni de un UUID nuevo por intento. Por
+   * eso un reintento tras un crash sube encima del mismo objeto en vez de dejar
+   * un huérfano, y por eso ningún proof puede pisar el archivo de otro.
+   */
+  storage_key: string | null;
+  storage_stored_at: string | null;
+  /** INFORMATIVA. Quien borra es la Lifecycle Rule de R2, no esta columna. */
+  storage_expires_at: string | null;
+
+  analysis_status: PaymentProofAnalysisStatus;
+  analysis_classification: PaymentProofClassification | null;
+  /** 0.00 a 1.00. */
+  analysis_confidence: number | null;
+  analysis_error_code: string | null;
+  analysis_claim_token: string | null;
+  analysis_claimed_at: string | null;
+  /** Se incrementa AL RECLAMAR, no al fallar: un proceso muerto a mitad ya cuenta. */
+  analysis_attempt_count: number;
+  /** Tope de intentos, en la fila para poder ajustarlo caso a caso. */
+  analysis_max_attempts: number;
+  /**
+   * Cuándo vuelve a estar disponible para el worker.
+   *
+   * Solo tiene sentido con `analysis_status='failed'`, y **su ausencia allí es
+   * la marca de fallo TERMINAL**: sin cita no se vuelve a reclamar solo. Es lo
+   * que impide que un comprobante que falla siempre gaste una llamada a OpenAI
+   * en cada tick del cron, para siempre.
+   */
+  analysis_next_attempt_at: string | null;
+  analysis_completed_at: string | null;
+
+  detected_amount: number | null;
+  /**
+   * El monto TAL COMO SE VE, sin normalizar.
+   *
+   * En Bolivia se escribe «Bs 1.234,50» —punto de miles, coma decimal—, y un
+   * modelo con convención anglosajona puede devolver 1.234. Con el crudo
+   * delante, quien revisa ve al instante qué pasó.
+   */
+  detected_amount_raw: string | null;
+  detected_currency: string | null;
+  detected_bank: string | null;
+  detected_destination_account: string | null;
+  detected_reference: string | null;
+  /** Texto, no fecha: lo impreso puede ser ambiguo y convertirlo sería decidir. */
+  detected_payment_date: string | null;
+  detected_payer_name: string | null;
+  /**
+   * Lo calcula EXCLUSIVAMENTE el backend contra `orders.total_amount`.
+   * El modelo nunca lo reporta: la aritmética que toca dinero no se delega.
+   * `null` = no se pudo comparar.
+   */
+  amount_matches_order: boolean | null;
+
+  review_status: PaymentProofReviewStatus;
+  reviewed_at: string | null;
+  review_notes: string | null;
+
+  /** Instante del proveedor: cuándo lo mandó el cliente, no cuándo se procesó. */
+  received_at: string;
+  created_at: string;
+  updated_at: string;
 }
