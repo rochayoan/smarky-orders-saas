@@ -57,27 +57,6 @@ function ia(content: string, minutosAtras = 0): ContextMessage {
   };
 }
 
-function humano(content: string, minutosAtras = 0): ContextMessage {
-  return {
-    actor: 'human',
-    role: 'assistant',
-    content,
-    contentType: 'text',
-    messageTimestamp: hace(minutosAtras),
-  };
-}
-
-function automation(minutosAtras = 0): ContextMessage {
-  return {
-    actor: 'automation',
-    role: 'assistant',
-    content: 'Mirá nuestra carta',
-    contentType: 'interactive',
-    messageTimestamp: hace(minutosAtras),
-    automationAction: 'send_menu',
-  };
-}
-
 function metricas(
   history: ContextMessage[],
   runs: AgentRunSummary[] = [],
@@ -243,58 +222,6 @@ describe('repetición nuestra', () => {
     const m = metricas([cliente('hola', 1)]);
     expect(m.aiRepeatRun).toBe(0);
     expect(m.lastAiNormalized).toBeNull();
-  });
-});
-
-// ── Alternancia ──────────────────────────────────────────────────────────────
-
-describe('alternancia customer↔ai', () => {
-  it('seis pares alternando son seis pares', () => {
-    const history: ContextMessage[] = [];
-    for (let i = 12; i > 0; i -= 1) {
-      history.push(i % 2 === 0 ? cliente(`m${i}`, i) : ia(`r${i}`, i));
-    }
-    expect(metricas(history).alternationPairs).toBe(6);
-  });
-
-  it('dos mensajes seguidos del cliente cortan la racha', () => {
-    const m = metricas([
-      cliente('a', 5),
-      ia('b', 4),
-      cliente('c', 3),
-      cliente('d', 2), // dos del cliente seguidos
-      ia('e', 1),
-    ]);
-    // Solo cuenta el tramo final: ia(1) ← cliente(2) = 1 par.
-    expect(m.alternationPairs).toBe(1);
-  });
-
-  it('un mensaje HUMANO corta en seco: ya no es un bucle entre máquinas', () => {
-    const history: ContextMessage[] = [humano('yo me encargo', 20)];
-    for (let i = 12; i > 0; i -= 1) {
-      history.push(i % 2 === 0 ? cliente(`m${i}`, i) : ia(`r${i}`, i));
-    }
-    // La alternancia posterior sigue contando, pero nada de antes del humano.
-    expect(metricas(history).alternationPairs).toBe(6);
-
-    const soloTrasHumano = metricas([
-      cliente('a', 5),
-      ia('b', 4),
-      humano('perdón, sigo yo', 3),
-      cliente('c', 2),
-    ]);
-    expect(soloTrasHumano.alternationPairs).toBe(0);
-  });
-
-  it('un automatismo es transparente', () => {
-    const m = metricas([
-      cliente('a', 5),
-      ia('b', 4),
-      automation(3), // el CTA del menú por la ruta determinística
-      cliente('c', 2),
-      ia('d', 1),
-    ]);
-    expect(m.alternationPairs).toBe(2);
   });
 });
 

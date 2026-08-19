@@ -77,7 +77,6 @@ describe('GUARD_PAUSE_REASON_PREFIX', () => {
     for (const regla of [
       'guard.turn_flood',
       'guard.repeat_loop',
-      'guard.bot_loop',
       'guard.turn_rate',
       'guard.customer_repeat',
       'guard.self_repeat',

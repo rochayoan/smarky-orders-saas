@@ -280,7 +280,7 @@ describe('resolveExpiredPause — de quién era la pausa que venció', () => {
       state: 'paused',
       paused_at: pausedAt,
       pause_expires_at: expiresAt,
-      pause_reason: 'guard.bot_loop',
+      pause_reason: 'guard.repeat_loop',
       pause_source: 'system',
     });
   }

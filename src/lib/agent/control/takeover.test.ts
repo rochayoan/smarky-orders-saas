@@ -1480,7 +1480,7 @@ const TAKEOVER_VENCE = '2025-10-09T09:23:20.000Z';
 /** Deja la conversación pausada por el Guard, como si acabara de contener un bucle. */
 async function pausaDelGuard(
   expiresAt: string,
-  reason = 'guard.bot_loop',
+  reason = 'guard.repeat_loop',
 ): Promise<string> {
   const conv = await store.upsertConversation({
     customerPhone: PHONE_DIGITS,
@@ -1569,7 +1569,7 @@ describe('takeover — prioridad sobre una pausa del Guard (6D.2F.6)', () => {
       agentConversationId: convId,
       action: 'pause',
       source: 'system',
-      reason: 'guard.bot_loop',
+      reason: 'guard.repeat_loop',
       providerMessageId: 'wamid.ANCLA_DEL_GUARD',
       expiresAt: '2025-10-09T08:54:00.000Z',
       metadata: { trigger: 'conversation_guard' },
@@ -1579,7 +1579,7 @@ describe('takeover — prioridad sobre una pausa del Guard (6D.2F.6)', () => {
 
     // Dos eventos: el del Guard y el del humano. La tabla es append-only.
     expect(store.controlEvents).toHaveLength(2);
-    expect(store.controlEvents[0]).toMatchObject({ source: 'system', reason: 'guard.bot_loop' });
+    expect(store.controlEvents[0]).toMatchObject({ source: 'system', reason: 'guard.repeat_loop' });
     expect(store.controlEvents[1]).toMatchObject({
       source: 'business_app',
       reason: 'human_whatsapp_business_app',

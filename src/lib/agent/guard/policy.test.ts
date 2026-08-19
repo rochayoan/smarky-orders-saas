@@ -8,7 +8,6 @@ const CALMA: GuardMetrics = {
   turns30m: 1,
   customerRepeatRun: 1,
   aiRepeatRun: 0,
-  alternationPairs: 1,
   lastAiNormalized: null,
   historySize: 4,
   saturated: false,
@@ -24,9 +23,8 @@ describe('decideGuard — NORMAL', () => {
   });
 
   it('un pedido con ida y vuelta sigue siendo normal', () => {
-    // Ocho turnos en cinco minutos, alternando, sin repetir nada: es un cliente
-    // decidiendo qué pedir.
-    const m = con({ turns5m: 8, turns30m: 12, alternationPairs: 8, customerRepeatRun: 1 });
+    // Ocho turnos en cinco minutos sin repetir nada: un cliente decidiendo.
+    const m = con({ turns5m: 8, turns30m: 12, customerRepeatRun: 1 });
     expect(decideGuard(m).level).toBe('normal');
   });
 
@@ -87,30 +85,11 @@ describe('decideGuard — AUTO_PAUSE', () => {
     });
   });
 
-  it('bot_loop exige alternancia Y repetición', () => {
-    // Doce mensajes alternando pero todos distintos: es una conversación real.
-    expect(decideGuard(con({ alternationPairs: 6, customerRepeatRun: 1 })).level).toBe('normal');
-    // Alternancia + el cliente repitiéndose.
-    expect(decideGuard(con({ alternationPairs: 6, customerRepeatRun: 3 }))).toEqual({
-      level: 'auto_pause',
-      rule: 'guard.bot_loop',
-    });
-    // Alternancia + nosotros repitiéndonos.
-    expect(decideGuard(con({ alternationPairs: 8, aiRepeatRun: 2 }))).toEqual({
-      level: 'auto_pause',
-      rule: 'guard.bot_loop',
-    });
-  });
-
-  it('la contención llega ANTES que la pausa cuando corresponde', () => {
-    // El mismo bucle, un turno antes: repetición sin alternancia todavía.
-    expect(decideGuard(con({ customerRepeatRun: 3, alternationPairs: 3 })).level).toBe(
-      'containment',
-    );
-    // Y un turno después, ya con la alternancia acumulada.
-    expect(decideGuard(con({ customerRepeatRun: 3, alternationPairs: 6 })).level).toBe(
-      'auto_pause',
-    );
+  it('la contención llega ANTES que la pausa: cRep 3 y 4 solo contienen', () => {
+    expect(decideGuard(con({ customerRepeatRun: 3, turns5m: 4 })).level).toBe('containment');
+    expect(decideGuard(con({ customerRepeatRun: 4, turns5m: 4 })).level).toBe('containment');
+    // La quinta repetición es la que cruza.
+    expect(decideGuard(con({ customerRepeatRun: 5, turns5m: 4 })).level).toBe('auto_pause');
   });
 
   it('lo más grave manda: el orden de evaluación no es negociable', () => {
@@ -119,7 +98,6 @@ describe('decideGuard — AUTO_PAUSE', () => {
       turns5m: 10,
       customerRepeatRun: 5,
       aiRepeatRun: 2,
-      alternationPairs: 6,
     });
     expect(decideGuard(todo).rule).toBe('guard.turn_flood');
   });
@@ -131,5 +109,110 @@ describe('decideGuard — umbrales inyectables', () => {
     expect(decideGuard(con({ turns30m: 3 }), bajos).rule).toBe('guard.turn_flood');
     // Y con los de producción, esos mismos números no son nada.
     expect(decideGuard(con({ turns30m: 3 })).level).toBe('normal');
+  });
+});
+
+// ── REGRESIONES DEL FALSO POSITIVO REAL DE `guard.bot_loop` ─────────────────
+//
+// El 19-08-2026 Production pausó media hora a un cliente real en la TERCERA
+// repetición. La regla eliminada miraba la alternancia final customer↔ai, que
+// es alta en toda conversación sana; para cualquier conversación de más de seis
+// turnos se degradaba a `customer_repeat_run >= 3`, o sea al umbral de
+// CONTENCIÓN, y el diseño de tres niveles se colapsaba a dos.
+//
+// Estos casos fijan que eso no puede volver, se añada la señal que se añada.
+describe('decideGuard — el falso positivo de bot_loop no puede volver', () => {
+  it('A · conversación larga y sana, cRep=3, turns_5m=1 → CONTENCIÓN', () => {
+    // Los números EXACTOS del run 3ae95ca4 en Production. Una conversación
+    // lenta —un turno en cinco minutos— en la que el cliente preguntó lo mismo
+    // tres veces y recibió tres respuestas DISTINTAS (ai_repeat_run = 1).
+    const real = con({
+      turns5m: 1,
+      turns30m: 4,
+      customerRepeatRun: 3,
+      aiRepeatRun: 1,
+      historySize: 24,
+    });
+    expect(decideGuard(real)).toEqual({
+      level: 'containment',
+      rule: 'guard.customer_repeat',
+    });
+  });
+
+  it('B · conversación larga, aiRepeat=2 y ritmo bajo → CONTENCIÓN', () => {
+    // Nos repetimos porque a "¿hacen delivery?" solo cabe una respuesta. Eso
+    // arma el anti-eco; no silencia a nadie media hora.
+    const m = con({ turns5m: 2, turns30m: 8, aiRepeatRun: 2, historySize: 24 });
+    expect(decideGuard(m)).toEqual({ level: 'containment', rule: 'guard.self_repeat' });
+  });
+
+  it('C · cRep=4 CON ritmo todavía no pausa', () => {
+    expect(decideGuard(con({ customerRepeatRun: 4, turns5m: 6, turns30m: 9 }))).toEqual({
+      level: 'containment',
+      rule: 'guard.customer_repeat',
+    });
+  });
+
+  it('D · cRep=5 con ritmo SÍ pausa, y por repeat_loop', () => {
+    expect(decideGuard(con({ customerRepeatRun: 5, turns5m: 4, turns30m: 9 }))).toEqual({
+      level: 'auto_pause',
+      rule: 'guard.repeat_loop',
+    });
+  });
+
+  it('E · turns_30m = 40 pausa por volumen, sin mirar el contenido', () => {
+    expect(decideGuard(con({ turns30m: 40, turns5m: 6, customerRepeatRun: 1 }))).toEqual({
+      level: 'auto_pause',
+      rule: 'guard.turn_flood',
+    });
+  });
+
+  it('F · conversación larga SIN repetición es NORMAL, por larga que sea', () => {
+    // Es el corazón del fallo: la longitud de una conversación sana no puede
+    // ser, ella sola, una señal de nada.
+    for (const historySize of [12, 20, 24]) {
+      const m = con({ turns5m: 3, turns30m: 20, customerRepeatRun: 1, historySize });
+      expect(decideGuard(m), `history=${historySize}`).toEqual({ level: 'normal', rule: null });
+    }
+  });
+
+  it('ninguna combinación sin repetición ni volumen alcanza auto_pause', () => {
+    // Barrido: mientras cRep < 5 y turns_30m < 40, es imposible llegar a pausa.
+    for (let cRep = 1; cRep <= 4; cRep += 1) {
+      for (const turns5m of [1, 4, 9, 20]) {
+        for (const aiRepeatRun of [0, 1, 2, 3]) {
+          const m = con({ customerRepeatRun: cRep, turns5m, turns30m: 39, aiRepeatRun });
+          expect(decideGuard(m).level, `cRep=${cRep} 5m=${turns5m} ai=${aiRepeatRun}`).not.toBe(
+            'auto_pause',
+          );
+        }
+      }
+    }
+  });
+
+  it('`guard.bot_loop` ya no existe como regla', () => {
+    // Barrido amplio: ninguna combinación puede devolver esa regla.
+    const reglas = new Set<string | null>();
+    for (const turns30m of [1, 20, 39, 40, 60]) {
+      for (const turns5m of [1, 4, 9, 10, 20]) {
+        for (let cRep = 0; cRep <= 6; cRep += 1) {
+          for (let aiRep = 0; aiRep <= 3; aiRep += 1) {
+            reglas.add(
+              decideGuard(
+                con({ turns30m, turns5m, customerRepeatRun: cRep, aiRepeatRun: aiRep }),
+              ).rule,
+            );
+          }
+        }
+      }
+    }
+    expect(reglas.has('guard.bot_loop' as never)).toBe(false);
+    expect([...reglas].filter((r) => r !== null).sort()).toEqual([
+      'guard.customer_repeat',
+      'guard.repeat_loop',
+      'guard.self_repeat',
+      'guard.turn_flood',
+      'guard.turn_rate',
+    ]);
   });
 });

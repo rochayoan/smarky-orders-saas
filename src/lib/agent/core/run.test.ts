@@ -3734,10 +3734,15 @@ describe('run — Guard: una conversación normal nunca se pausa (6D.2F.6)', () 
 });
 
 describe('run — Guard: AUTO_PAUSE (6D.2F.6)', () => {
-  /** Historial de un bucle: alternancia sostenida y el cliente repitiéndose. */
+  /**
+   * Historial de un autorespondedor: el MISMO texto cinco veces, con ritmo.
+   *
+   * Las dos mitades hacen falta. Cinco repeticiones sin actividad sostenida son
+   * un cliente con mala conexión reenviando, y eso solo contiene.
+   */
   function historialDeBucle(): ContextMessage[] {
     const h: ContextMessage[] = [];
-    for (let i = 12; i > 0; i -= 1) {
+    for (let i = 10; i > 0; i -= 1) {
       h.push(
         i % 2 === 0
           ? mensajeHistorial('customer', 'estoy fuera de la oficina', i)
@@ -3747,9 +3752,15 @@ describe('run — Guard: AUTO_PAUSE (6D.2F.6)', () => {
     return h;
   }
 
-  it('bot-loop objetivo: pausa, sin gastar modelo y sin enviar nada', async () => {
+  /** Los turnos que ya ocurrieron en la ráfaga, para que `turns_5m` sea real. */
+  function runsDelBucle(): AgentRunSummary[] {
+    return runsReales(4, 1);
+  }
+
+  it('autorespondedor: pausa, sin gastar modelo y sin enviar nada', async () => {
     store.seedConversation();
     store.history = historialDeBucle();
+    store.recentRuns = runsDelBucle();
     const model = fakeModel({ ok: true, text: 'no deberia llamarse', model: 'gpt-fake' });
     const send = fakeSend();
     const read = fakeReadReceipt();
@@ -3777,6 +3788,7 @@ describe('run — Guard: AUTO_PAUSE (6D.2F.6)', () => {
   it('la pausa se escribe con motivo estructurado, origen system y vencimiento', async () => {
     store.seedConversation();
     store.history = historialDeBucle();
+    store.recentRuns = runsDelBucle();
 
     await runAgentTurn(
       inbound({ content: 'estoy fuera de la oficina' }),
@@ -3787,7 +3799,7 @@ describe('run — Guard: AUTO_PAUSE (6D.2F.6)', () => {
     expect(store.pauses[0]).toMatchObject({
       pausedAt: AHORA_RUN,
       pauseExpiresAt: '2026-08-15T12:30:05.000Z',
-      reason: 'guard.bot_loop',
+      reason: 'guard.repeat_loop',
       source: 'system',
     });
     // El motivo encaja en el CHECK de 0014 sin traducirlo.
@@ -3797,6 +3809,7 @@ describe('run — Guard: AUTO_PAUSE (6D.2F.6)', () => {
   it('deja evento de control anclado en el WAMID, y nunca un resume', async () => {
     store.seedConversation();
     store.history = historialDeBucle();
+    store.recentRuns = runsDelBucle();
 
     await runAgentTurn(
       inbound({ content: 'estoy fuera de la oficina' }),
@@ -3807,7 +3820,7 @@ describe('run — Guard: AUTO_PAUSE (6D.2F.6)', () => {
     expect(store.controlEvents[0]).toMatchObject({
       action: 'pause',
       source: 'system',
-      reason: 'guard.bot_loop',
+      reason: 'guard.repeat_loop',
       providerMessageId: WAMID_IN,
       expiresAt: '2026-08-15T12:30:05.000Z',
       metadata: { trigger: 'conversation_guard' },
@@ -4087,5 +4100,95 @@ describe('run — Guard: no estorba a nada crítico (6D.2F.6)', () => {
     await runAgentTurn(inbound(), deps({ send: fakeSend().send, guard: guardCfg() }));
 
     expect(store.runQueries).toEqual([{ since: '2026-08-15T11:30:05.000Z', limit: 64 }]);
+  });
+});
+
+describe('run — el falso positivo real de Production no puede volver (6D.2F.6)', () => {
+  /**
+   * Reproduce el run 3ae95ca4 del 19-08-2026 tal cual: conversación larga y
+   * sana, alternancia perfecta, el cliente preguntando lo mismo tres veces y
+   * recibiendo tres respuestas DISTINTAS, sin ningún ritmo.
+   *
+   * La regla eliminada pausaba esto media hora. Ahora tiene que contestar.
+   */
+  function conversacionSanaConTresRepeticiones(): ContextMessage[] {
+    const h: ContextMessage[] = [];
+    // Diez turnos de conversación normal: alternancia perfecta, todo distinto.
+    for (let i = 20; i > 6; i -= 2) {
+      h.push(mensajeHistorial('customer', `pregunta distinta ${i}`, i));
+      h.push(mensajeHistorial('ai', `respuesta distinta ${i}`, i));
+    }
+    // Y ahora el cliente insiste tres veces con lo mismo. Nosotros NO nos
+    // repetimos: cada respuesta es diferente.
+    h.push(mensajeHistorial('customer', 'necesito ayuda', 6));
+    h.push(mensajeHistorial('ai', 'claro, contame qué necesitás', 5));
+    h.push(mensajeHistorial('customer', 'necesito ayuda', 4));
+    h.push(mensajeHistorial('ai', '¿es sobre un pedido o sobre la carta?', 3));
+    h.push(mensajeHistorial('customer', 'necesito ayuda', 2));
+    return h;
+  }
+
+  it('conversación larga + cRep=3 + ritmo bajo: RESPONDE, no pausa', async () => {
+    store.seedConversation();
+    store.history = conversacionSanaConTresRepeticiones();
+    // `turns_5m = 1`: los turnos anteriores quedan fuera de la ventana corta,
+    // igual que en el caso real.
+    store.recentRuns = runsReales(3, 20);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'necesito ayuda' }),
+      deps({
+        model: fakeModel({ ok: true, text: 'decime en qué te ayudo', model: 'gpt-fake' }).model,
+        send: send.send,
+        guard: guardCfg(),
+      }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+    expect(store.pauses).toEqual([]);
+    expect(store.controlEvents).toEqual([]);
+    expect(store.conversations[0].state).toBe('active');
+  });
+
+  it('la misma conversación con la QUINTA repetición y ritmo sí pausa', async () => {
+    store.seedConversation();
+    const h = conversacionSanaConTresRepeticiones();
+    h.push(mensajeHistorial('ai', 'seguimos por acá', 2));
+    h.push(mensajeHistorial('customer', 'necesito ayuda', 1));
+    h.push(mensajeHistorial('ai', 'te leo', 1));
+    h.push(mensajeHistorial('customer', 'necesito ayuda', 1));
+    store.history = h;
+    store.recentRuns = runsReales(4, 1);
+
+    const result = await runAgentTurn(
+      inbound({ content: 'necesito ayuda' }),
+      deps({ guard: guardCfg() }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'guard_paused' });
+    expect(store.pauses[0].reason).toBe('guard.repeat_loop');
+  });
+
+  it('una conversación larguísima y sana nunca se pausa por ser larga', async () => {
+    store.seedConversation();
+    const h: ContextMessage[] = [];
+    for (let i = 24; i > 0; i -= 2) {
+      h.push(mensajeHistorial('customer', `consulta ${i}`, i));
+      h.push(mensajeHistorial('ai', `respuesta ${i}`, i));
+    }
+    store.history = h;
+    store.recentRuns = runsReales(6, 2);
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'otra consulta más' }),
+      deps({ send: send.send, guard: guardCfg() }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(send.calls).toHaveLength(1);
+    expect(store.pauses).toEqual([]);
   });
 });

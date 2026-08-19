@@ -107,8 +107,6 @@ export interface GuardMetrics {
   customerRepeatRun: number;
   /** Salientes de IA idénticos y consecutivos al final. */
   aiRepeatRun: number;
-  /** Pares customer↔ai alternando sin interrupción al final del historial. */
-  alternationPairs: number;
   /** Último texto nuestro, ya normalizado. Es contra lo que compara el anti-eco. */
   lastAiNormalized: string | null;
   /** Cuántos mensajes se miraron. Diagnóstico. */
@@ -188,30 +186,6 @@ function leadingRun(texts: readonly string[]): number {
   return run;
 }
 
-/**
- * Pares customer↔ai alternando sin interrupción al final de la conversación.
- *
- * `automation` es transparente: un CTA del menú por la ruta determinística no
- * rompe una alternancia ni la crea. `human` SÍ la rompe, y en seco: si una
- * persona escribió, lo que hubiera antes ya no es un bucle entre máquinas.
- */
-function trailingAlternationPairs(history: readonly ContextMessage[]): number {
-  const seq: ('customer' | 'ai')[] = [];
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const actor = history[i].actor;
-    if (actor === 'human') break;
-    if (actor === 'automation') continue;
-    if (actor === 'customer' || actor === 'ai') seq.push(actor);
-  }
-
-  let length = 0;
-  for (let i = 0; i < seq.length; i += 1) {
-    if (i > 0 && seq[i] === seq[i - 1]) break;
-    length += 1;
-  }
-  return Math.floor(length / 2);
-}
-
 export interface GuardMetricsInput {
   history: readonly ContextMessage[];
   runs: readonly AgentRunSummary[];
@@ -233,7 +207,6 @@ export function computeGuardMetrics(input: GuardMetricsInput): GuardMetrics {
     turns30m: countTurns(runs, currentRunId, nowIso, 30),
     customerRepeatRun: leadingRun(customerTexts),
     aiRepeatRun: leadingRun(aiTexts),
-    alternationPairs: trailingAlternationPairs(history),
     lastAiNormalized: aiTexts[0] ?? null,
     historySize: history.length,
     saturated: history.length >= input.historyLimit || runs.length >= input.runsLimit,

@@ -20,6 +20,32 @@ import type { GuardMetrics } from './metrics';
  * propio tiempo de respuesta. Lo que distingue a un bucle no es que vaya
  * rápido, es que no se acaba y que se repite. De ahí que las reglas fuertes
  * miren VOLUMEN en ventana larga y REPETICIÓN exacta, nunca velocidad.
+ *
+ * ── Por qué NO existe `guard.bot_loop`, y no debe volver ────────────────────
+ *
+ * Existió, y Production demostró que estaba mal pensada. Miraba la ALTERNANCIA
+ * final customer↔ai, con la idea de que una máquina contesta a todo. El fallo
+ * es de raíz: una conversación SANA también es alternancia estricta —el cliente
+ * escribe, contestamos, el cliente escribe— así que la señal era alta
+ * justamente en las conversaciones que más hay que proteger, y saturaba con el
+ * tamaño de la ventana de contexto.
+ *
+ * El falso positivo real (19-08-2026): alternancia 10, `customer_repeat_run` 3,
+ * `ai_repeat_run` 1 y `turns_5m` 1. Una conversación lenta y tranquila en la que
+ * el cliente preguntó lo mismo tres veces y recibió tres respuestas DISTINTAS.
+ * Se le pausó media hora. Para cualquier conversación de más de seis turnos la
+ * regla se degradaba a `customer_repeat_run >= 3`, que es el umbral de
+ * CONTENCIÓN: el diseño de tres niveles se colapsaba a dos.
+ *
+ * No se sustituye por otra heurística porque no hace falta ninguna. Los bucles
+ * reales ya están cubiertos, y por señales que sí discriminan:
+ *
+ *   autorespondedor de texto fijo  → `guard.repeat_loop` (el texto idéntico
+ *                                    hace crecer la racha sin techo)
+ *   otro agente que varía el texto → `guard.turn_flood` (el volumen no mira
+ *                                    el contenido)
+ *   nosotros atascados             → `guard.self_repeat` → anti-eco, y el bucle
+ *                                    se queda sin combustible
  */
 
 export type GuardLevel = 'normal' | 'containment' | 'auto_pause';
@@ -34,8 +60,6 @@ export type GuardRule =
   | 'guard.turn_flood'
   /** El mismo mensaje una y otra vez, con actividad real detrás. */
   | 'guard.repeat_loop'
-  /** Alternancia sostenida entre dos máquinas diciendo siempre lo mismo. */
-  | 'guard.bot_loop'
   /** Ritmo alto: anómalo, pero todavía plausible en una persona. */
   | 'guard.turn_rate'
   /** El cliente se repite. */
@@ -47,9 +71,6 @@ export interface GuardThresholds {
   turnFlood30m: number;
   repeatLoopCustomer: number;
   repeatLoopTurns5m: number;
-  botLoopPairs: number;
-  botLoopCustomerRepeat: number;
-  botLoopAiRepeat: number;
   turnRate5m: number;
   customerRepeat: number;
   aiRepeat: number;
@@ -71,16 +92,12 @@ export interface GuardThresholds {
  *                     mensajes idénticos consecutivos ya no.
  *   repeatLoop 5 + 4  Cinco idénticos CON actividad sostenida. La segunda mitad
  *                     es la que impide pausar a quien reenvió y se fue.
- *   botLoop 6 pares   Doce mensajes alternando sin que nadie diga nada nuevo.
  *   aiRepeat 2        Sobre nosotros. Ver la nota de autolimitación abajo.
  */
 export const GUARD_THRESHOLDS: GuardThresholds = {
   turnFlood30m: 40,
   repeatLoopCustomer: 5,
   repeatLoopTurns5m: 4,
-  botLoopPairs: 6,
-  botLoopCustomerRepeat: 3,
-  botLoopAiRepeat: 2,
   turnRate5m: 10,
   customerRepeat: 3,
   aiRepeat: 2,
@@ -118,14 +135,6 @@ export function decideGuard(
     metrics.turns5m >= thresholds.repeatLoopTurns5m
   ) {
     return { level: 'auto_pause', rule: 'guard.repeat_loop' };
-  }
-
-  if (
-    metrics.alternationPairs >= thresholds.botLoopPairs &&
-    (metrics.customerRepeatRun >= thresholds.botLoopCustomerRepeat ||
-      metrics.aiRepeatRun >= thresholds.botLoopAiRepeat)
-  ) {
-    return { level: 'auto_pause', rule: 'guard.bot_loop' };
   }
 
   // ── CONTAINMENT ───────────────────────────────────────────────────────────

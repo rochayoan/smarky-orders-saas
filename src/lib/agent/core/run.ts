@@ -516,7 +516,6 @@ async function evaluateConversationGuard(params: {
     turns_30m: metrics.turns30m,
     customer_repeat_run: metrics.customerRepeatRun,
     ai_repeat_run: metrics.aiRepeatRun,
-    alternation_pairs: metrics.alternationPairs,
     history_size: metrics.historySize,
     saturated: metrics.saturated,
   });
@@ -555,7 +554,6 @@ async function evaluateConversationGuard(params: {
     turns_30m: metrics.turns30m,
     customer_repeat_run: metrics.customerRepeatRun,
     ai_repeat_run: metrics.aiRepeatRun,
-    alternation_pairs: metrics.alternationPairs,
   });
 
   if (!enforcing) {
