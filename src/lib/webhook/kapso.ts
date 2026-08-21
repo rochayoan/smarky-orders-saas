@@ -204,6 +204,18 @@ export interface AcceptResult extends WebhookResult {
   pending: { rowId: string } | null;
 }
 
+/**
+ * Intake de comprobantes (Fase 6D.2F.5D.5). OPCIONAL, como todo lo que se
+ * inyecta aquí: sin él, el pipeline se comporta igual que antes de la fase.
+ *
+ * Puerto PROPIO y no un método de `agentChannel` a propósito. Capturar un
+ * comprobante es negocio, no conversación: colgarlo del canal del agente
+ * acabaría atando el cobro al estado de la IA por accidente de cableado.
+ */
+export interface PaymentProofIntake {
+  capture(message: ProvenanceMessage): Promise<unknown>;
+}
+
 export interface HandleKapsoWebhookParams {
   rawBody: string;
   headers: WebhookHeaders;
@@ -232,6 +244,8 @@ export interface HandleKapsoWebhookParams {
    * NO implica OpenAI: en esta fase el agente no responde.
    */
   agentChannel?: AgentChannelPort;
+  /** Captura de comprobantes de pago (Fase 6D.2F.5D.5). Opcional. */
+  paymentProof?: PaymentProofIntake;
 }
 
 const DUPLICATE: WebhookResult = {
@@ -658,16 +672,35 @@ async function processEnvelopes(
   const results: EnvelopeResult[] = [];
 
   for (const envelope of envelopes) {
-    const provenance = params.agentChannel
-      ? parseKapsoProvenance(eventName, envelope.payload)
-      : null;
+    // La vista de procedencia la necesitan DOS consumidores independientes, y
+    // basta con que haya uno: el intake de comprobantes no depende de que el
+    // Agent Core esté conectado.
+    const provenance =
+      params.agentChannel || params.paymentProof
+        ? parseKapsoProvenance(eventName, envelope.payload)
+        : null;
     const message = provenance?.kind === 'customer_inbound' ? provenance.message : null;
 
     // Historial ANTES de decidir nada y con independencia del estado de pausa.
     // Si falla, PROPAGA: el elemento no se procesa y la entrega entera se
     // reintenta. Los elementos ya persistidos vuelven como `duplicate`, así que
     // el reintento no duplica nada — ver `persistInbound`.
-    const history = message ? await persistInbound(params.agentChannel!, message) : null;
+    const history =
+      message && params.agentChannel ? await persistInbound(params.agentChannel, message) : null;
+
+    // ── Comprobante de pago (5D.5) ─────────────────────────────────────────
+    //
+    // Aquí, y no después de `processMessage`, por la MISMA razón que
+    // `persistInbound`: si esto falla de forma reintentable, propagar es gratis
+    // porque todavía no ha ocurrido ningún efecto determinístico. Colocarlo
+    // después obligaría a que `processMessage` fuera idempotente bajo reintento.
+    //
+    // Y corre con independencia TOTAL del estado de la IA: capturar el
+    // comprobante de un cliente es negocio. Que el agente esté apagado, pausado
+    // o fuera de la allowlist no puede hacer que se pierda la prueba de un pago.
+    if (message !== null && params.paymentProof) {
+      await params.paymentProof.capture(message);
+    }
 
     const ctx = extractMessageContext(envelope.payload);
     const body = await processMessage(ctx, deps);

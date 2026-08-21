@@ -118,6 +118,25 @@ describe('putPaymentProof', () => {
     expect(dias).toBe(30);
   });
 
+  it('el plazo sale de la CONFIGURACIÓN, no de un 30 escrito en el código', async () => {
+    // Si estuviera clavado, `storage_expires_at` mentiría en cuanto alguien
+    // cambiara `PAYMENT_PROOF_RETENTION_DAYS` — y el panel enseñaría una fecha
+    // de caducidad que no es la que aplica la Lifecycle Rule.
+    for (const retentionDays of [1, 7, 90, 365]) {
+      const { sender: s } = sender();
+
+      const resultado = await putPaymentProof(entrada(), {
+        config: { ...CONFIG, retentionDays },
+        sender: s,
+      });
+
+      expect(resultado.ok).toBe(true);
+      if (!resultado.ok) return;
+      const dias = (Date.parse(resultado.expiresAt) - Date.parse(resultado.storedAt)) / 86_400_000;
+      expect(dias).toBe(retentionDays);
+    }
+  });
+
   it('manda el MD5 real del cuerpo', async () => {
     // Integridad de transporte: R2 debe rechazar una transmisión corrupta en vez
     // de aceptarla. NO es identidad ni seguridad — eso sigue siendo la key.

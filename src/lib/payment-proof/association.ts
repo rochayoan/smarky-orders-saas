@@ -163,8 +163,18 @@ export interface AssociationInput {
   customerPhone: string;
   /** `message.context.id` del mensaje del comprobante, o `null`. */
   contextMessageId: string | null;
-  /** Instante en que llegó el comprobante. */
-  receivedAt: Date;
+  /**
+   * Instante en que llegó el comprobante, según el PROVEEDOR.
+   *
+   * Es tiempo de EVENTO, no de proceso: por eso el mismo webhook procesado al
+   * instante, a los 90 s por recovery o diez minutos después por una incidencia
+   * produce el mismo veredicto. Nunca se sustituye por el reloj del servidor.
+   *
+   * `null` cuando el proveedor no mandó un instante interpretable. Entonces NO
+   * hay referencia temporal fiable y el nivel 2 no se evalúa — ver
+   * `resolveAssociation`.
+   */
+  receivedAt: Date | null;
   /**
    * Pedidos que el repositorio trajo para este teléfono. Sin duplicados: el
    * conteo de `ambiguous` es el número de filas, y una repetida inflaría el
@@ -204,6 +214,9 @@ function esCandidatoEstructural(order: OrderCandidate, input: AssociationInput):
   if (order.confirmationSentAt === null) return false;
   if (order.hasAcceptedProof) return false;
   if (CLOSED_ORDER_STATUSES.includes(order.status)) return false;
+  // Sin instante del proveedor no hay ventana que medir. `resolveAssociation` ya
+  // corta antes; esto es la guarda del propio predicado.
+  if (input.receivedAt === null) return false;
 
   const edadMs = input.receivedAt.getTime() - order.confirmationSentAt.getTime();
   if (!Number.isFinite(edadMs)) return false;
@@ -242,6 +255,19 @@ export function resolveAssociation(input: AssociationInput): AssociationResult {
     // 0004 y la unicidad del WAMID lo impiden—, pero si ocurriera sería una
     // contradicción de datos, y elegir uno sería inventarse cuál. En los dos
     // casos se baja al nivel estructural en vez de adivinar.
+  }
+
+  // ── Sin instante del proveedor no se baja al nivel 2 ───────────────────
+  //
+  // El nivel 2 ES una ventana temporal; sin reloj de evento no se puede evaluar.
+  // Y NO se cae a `Date.now()`: eso convertiría el veredicto en algo que depende
+  // de cuándo corre el worker — la misma reentrega daría resultados distintos
+  // según la hora, que es justo lo que este módulo evita.
+  //
+  // El nivel 1 sí funcionó sin reloj, porque una respuesta explícita al QR no
+  // depende de ninguno. Si tampoco hubo, la respuesta honesta es `no_match`.
+  if (input.receivedAt === null) {
+    return { match: 'no_match', orderId: null, candidateCount: 0 };
   }
 
   // ── NIVEL 2 · ningún pedido lo reclamó: ¿cuáles podrían? ──────────────────

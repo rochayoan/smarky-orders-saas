@@ -381,6 +381,37 @@ describe('AMBIGUO — nunca se elige', () => {
   });
 });
 
+describe('G · sin instante del proveedor', () => {
+  // Sin reloj de evento el nivel 2 no se puede evaluar — ES una ventana
+  // temporal. Y NO se cae a `Date.now()`: eso haría que la misma reentrega
+  // diera resultados distintos según la hora.
+
+  it('el reply exacto sigue funcionando: no depende de ningún reloj', () => {
+    const res = resolveAssociation(
+      entrada({ receivedAt: null, contextMessageId: WAMID_QR }),
+    );
+
+    expect(res).toEqual({ match: 'reply_to_qr', orderId: 'order-a', candidateCount: 1 });
+  });
+
+  it('sin reply exacto: no_match, sin evaluar candidatos estructurales', () => {
+    const res = resolveAssociation(entrada({ receivedAt: null }));
+
+    expect(res).toEqual({ match: 'no_match', orderId: null, candidateCount: 0 });
+  });
+
+  it('ni siquiera con varios candidatos perfectos baja al nivel 2', () => {
+    const res = resolveAssociation(
+      entrada({
+        receivedAt: null,
+        orders: [pedido({ orderId: 'a' }), pedido({ orderId: 'b' })],
+      }),
+    );
+
+    expect(res.match).toBe('no_match');
+  });
+});
+
 describe('NO MATCH', () => {
   it('sin pedidos', () => {
     expect(resolveAssociation(entrada({ orders: [] }))).toEqual({
