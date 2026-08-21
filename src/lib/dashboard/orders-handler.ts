@@ -64,7 +64,7 @@ export async function handleDetailRequest(
   }
 
   try {
-    const detail = await deps.repo.getDetail(orderNumber);
+    const detail = await deps.repo.getDetail(orderNumber, deps.now());
     if (!detail) return json(404, { error: 'not_found' });
     return json(200, detail);
   } catch {

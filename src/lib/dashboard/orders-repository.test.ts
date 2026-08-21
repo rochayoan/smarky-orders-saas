@@ -121,11 +121,13 @@ describe('orders-repository — lista, filtros, detalle', () => {
       },
     });
     const repo = createOrdersRepository(source);
-    const detail = await repo.getDetail('ORD-000001');
+    const detail = await repo.getDetail('ORD-000001', Date.parse('2026-08-21T18:00:00Z'));
     expect(detail?.orderNumber).toBe('ORD-000001');
     expect(detail?.items).toHaveLength(1);
     expect(JSON.stringify(detail)).not.toContain('"id"');
-    expect(await createOrdersRepository(fakeSource().source).getDetail('nope')).toBeNull();
+    expect(
+      await createOrdersRepository(fakeSource().source).getDetail('nope', 0),
+    ).toBeNull();
   });
 });
 

@@ -8,6 +8,7 @@ import { googleMapsUrl } from '@/lib/dashboard/geo';
 import { paymentMethodMeta } from '@/lib/dashboard/payment';
 import { StatusBadge } from './StatusBadge';
 import { DeliveryStateChip } from './DeliveryStateChip';
+import { ProofSection } from './ProofSection';
 import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone, formatDistanceKm } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
 
@@ -236,6 +237,11 @@ export function OrderDetailPanel({
                   </div>
                 </div>
               </div>
+
+              {/* Bloque: Comprobante de pago (5D.6) — entre Totales y
+                  Observaciones. El comprobante se revisa DENTRO del pedido, con
+                  los productos y el total delante; no hay pantalla aparte. */}
+              <ProofSection proofs={detail.paymentProofs} />
 
               {/* Bloque: Observaciones */}
               {detail.notes && (

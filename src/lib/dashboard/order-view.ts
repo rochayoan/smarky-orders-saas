@@ -13,6 +13,12 @@ import type {
   DeliveryQuoteStatus,
 } from '@/types';
 import { deliveryQuoteView, type DeliveryStateView } from './delivery-state';
+import {
+  sortProofsByReceivedAtDesc,
+  toProofView,
+  type ProofView,
+  type RawProofRow,
+} from './proof-view';
 
 /** Fila cruda mínima de `orders` (más `id` solo para joins server-side). */
 export interface RawOrderRow {
@@ -115,6 +121,11 @@ export interface OrderDetail {
   deliveryState: DeliveryStateView | null;
   /** Distancia de ruta en metros (6D.2D), solo delivery. `null` si no aplica/aún. */
   deliveryDistanceMeters: number | null;
+  /**
+   * Comprobantes de pago de este pedido (5D.6), del más reciente al más antiguo.
+   * Vacío cuando no hay ninguno — y entonces el panel no dibuja la sección.
+   */
+  paymentProofs: ProofView[];
 }
 
 /** ¿Falta la ubicación de un pedido de delivery? (dato operativo, no técnico) */
@@ -164,10 +175,23 @@ export function toOrderListItem(
   };
 }
 
+/**
+ * Comprobantes del pedido. Los dos datos van JUNTOS en un objeto a propósito:
+ * la disponibilidad se decide con el reloj actual, así que pasar las filas sin
+ * el instante —o al revés— no es una llamada válida, y el tipo lo impide en vez
+ * de confiar en que nadie lo haga.
+ */
+export interface DetailProofsInput {
+  rows: readonly RawProofRow[];
+  /** Reloj OPERATIVO. No confundir con `received_at`, que es tiempo de evento. */
+  now: number;
+}
+
 export function toOrderDetail(
   row: RawOrderRow,
   items: RawOrderItemRow[],
   flags: OrderNotificationFlags = NO_FLAGS,
+  proofs?: DetailProofsInput,
 ): OrderDetail {
   return {
     orderNumber: row.order_number,
@@ -200,6 +224,12 @@ export function toOrderDetail(
     deliveryState: deliveryStateOf(row),
     deliveryDistanceMeters:
       row.delivery_type === 'delivery' ? row.delivery_distance_meters : null,
+    // `toProofView` es la frontera: ninguna columna de `payment_proofs` llega al
+    // navegador sin pasar por ahí.
+    paymentProofs:
+      proofs === undefined
+        ? []
+        : sortProofsByReceivedAtDesc(proofs.rows.map((r) => toProofView(r, proofs.now))),
   };
 }
 

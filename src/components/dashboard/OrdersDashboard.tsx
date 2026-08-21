@@ -11,6 +11,7 @@ import { SummaryCards } from './SummaryCards';
 import { OrderFilters, type FilterState } from './OrderFilters';
 import { OrderList } from './OrderList';
 import { OrderDetailPanel } from './OrderDetailPanel';
+import { UnassignedProofsTray } from './UnassignedProofsTray';
 
 const POLL_MS = 12_000;
 /** Cada cuánto refresca el reloj compartido (tiempo de espera / expiración de "Nuevo"). */
@@ -297,6 +298,10 @@ export function OrdersDashboard({ initial, serverNow }: { initial: OrdersListRes
         <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">Resumen de hoy</p>
         <SummaryCards summary={data.summary} loading={loading && data.orders.length === 0} />
       </div>
+
+      {/* Bandeja de comprobantes sin asignar (5D.6). Ciclo propio de 30 s: NO
+          entra en el polling de 12 s de los pedidos. */}
+      <UnassignedProofsTray />
 
       <div className="mb-4">
         <OrderFilters value={filters} onChange={setFilters} />

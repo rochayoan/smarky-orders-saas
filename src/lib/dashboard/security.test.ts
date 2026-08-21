@@ -154,3 +154,123 @@ describe('microajustes 6A.3', () => {
     expect(header).toMatch(/Actualizado|Sin actualizar/);
   });
 });
+
+describe('seguridad 5D.6 — comprobantes de pago', () => {
+  /**
+   * Barreras leyendo el FUENTE. No sustituyen a `proof-view.test.ts` —eso prueba
+   * comportamiento— sino que impiden que un campo prohibido reaparezca en el
+   * cliente por otra vía: una prop nueva, un `console.log`, un `data-` de debug.
+   */
+  const PROHIBIDOS = [
+    'storage_key',
+    'storageKey',
+    'storage_namespace',
+    'storageNamespace',
+    'storage_provider',
+    'source_message_id',
+    'sourceMessageId',
+    'context_message_id',
+    'contextMessageId',
+    'media_sha256',
+    'mediaSha256',
+    'media_filename',
+    'mediaFilename',
+    'capture_error_code',
+    'captureErrorCode',
+  ];
+
+  it('ningún componente del dashboard menciona un campo prohibido', () => {
+    for (const f of componentFiles) {
+      const src = componentSrc(f);
+      for (const campo of PROHIBIDOS) {
+        expect(src, `${f} menciona ${campo}`).not.toContain(campo);
+      }
+    }
+  });
+
+  it('ningún componente accede al almacenamiento ni al SDK de S3', () => {
+    // Todo acceso al archivo pasa por nuestro endpoint autenticado.
+    for (const f of componentFiles) {
+      const src = componentSrc(f);
+      expect(src, f).not.toContain('@/lib/storage');
+      expect(src, f).not.toContain('@aws-sdk/client-s3');
+      expect(src, f).not.toContain('getPaymentProofStream');
+      // Ni URLs de R2 ni del proveedor: el navegador solo conoce nuestra ruta.
+      expect(src, f).not.toContain('r2.cloudflarestorage.com');
+      expect(src, f).not.toContain('lookaside.fbsbx.com');
+    }
+  });
+
+  it('el componente del comprobante pide el archivo a nuestra propia ruta', () => {
+    const section = componentSrc('ProofSection.tsx');
+    expect(section).toContain('proofFileUrl');
+    // Sin URL firmada, sin URL pública, sin credenciales.
+    expect(section).not.toContain('X-Amz-');
+    expect(section).not.toContain('getSignedUrl');
+  });
+
+  it('la fuente de datos de comprobantes es server-only y no selecciona *', () => {
+    const src = read('./proofs-data-source.ts');
+    expect(src).toContain("import 'server-only'");
+    expect(src).not.toContain(".select('*')");
+    // `storage_key` se lee AQUÍ y solo aquí, en la capa servidor.
+    expect(src).toContain('storage_key');
+  });
+
+  it('el panel no puede MUTAR la revisión todavía (eso es 5D.8)', () => {
+    const section = componentSrc('ProofSection.tsx');
+    // Lo prohibido es escribir, no que haya botones: «Reintentar» es un botón
+    // legítimo que solo vuelve a pedir la imagen. Se busca lo que ACTÚA sobre
+    // los datos, y no la palabra «Rechazar» —que aparece en un comentario
+    // explicando justamente que no existe—.
+    expect(section).not.toContain('updateReviewStatus');
+    expect(section).not.toMatch(/Action\(/);
+    expect(section).not.toMatch(/method:\s*'POST'/);
+    expect(section).not.toMatch(/fetch\(/);
+    // Los únicos textos de botón del bloque son de navegación/reintento.
+    const textosDeBoton = [...section.matchAll(/>\s*([A-ZÁÉÍÓÚÑ][^<>{}]*?)\s*</g)].map((m) => m[1]);
+    for (const t of textosDeBoton) {
+      expect(t).not.toMatch(/Confirmar|Rechazar|Aprobar/);
+    }
+  });
+
+  it('el panel no muestra datos de análisis, que todavía no existen', () => {
+    for (const f of ['ProofSection.tsx', 'UnassignedProofsTray.tsx']) {
+      const src = componentSrc(f);
+      for (const inventado of [
+        'analysis',
+        'classification',
+        'confidence',
+        'Banco',
+        'Monto detectado',
+        'Referencia',
+      ]) {
+        expect(src, `${f} menciona ${inventado}`).not.toContain(inventado);
+      }
+    }
+  });
+
+  it('la bandeja no expone el teléfono completo, solo el enmascarado', () => {
+    const tray = componentSrc('UnassignedProofsTray.tsx');
+    expect(tray).toContain('customerPhoneMasked');
+    expect(tray).not.toContain('customerPhone}');
+    expect(tray).not.toContain('contactPhone');
+  });
+
+  it('la bandeja NO se cuelga del polling de pedidos de 12 s', () => {
+    const dashboard = componentSrc('OrdersDashboard.tsx');
+    // El ciclo principal sigue sin saber nada de comprobantes.
+    expect(dashboard).not.toContain('payment_proofs');
+    expect(dashboard).not.toContain('proofs/unassigned');
+    // La bandeja trae su propio ciclo, más lento.
+    expect(componentSrc('UnassignedProofsTray.tsx')).toContain('30_000');
+  });
+
+  it('la lista de pedidos sigue SIN indicador de comprobante (congelado hasta 5D.8)', () => {
+    const list = componentSrc('OrderList.tsx');
+    expect(list).not.toContain('PaymentProofChip');
+    expect(list).not.toContain('paymentProof');
+    // Y el listado del repositorio tampoco lo consulta.
+    expect(read('./order-view.ts')).not.toMatch(/OrderListItem[\s\S]{0,600}paymentProof/);
+  });
+});

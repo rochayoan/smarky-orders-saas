@@ -7,6 +7,7 @@
  * nunca ve el cliente `service_role`.
  */
 import type { OrderStatus, DeliveryType } from '@/types';
+import type { RawProofRow } from './proof-view';
 import {
   type RawOrderRow,
   type RawOrderItemRow,
@@ -45,6 +46,8 @@ export interface DetailRows {
   row: RawOrderRow;
   items: RawOrderItemRow[];
   flags: OrderNotificationFlags;
+  /** Comprobantes del pedido (5D.6). Ausente = ninguno. */
+  proofs?: RawProofRow[];
 }
 
 export type UpdateResult = 'updated' | 'conflict' | 'not_found';
@@ -78,7 +81,8 @@ function sumCounts(counts: StatusCounts): number {
 
 export interface OrdersRepository {
   getList(filters: OrderFilters, now: number): Promise<OrdersListResult>;
-  getDetail(orderNumber: string): Promise<OrderDetail | null>;
+  /** `now` es el reloj OPERATIVO: decide si un comprobante todavia se puede ver. */
+  getDetail(orderNumber: string, now: number): Promise<OrderDetail | null>;
   updateStatus(orderNumber: string, to: OrderStatus): Promise<UpdateStatusOutcome>;
 }
 
@@ -120,10 +124,10 @@ export function createOrdersRepository(source: OrdersDataSource): OrdersReposito
       };
     },
 
-    async getDetail(orderNumber) {
+    async getDetail(orderNumber, now) {
       const d = await source.getDetail(orderNumber);
       if (!d) return null;
-      return toOrderDetail(d.row, d.items, d.flags);
+      return toOrderDetail(d.row, d.items, d.flags, { rows: d.proofs ?? [], now });
     },
 
     async updateStatus(orderNumber, to) {

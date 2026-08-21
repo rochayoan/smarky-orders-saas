@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import type { OrderStatus, DeliveryType } from '@/types';
 import type { StatusCounts, RawOrderRow, OrderNotificationFlags } from './order-view';
+import { selectProofsForOrder } from './proofs-data-source';
 import type {
   OrdersDataSource,
   ListSpec,
@@ -126,7 +127,9 @@ export function createSupabaseOrdersDataSource(
       const row = (orderRows ?? [])[0] as unknown as RawOrderRow | undefined;
       if (!row) return null;
 
-      const [{ data: items }, { data: notifs }] = await Promise.all([
+      // `row.id` (UUID) se usa SOLO aqui, del lado del servidor, para los joins.
+      // Nunca sale en la respuesta: `order-view.ts` no lo mapea.
+      const [{ data: items }, { data: notifs }, proofs] = await Promise.all([
         client
           .from('order_items')
           .select('product_name_snapshot,unit_price_snapshot,quantity,subtotal')
@@ -136,6 +139,8 @@ export function createSupabaseOrdersDataSource(
           .from('order_notifications')
           .select('manual_review_required,terminal_at,status')
           .eq('order_id', row.id),
+        // 5D.6: comprobantes del pedido, por `ix_payment_proofs_order`.
+        selectProofsForOrder(client, row.id),
       ]);
 
       return {
@@ -144,6 +149,7 @@ export function createSupabaseOrdersDataSource(
         flags: flagsFrom(
           (notifs ?? []) as Array<{ manual_review_required: boolean | null; terminal_at: string | null; status: string | null }>,
         ),
+        proofs,
       };
     },
 
