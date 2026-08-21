@@ -8,9 +8,11 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "eval:selection": "vitest run --config vitest.eval.config.ts"
+    "eval:selection": "vitest run --config vitest.eval.config.ts evals/action-selection.eval.ts",
+    "smoke:r2": "vitest run --config vitest.eval.config.ts evals/r2-storage.eval.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1114.0",
     "@supabase/supabase-js": "^2.110.7",
     "next": "16.2.10",
     "react": "19.2.4",

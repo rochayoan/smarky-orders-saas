@@ -111,6 +111,39 @@ const serverEnvSchema = z.object({
    * único que cambia es si se procesa antes o después de responder.
    */
   WEBHOOK_ASYNC_ACK: optionalString,
+  /**
+   * Almacenamiento de comprobantes de pago en Cloudflare R2 (Fase 6D.2F.5D.2).
+   *
+   * Todas opcionales: si falta cualquiera, `readPaymentProofStorageConfig()`
+   * devuelve `null` y la captura falla cerrado con `not_configured`. Nada más
+   * del sistema cambia — igual que Telegram o Mapbox.
+   *
+   * Server-only, jamás `NEXT_PUBLIC_`. El secreto no se imprime, no se guarda en
+   * la base de datos y no se devuelve desde ningún endpoint.
+   *
+   * NO existe `R2_ENDPOINT`, por la misma razón que no existe `OPENAI_BASE_URL`:
+   * el endpoint se deriva de `R2_ACCOUNT_ID` y es constante en el módulo. Una
+   * variable de más ahí permitiría que un valor mal puesto enviara una petición
+   * firmada —y con ella el acceso al bucket— a un host arbitrario.
+   */
+  R2_ACCOUNT_ID: optionalString,
+  R2_ACCESS_KEY_ID: optionalString,
+  R2_SECRET_ACCESS_KEY: optionalString,
+  R2_BUCKET: optionalString,
+  /**
+   * Prefijo de esta instalación dentro del bucket. Es lo que permite reutilizar
+   * el módulo con otro cliente sin escribir el nombre de ningún negocio en el
+   * código. Debe cumplir `^[a-z0-9][a-z0-9-]{0,62}$`, igual que la constraint
+   * `payment_proofs_storage_namespace_format` de 0017.
+   */
+  PAYMENT_PROOF_STORAGE_NAMESPACE: optionalString,
+  /**
+   * Días de retención. Solo alimenta `storage_expires_at`, que es METADATO
+   * INFORMATIVO: quien borra de verdad es la Lifecycle Rule de R2. Cadena, como
+   * el resto de números, interpretada por `paymentProofRetentionDays()`, que
+   * ante cualquier valor imposible cae a 30 sin lanzar.
+   */
+  PAYMENT_PROOF_RETENTION_DAYS: optionalString,
   OPENAI_API_KEY: optionalString,
   OPENAI_MODEL: optionalString,
   // Sin OPENAI_BASE_URL a propósito: el host de OpenAI es una constante del
