@@ -1,5 +1,5 @@
 import { isSupportedImageMime } from '@/lib/kapso/channel/image';
-import type { ImageAttachment } from '@/lib/kapso/channel/image';
+import type { ImageAttachment, ImageTransientRefs } from '@/lib/kapso/channel/image';
 
 /**
  * PUERTO DE MEDIA — módulo puro (Fase 6D.2F.5C.5).
@@ -224,7 +224,10 @@ export function imageIsProcessable(
  * se obtuvo sin registrar jamás la URL.
  */
 export function transientCandidates(
-  attachment: ImageAttachment,
+  // Estructural a propósito: sirve igual para una imagen y para un documento
+  // (5D.3). Las dos traen las mismas tres referencias, y esta función no
+  // necesita saber cuál de las dos está mirando.
+  attachment: { transient: ImageTransientRefs },
 ): readonly { url: string; source: MediaSource }[] {
   const out: { url: string; source: MediaSource }[] = [];
   const { kapsoMediaUrl, link, metaUrl } = attachment.transient;

@@ -1,8 +1,7 @@
 import 'server-only';
 import { getServerEnv } from '@/lib/env/env';
-import { log } from '@/lib/log';
 import { isSupportedImageMime, type ImageAttachment } from './channel/image';
-import { checkMediaUrl, shouldSendKapsoKey } from './media-url-policy';
+import { downloadMedia } from './media-download';
 import {
   imageIsProcessable,
   transientCandidates,
@@ -61,21 +60,17 @@ import {
  * `unavailable` — que es la verdad.
  */
 
-/** Saltos máximos. Dos bastan para un CDN; tres deja margen sin abrir un bucle. */
-const MEDIA_MAX_REDIRECTS = 3;
-
-/** Familia del status, para poder informar sin registrar el cuerpo ni la URL. */
-function statusClass(status: number): string {
-  return `${Math.floor(status / 100)}xx`;
-}
-
 /**
- * Descarga con política de URL, timeout compartido y tope de tamaño.
- * Nunca lanza: devuelve el desenlace.
+ * Descarga y convierte a data URL.
  *
- * El `AbortController` es UNO para toda la cadena de redirects a propósito: el
- * presupuesto es del intento, no de cada salto, y si no tres redirects lentos
- * multiplicarían el timeout que se acaba de acotar.
+ * Toda la seguridad —SSRF por salto, redirects manuales, clave por salto,
+ * timeout compartido, doble corte de tamaño— vive ahora en `downloadMedia`
+ * (5D.3). Aquí solo queda lo que es propio de Vision: la lista blanca de
+ * imágenes y el data URL.
+ *
+ * Sin sniffer a propósito: un `application/octet-stream` que dice ser una imagen
+ * se rechaza. Adivinar el tipo de un binario que va a viajar a un modelo
+ * multimodal es justo lo que no queremos, y el comportamiento de 5C.5 no cambia.
  */
 async function descargar(
   urlInicial: string,
@@ -84,100 +79,26 @@ async function descargar(
   mimeDeclarado: string | null,
   timeoutMs: number,
 ): Promise<ResolveImageResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const resultado = await downloadMedia({
+    url: urlInicial,
+    source,
+    apiKey,
+    declaredMime: mimeDeclarado,
+    timeoutMs,
+    isAllowedMime: isSupportedImageMime,
+    maxBytes: MEDIA_MAX_BYTES,
+  });
 
-  try {
-    let url = urlInicial;
+  if (!resultado.ok) return resultado;
 
-    for (let salto = 0; salto <= MEDIA_MAX_REDIRECTS; salto += 1) {
-      // ── LA PUERTA. Se cruza en cada salto, no solo en el primero ───────────
-      const permitida = checkMediaUrl(url);
-      if (!permitida.ok) {
-        // Hostname y motivo, nunca la URL: ahí viven la ruta y el token. Es lo
-        // que hace falta para enterarse de que el proveedor cambió de dominio.
-        log.warn('agent_media_url_blocked', {
-          source,
-          reason: permitida.reason,
-          host: permitida.hostname,
-          redirect_hop: salto,
-        });
-        return { ok: false, error: 'blocked_url' };
-      }
-
-      // La clave se decide POR SALTO: un redirect a Meta no la lleva.
-      const headers: Record<string, string> = {};
-      if (apiKey !== null && shouldSendKapsoKey(permitida.hostname)) {
-        headers['X-API-Key'] = apiKey;
-      }
-
-      const res = await fetch(url, {
-        headers,
-        signal: controller.signal,
-        // Manual: el destino de un redirect es otra URL elegida desde fuera, y
-        // tiene que volver a pasar por la puerta.
-        redirect: 'manual',
-      });
-
-      if (res.status >= 300 && res.status < 400) {
-        const destino = res.headers.get('location');
-        if (destino === null) return { ok: false, error: 'unavailable' };
-        // `location` puede ser relativo; se resuelve contra el salto actual.
-        try {
-          url = new URL(destino, url).toString();
-        } catch {
-          return { ok: false, error: 'blocked_url' };
-        }
-        continue;
-      }
-
-      if (!res.ok) {
-        log.warn('agent_media_fetch_failed', {
-          source,
-          host: permitida.hostname,
-          status_class: statusClass(res.status),
-        });
-        return { ok: false, error: 'unavailable' };
-      }
-
-      // El tipo REAL manda sobre el declarado: es lo que de verdad se va a mandar
-      // al modelo. Si el servidor dice otra cosa, se comprueba otra vez.
-      const mimeReal = res.headers.get('content-type');
-      const mimeType = (mimeReal ?? mimeDeclarado ?? '').split(';')[0].trim().toLowerCase();
-      if (!isSupportedImageMime(mimeType)) return { ok: false, error: 'unsupported_mime' };
-
-      // Corte por cabecera antes de leer el cuerpo, cuando el servidor la manda.
-      const declarado = Number(res.headers.get('content-length') ?? '');
-      if (Number.isFinite(declarado) && declarado > MEDIA_MAX_BYTES) {
-        return { ok: false, error: 'too_large' };
-      }
-
-      const buffer = await res.arrayBuffer();
-      // Y otra vez con el tamaño real: `content-length` puede faltar o mentir.
-      if (buffer.byteLength > MEDIA_MAX_BYTES) return { ok: false, error: 'too_large' };
-      if (buffer.byteLength === 0) return { ok: false, error: 'unavailable' };
-
-      const base64 = Buffer.from(buffer).toString('base64');
-      return {
-        ok: true,
-        dataUrl: `data:${mimeType};base64,${base64}`,
-        source,
-        byteSize: buffer.byteLength,
-        mimeType,
-      };
-    }
-
-    // Se agotaron los saltos sin llegar a un cuerpo.
-    log.warn('agent_media_redirect_limit', { source });
-    return { ok: false, error: 'unavailable' };
-  } catch (error) {
-    // `AbortError` es el timeout; el resto, red. Ningún mensaje del error viaja
-    // hacia arriba: podría contener la URL.
-    const abortado = error instanceof Error && error.name === 'AbortError';
-    return { ok: false, error: abortado ? 'timeout' : 'unavailable' };
-  } finally {
-    clearTimeout(timer);
-  }
+  const base64 = Buffer.from(resultado.bytes).toString('base64');
+  return {
+    ok: true,
+    dataUrl: `data:${resultado.mimeType};base64,${base64}`,
+    source: resultado.source,
+    byteSize: resultado.byteSize,
+    mimeType: resultado.mimeType,
+  };
 }
 
 export function createKapsoMediaResolver(): MediaResolverPort {

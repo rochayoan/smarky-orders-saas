@@ -2,6 +2,13 @@ import { normalizePhone } from '@/lib/phone';
 import { parseKapsoTimestamp } from '@/lib/kapso/message-history';
 import { isReactionMessage, reactionMetadata } from './reaction';
 import { isImageMessage, imageMetadata, parseImage, type ImageAttachment } from './image';
+import {
+  isDocumentMessage,
+  documentMetadata,
+  parseDocument,
+  type DocumentAttachment,
+} from './document';
+import { extractContextMessageId } from './context';
 
 /**
  * Clasificación de PROCEDENCIA de un evento de Kapso — módulo PURO (Fase 6D.2F.2B).
@@ -99,6 +106,21 @@ export interface ProvenanceMessage {
    * exactamente el tiempo durante el que esas URLs sirven.
    */
   image?: ImageAttachment | null;
+  /**
+   * Adjunto de DOCUMENTO del evento ACTUAL (Fase 6D.2F.5D.3). Mismas reglas que
+   * `image`: viaja aparte de `metadata` porque contiene URLs transitorias que no
+   * pueden persistirse.
+   */
+  document?: DocumentAttachment | null;
+  /**
+   * WAMID del mensaje al que este RESPONDE (`message.context.id`), o `null`.
+   *
+   * Se extrae siempre que venga, para cualquier tipo de mensaje. Todavía no lo
+   * usa nadie: en 5D.4 será el vínculo exacto con
+   * `order_notifications.external_message_id` para saber a qué pedido pertenece
+   * un comprobante. Un JOIN, no una heurística de tiempo.
+   */
+  contextMessageId?: string | null;
 }
 
 export type KapsoProvenance =
@@ -225,6 +247,7 @@ function buildMessage(
   // vive lo que pasó en el canal.
   const esReaccion = isReactionMessage(message);
   const esImagen = isImageMessage(message);
+  const esDocumento = isDocumentMessage(message);
 
   // La imagen usa su propio extractor de caption (5C.5): `extractContent` solo
   // mira `image.caption`, y el contrato real trae además un respaldo
@@ -264,10 +287,16 @@ function buildMessage(
       ? reactionMetadata(message)
       : esImagen
         ? imageMetadata(message)
-        : extractMetadata(message, contentType),
+        : esDocumento
+          ? documentMetadata(message)
+          : extractMetadata(message, contentType),
     // Solo en entrantes con imagen. Las URLs de `transient` no se persisten:
     // `imageMetadata` decide qué se guarda, y ahí no entra ninguna.
     image: esImagen && inbound ? parseImage(message) : null,
+    // Mismo criterio que la imagen: solo en entrantes. Un documento que mandamos
+    // nosotros no hay que descargarlo.
+    document: esDocumento && inbound ? parseDocument(message) : null,
+    contextMessageId: extractContextMessageId(message),
   };
 }
 
