@@ -5,6 +5,17 @@ import { log } from '@/lib/log';
 import { readPaymentProofStorageConfig } from '@/lib/storage/config';
 import { putPaymentProof } from '@/lib/storage/payment-proof-storage';
 import type { ProvenanceMessage } from '@/lib/kapso/channel/provenance';
+import { getKapsoClient } from '@/lib/kapso/client';
+import { createAgentStore } from '@/lib/agent/memory/repository';
+import { getConversationPauseState, isPauseActive } from '@/lib/agent/control/pause-gate';
+import {
+  PAYMENT_PROOF_ACK_TEXT,
+  sendPaymentProofAck,
+  type AckMemoryPort,
+  type AckPausePort,
+  type AckSendPort,
+  type PaymentProofAckOutcome,
+} from './ack';
 import { createSupabasePaymentProofRepository } from './repository';
 import { downloadPaymentProofMedia } from './media';
 import {
@@ -96,6 +107,111 @@ export function createPaymentProofIntake(): PaymentProofIntakePort {
         ...('reason' in outcome ? { reason: outcome.reason } : {}),
         ...('errorCode' in outcome ? { error_code: outcome.errorCode } : {}),
       });
+
+      return outcome;
+    },
+  };
+}
+
+/**
+ * Puerto que consume el webhook para mandar el acuse (Fase 6D.2F.5D.8).
+ *
+ * Propio, como `PaymentProofIntakePort` y por el mismo motivo: colgarlo del
+ * canal del agente ataría un mensaje de negocio al estado de la IA. Aquí ese
+ * riesgo tiene una vuelta de tuerca — el acuse SÍ consulta la pausa, pero solo
+ * para callarse; la captura, que es el dato que importa, ya ocurrió antes y no
+ * consulta nada.
+ */
+export interface PaymentProofAckPort {
+  sendReceipt(message: ProvenanceMessage): Promise<PaymentProofAckOutcome>;
+}
+
+/**
+ * Lectura del takeover humano. Lanza si la consulta falla, y esa distinción es
+ * el contrato: `sendPaymentProofAck` trata «no se pudo leer» distinto de «no
+ * está pausada», y solo puede hacerlo si el error llega hasta él.
+ */
+function pausePort(): AckPausePort {
+  const store = createAgentStore(getSupabaseAdmin());
+
+  return {
+    async isPaused(customerPhone) {
+      const estado = await getConversationPauseState(customerPhone, store);
+      // `isPauseActive` y no `state === 'paused'`: una pausa vencida ya no
+      // retiene a nadie, y tratarla como activa nos callaría para siempre.
+      return isPauseActive(estado, new Date().toISOString());
+    },
+  };
+}
+
+function ackSendPort(): AckSendPort {
+  return {
+    async send({ customerPhone, text, phoneNumberId }) {
+      try {
+        const res = await getKapsoClient().sendText(customerPhone, text, { phoneNumberId });
+        return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, wamid: null };
+      } catch {
+        // Sin `error.message`: podría traer detalle del cliente HTTP.
+        return { ok: false, wamid: null };
+      }
+    },
+  };
+}
+
+/**
+ * Memoria conversacional del acuse, con `actor='automation'`.
+ *
+ * No lo generó un modelo, así que no es `ai`; y no lo escribió una persona, así
+ * que no es `human`. Mismo patrón exacto que `createMenuAutomationMemory` de
+ * 6D.2F.5A — sin refactor y sin columnas nuevas.
+ *
+ * Importa por una razón concreta: si el cliente escribe justo después, el
+ * agente miraría el historial y vería dos mensajes suyos seguidos, como si en
+ * medio no le hubiéramos contestado nada.
+ */
+function ackMemoryPort(): AckMemoryPort {
+  const store = createAgentStore(getSupabaseAdmin());
+
+  return {
+    async record({ customerPhone, providerMessageId, phoneNumberId, sentAt }) {
+      const conversation = await store.upsertConversation({
+        customerPhone,
+        providerConversationId: null,
+        providerPhoneNumberId: phoneNumberId,
+      });
+
+      await store.insertMessage({
+        agentConversationId: conversation.id,
+        providerMessageId,
+        providerConversationId: null,
+        direction: 'outbound',
+        role: 'assistant',
+        actor: 'automation',
+        content: PAYMENT_PROOF_ACK_TEXT,
+        contentType: 'text',
+        metadata: { action: 'payment_proof_ack' },
+        messageTimestamp: sentAt,
+      });
+    },
+  };
+}
+
+export function createPaymentProofAck(): PaymentProofAckPort {
+  const pause = pausePort();
+  const send = ackSendPort();
+  const memory = ackMemoryPort();
+
+  return {
+    async sendReceipt(message) {
+      const outcome = await sendPaymentProofAck(message, {
+        pause,
+        send,
+        memory,
+        clock: () => new Date(),
+      });
+
+      // Ni teléfono, ni WAMID, ni texto, ni cuerpo de la respuesta de Kapso.
+      log.info('payment_proof_ack', { result: outcome });
 
       return outcome;
     },

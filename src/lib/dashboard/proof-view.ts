@@ -40,6 +40,7 @@ import type {
   PaymentProofReviewStatus,
 } from '@/types/database';
 import { maskPhone } from '@/lib/phone';
+import type { ReviewDecision } from './proof-review';
 
 /**
  * MIME que el panel sabe servir. Es LA MISMA lista cerrada de
@@ -315,5 +316,41 @@ export const PROOF_RUNTIME_FALLBACK_MESSAGE =
 export const PROOF_REVIEW_LABEL: Readonly<Record<PaymentProofReviewStatus, string>> = Object.freeze({
   pending_review: 'Pendiente de revisión',
   accepted: 'Pago confirmado',
-  rejected: 'Rechazado',
+  rejected: 'Comprobante rechazado',
 });
+
+// ── Revisión humana (5D.8) ──────────────────────────────────────────────────
+
+export const PROOF_REVIEW_ACTION_LABEL: Readonly<Record<ReviewDecision, string>> = Object.freeze({
+  accepted: 'Confirmar pago',
+  rejected: 'Rechazar',
+});
+
+/**
+ * La decisión NO se puede deshacer —no hay `reviewed_by` ni historial—, así que
+ * las DOS piden confirmación. Rechazar tampoco es inocuo: no destruye el
+ * archivo, pero sí gasta la única decisión que esa fila va a admitir nunca.
+ */
+export const PROOF_REVIEW_CONFIRM_PROMPT: Readonly<Record<ReviewDecision, string>> = Object.freeze({
+  accepted: '¿Confirmar que revisaste el comprobante y el pago es correcto?',
+  rejected: '¿Confirmar que deseas rechazar este comprobante?',
+});
+
+export const PROOF_REVIEW_CONFIRM_LABEL: Readonly<Record<ReviewDecision, string>> = Object.freeze({
+  accepted: 'Sí, confirmar pago',
+  rejected: 'Sí, rechazar',
+});
+
+export const PROOF_REVIEW_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  conflict: 'Otra persona ya revisó este comprobante. Se recargó su estado.',
+  unassigned: 'Este comprobante no está asignado a ningún pedido.',
+  not_found: 'Este comprobante ya no está disponible.',
+  unauthorized: 'Tu sesión expiró. Vuelve a iniciar sesión.',
+  invalid_decision: 'Acción no válida.',
+  error: 'No se pudo registrar la revisión. Intenta de nuevo.',
+});
+
+/** ¿Se puede decidir sobre este comprobante? Solo lo pendiente y asignado. */
+export function isProofReviewable(proof: Pick<ProofView, 'matchMethod' | 'reviewStatus'>): boolean {
+  return proof.reviewStatus === 'pending_review' && proof.matchMethod !== 'ambiguous';
+}

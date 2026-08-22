@@ -3,7 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import type { OrderStatus, DeliveryType } from '@/types';
 import type { StatusCounts, RawOrderRow, OrderNotificationFlags } from './order-view';
-import { selectProofsForOrder } from './proofs-data-source';
+import { selectOrderIdsWithPendingReview, selectProofsForOrder } from './proofs-data-source';
 import type {
   OrdersDataSource,
   ListSpec,
@@ -81,14 +81,22 @@ export function createSupabaseOrdersDataSource(
 
       const itemCounts: Record<string, number> = {};
       const flags: Record<string, OrderNotificationFlags> = {};
+      let pendingPaymentReview: ReadonlySet<string> = new Set();
       if (ids.length > 0) {
-        const [{ data: itemRows }, { data: notifRows }] = await Promise.all([
+        // Tres consultas, no 3×N: las tres van con `.in(order_id, ids)` sobre la
+        // MISMA página. La de comprobantes (5D.8) entra aquí y no en un endpoint
+        // aparte porque el chip tiene que llegar con la lista, en el mismo ciclo
+        // de 12 s; una segunda petición dejaría el pedido y su chip parpadeando
+        // desfasados.
+        const [{ data: itemRows }, { data: notifRows }, pendientes] = await Promise.all([
           client.from('order_items').select('order_id').in('order_id', ids),
           client
             .from('order_notifications')
             .select('order_id,manual_review_required,terminal_at,status')
             .in('order_id', ids),
+          selectOrderIdsWithPendingReview(client, ids),
         ]);
+        pendingPaymentReview = pendientes;
         for (const it of (itemRows ?? []) as Array<{ order_id: string }>) {
           itemCounts[it.order_id] = (itemCounts[it.order_id] ?? 0) + 1;
         }
@@ -99,7 +107,7 @@ export function createSupabaseOrdersDataSource(
         for (const id of ids) flags[id] = flagsFrom(grouped[id] ?? []);
       }
 
-      return { rows, itemCounts, flags };
+      return { rows, itemCounts, flags, pendingPaymentReview };
     },
 
     async countsByStatus(since, until): Promise<StatusCounts> {

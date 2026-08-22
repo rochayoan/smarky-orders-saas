@@ -40,6 +40,11 @@ export interface ListRows {
   itemCounts: Record<string, number>;
   /** Banderas de notificacion por order id (sanitizadas). */
   flags: Record<string, OrderNotificationFlags>;
+  /**
+   * `order_id` con algun comprobante en `pending_review` (5D.8). Opcional: una
+   * fuente que no lo traiga deja la lista igual que antes de la fase, sin chip.
+   */
+  pendingPaymentReview?: ReadonlySet<string>;
 }
 
 export interface DetailRows {
@@ -112,7 +117,12 @@ export function createOrdersRepository(source: OrdersDataSource): OrdersReposito
       const hasMore = list.rows.length > filters.limit;
       const pageRows = hasMore ? list.rows.slice(0, filters.limit) : list.rows;
       const orders = pageRows.map((row) =>
-        toOrderListItem(row, list.itemCounts[row.id] ?? 0, list.flags[row.id] ?? NO_FLAGS),
+        toOrderListItem(
+          row,
+          list.itemCounts[row.id] ?? 0,
+          list.flags[row.id] ?? NO_FLAGS,
+          list.pendingPaymentReview?.has(row.id) ?? false,
+        ),
       );
 
       return {

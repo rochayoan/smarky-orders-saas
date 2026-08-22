@@ -8,6 +8,7 @@ import {
   type RawUnassignedProofRow,
   type UnassignedProofView,
 } from './proof-view';
+import { ASSIGNED_MATCH_METHODS, type ProofReviewPort, type ReviewRow } from './proof-review';
 import type { ProofFileRow, ProofStreamResult } from './proofs-handler';
 
 /**
@@ -43,6 +44,13 @@ const UNASSIGNED_COLUMNS = `${PROOF_VIEW_COLUMNS},customer_phone`;
  * viaja hasta `getPaymentProofStream`. No entra en ninguna respuesta HTTP.
  */
 const PROOF_FILE_COLUMNS = 'capture_status,storage_key,storage_expires_at,media_mime_type';
+
+/**
+ * Lo justo para clasificar un CAS de revisión fallido (5D.8). Ni `detected_*`,
+ * ni `customer_phone`, ni `storage_key`: nada de esto sale hacia el navegador,
+ * pero tampoco hace falta traerlo para responder «otra persona ya decidió».
+ */
+const REVIEW_ROW_COLUMNS = 'review_status,reviewed_at,order_id,match_method';
 
 /**
  * Cuántos comprobantes sin asignar se muestran.
@@ -112,6 +120,57 @@ export function createSupabaseProofsDataSource(
 }
 
 /**
+ * Puerto de revisión humana (5D.8). Separado de `ProofsDataSource` porque
+ * aquella sirve a los dos GET del panel y esta es la ÚNICA escritura que el
+ * dashboard hace sobre `payment_proofs`.
+ */
+export function createSupabaseProofReviewPort(
+  client: SupabaseClient = getSupabaseAdmin(),
+): ProofReviewPort {
+  return {
+    async casReview({ proofId, decision, reviewedAt }) {
+      // Las cuatro condiciones van en el WHERE, no en quien llama:
+      //
+      //   id                → esta fila
+      //   review_status     → nadie ha decidido todavía  (la valla del CAS)
+      //   order_id not null → hay un pedido al que imputar el pago
+      //   match_method      → y el vínculo es real, no `ambiguous`
+      //
+      // Las dos últimas son la protección de servidor: quien invoque la Server
+      // Action a mano con el UUID de un comprobante sin asignar no actualiza
+      // nada. Esconder el botón no es una defensa; esto sí.
+      //
+      // `updated_at` lo mueve el trigger de 0001; no se toca aquí. Tampoco se
+      // tocan `capture_*`, `analysis_*`, `storage_*`, `match_method` ni
+      // `order_id`: revisar es decir qué opina una persona, no reescribir cómo
+      // llegó el archivo.
+      const { data, error } = await client
+        .from('payment_proofs')
+        .update({ review_status: decision, reviewed_at: reviewedAt })
+        .eq('id', proofId)
+        .eq('review_status', 'pending_review')
+        .not('order_id', 'is', null)
+        .in('match_method', [...ASSIGNED_MATCH_METHODS])
+        .select('id');
+
+      if (error) throw new Error('proof_review_failed');
+      return (data ?? []).length === 1;
+    },
+
+    async findReviewRow(proofId) {
+      const { data, error } = await client
+        .from('payment_proofs')
+        .select(REVIEW_ROW_COLUMNS)
+        .eq('id', proofId)
+        .maybeSingle();
+
+      if (error) throw new Error('proof_review_lookup_failed');
+      return data === null ? null : (data as unknown as ReviewRow);
+    },
+  };
+}
+
+/**
  * Lee los comprobantes de un pedido. La usa `data-source.ts` dentro del
  * `Promise.all` de `getDetail`, con el `row.id` que NUNCA sale del servidor.
  *
@@ -130,6 +189,40 @@ export async function selectProofsForOrder(
 
   if (error) throw new Error('order_proofs_failed');
   return (data ?? []) as unknown as RawProofRow[];
+}
+
+/**
+ * Qué pedidos de ESTA página tienen algún comprobante por revisar (5D.8).
+ *
+ * UNA consulta por página, no una por pedido: mismo patrón que el `.in()` de
+ * `order_items` y `order_notifications` con el que ya comparte el `Promise.all`
+ * de `listOrders`. Va por `ix_payment_proofs_order (order_id, received_at desc)
+ * where order_id is not null`; el filtro por `review_status` recomprueba en el
+ * heap sobre un puñado de filas por pedido.
+ *
+ * Devuelve un conjunto de `order_id` y NADA más. Ni `id`, ni MIME, ni monto, ni
+ * teléfono: al navegador solo llegará un booleano derivado de aquí, y lo que no
+ * se selecciona no se puede filtrar mal más adelante.
+ */
+export async function selectOrderIdsWithPendingReview(
+  client: SupabaseClient,
+  orderIds: readonly string[],
+): Promise<Set<string>> {
+  if (orderIds.length === 0) return new Set();
+
+  const { data, error } = await client
+    .from('payment_proofs')
+    .select('order_id')
+    .in('order_id', [...orderIds])
+    .eq('review_status', 'pending_review');
+
+  if (error) throw new Error('pending_review_lookup_failed');
+
+  const ids = new Set<string>();
+  for (const fila of (data ?? []) as Array<{ order_id: string | null }>) {
+    if (fila.order_id !== null) ids.add(fila.order_id);
+  }
+  return ids;
 }
 
 /**

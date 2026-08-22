@@ -213,7 +213,26 @@ export interface AcceptResult extends WebhookResult {
  * acabaría atando el cobro al estado de la IA por accidente de cableado.
  */
 export interface PaymentProofIntake {
-  capture(message: ProvenanceMessage): Promise<unknown>;
+  /**
+   * `result` es lo ÚNICO que el webhook mira, y solo para una cosa: decidir si
+   * mandar el acuse. Se declara así de estrecho a propósito — el desenlace
+   * completo (proofId, códigos de error) es asunto del intake, no de aquí.
+   */
+  capture(message: ProvenanceMessage): Promise<{ result: string }>;
+}
+
+/**
+ * Acuse de recepción al cliente (Fase 6D.2F.5D.8). OPCIONAL: sin él se captura
+ * exactamente igual y nadie contesta, que es el comportamiento de 5D.5–5D.7.
+ *
+ * Puerto separado del intake, y no un paso dentro de él, porque las dos mitades
+ * tienen reglas de fallo OPUESTAS: la captura propaga para que el inbox
+ * reintente; el acuse jamás propaga. Fundirlos obligaría a que una llamada
+ * fallida a Kapso pudiera reintentar una escritura ya hecha.
+ */
+export interface PaymentProofAck {
+  /** NUNCA lanza: devuelve siempre un desenlace. */
+  sendReceipt(message: ProvenanceMessage): Promise<unknown>;
 }
 
 export interface HandleKapsoWebhookParams {
@@ -246,6 +265,8 @@ export interface HandleKapsoWebhookParams {
   agentChannel?: AgentChannelPort;
   /** Captura de comprobantes de pago (Fase 6D.2F.5D.5). Opcional. */
   paymentProof?: PaymentProofIntake;
+  /** Acuse de recepción del comprobante (Fase 6D.2F.5D.8). Opcional. */
+  paymentProofAck?: PaymentProofAck;
 }
 
 const DUPLICATE: WebhookResult = {
@@ -699,7 +720,33 @@ async function processEnvelopes(
     // comprobante de un cliente es negocio. Que el agente esté apagado, pausado
     // o fuera de la allowlist no puede hacer que se pierda la prueba de un pago.
     if (message !== null && params.paymentProof) {
-      await params.paymentProof.capture(message);
+      const captura = await params.paymentProof.capture(message);
+
+      // ── Acuse al cliente (5D.8) ─────────────────────────────────────────
+      //
+      // SOLO con `captured`, que es el único desenlace que prueba las cuatro
+      // cosas a la vez: hubo asociación, se descargó el archivo, R2 lo guardó y
+      // el CAS de `markStored` lo selló en la fila. Cualquier otro resultado
+      // —`skipped`, `failed`, `lost_claim`— significa que algo de eso no pasó, y
+      // decirle al cliente «recibimos tu comprobante» sería mentirle.
+      //
+      // Y `already_captured` tampoco: es una REENTREGA del mismo WAMID. Ahí
+      // vive toda la idempotencia del acuse, sin columna ni tabla nueva —
+      // `captured` ocurre una sola vez por `source_message_id`, que es UNIQUE.
+      //
+      // Los tres `match_method` lo reciben, `ambiguous` incluido: el cliente
+      // mandó su comprobante y lo guardamos. Que no sepamos a cuál de sus
+      // pedidos abiertos corresponde es un problema nuestro, no suyo.
+      if (captura.result === 'captured' && params.paymentProofAck) {
+        // El puerto no lanza por contrato. El `try` es el cinturón: una
+        // excepción aquí reintentaría el envelope ENTERO por un mensaje de
+        // cortesía, y con él una captura que ya está hecha.
+        try {
+          await params.paymentProofAck.sendReceipt(message);
+        } catch {
+          // Saneado a propósito: sin teléfono, sin WAMID, sin cuerpo.
+        }
+      }
     }
 
     const ctx = extractMessageContext(envelope.payload);

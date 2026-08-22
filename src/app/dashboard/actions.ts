@@ -12,6 +12,15 @@ import {
 } from '@/lib/dashboard/auth';
 import { createOrdersRepository } from '@/lib/dashboard/orders-repository';
 import { createSupabaseOrdersDataSource } from '@/lib/dashboard/data-source';
+import { createSupabaseProofReviewPort } from '@/lib/dashboard/proofs-data-source';
+import {
+  PROOF_ID_PATTERN,
+  isReviewDecision,
+  reviewPaymentProof,
+  type ReviewDecision,
+  type ReviewFailure,
+} from '@/lib/dashboard/proof-review';
+import type { PaymentProofReviewStatus } from '@/types/database';
 
 export interface LoginState {
   error: 'invalid' | 'not_configured' | null;
@@ -60,6 +69,56 @@ export async function updateOrderStatusAction(
     return { ok: false, reason: result.reason };
   } catch {
     // Error de base sanitizado: nunca se expone SQL ni stack al navegador.
+    return { ok: false, reason: 'error' };
+  }
+}
+
+export type ReviewProofActionResult =
+  | { ok: true; reviewStatus: ReviewDecision; reviewedAt: string }
+  | {
+      ok: false;
+      reason: ReviewFailure | 'unauthorized' | 'invalid_decision' | 'error';
+      /** Estado vigente cuando se conoce. Permite al panel decir qué quedó. */
+      current?: PaymentProofReviewStatus | null;
+    };
+
+/**
+ * Revision humana de un comprobante de pago (Fase 6D.2F.5D.8).
+ *
+ * La PRIMERA escritura del dashboard sobre `payment_proofs`. Hasta aqui el
+ * panel solo leia comprobantes; lo unico que escribia era `orders.status`.
+ *
+ * Como `updateOrderStatusAction`: valida sesion en servidor, valida la entrada
+ * y delega. Y como aquella, NUNCA toca order_notifications ni envia WhatsApp —
+ * el unico mensaje de 5D.8 sale del webhook al RECIBIR el comprobante, no de
+ * este clic. Tampoco toca `orders.status`: dinero y operacion van separados, y
+ * ademas `preparing` ni siquiera es alcanzable desde `confirmed`.
+ *
+ * `proofId` es un handle, no una credencial: la sesion se comprueba ANTES de
+ * leerlo, y la autorizacion no depende en ningun momento de conocer el UUID.
+ */
+export async function reviewPaymentProofAction(
+  proofId: string,
+  decision: string,
+): Promise<ReviewProofActionResult> {
+  if (!(await hasValidSession())) return { ok: false, reason: 'unauthorized' };
+  if (!isReviewDecision(decision)) return { ok: false, reason: 'invalid_decision' };
+  if (typeof proofId !== 'string' || !PROOF_ID_PATTERN.test(proofId)) {
+    return { ok: false, reason: 'not_found', current: null };
+  }
+
+  try {
+    const outcome = await reviewPaymentProof(
+      { proofId, decision },
+      { port: createSupabaseProofReviewPort(), clock: () => new Date() },
+    );
+
+    if (outcome.ok) {
+      revalidatePath('/dashboard');
+      return { ok: true, reviewStatus: outcome.reviewStatus, reviewedAt: outcome.reviewedAt };
+    }
+    return { ok: false, reason: outcome.reason, current: outcome.current };
+  } catch {
     return { ok: false, reason: 'error' };
   }
 }

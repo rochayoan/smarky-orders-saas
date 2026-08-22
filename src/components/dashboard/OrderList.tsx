@@ -47,7 +47,11 @@ function OrderCard({
   onQuickAction: (to: OrderStatus) => void;
 }) {
   const primary = primaryActionFor(order.status, order.deliveryType);
-  const hasFlags = order.locationPending || order.manualReview || order.notificationIssue;
+  const hasFlags =
+    order.locationPending ||
+    order.manualReview ||
+    order.notificationIssue ||
+    order.paymentReviewPending;
 
   const terminal = isTerminalStatus(order.status);
   const minutes = elapsedMinutes(order.createdAt, nowMs);
@@ -131,6 +135,9 @@ function OrderCard({
           )}
           {order.manualReview && <Flag tone="red">⚠ Revisión manual</Flag>}
           {order.notificationIssue && <Flag tone="amber">✉ Problema de notificación</Flag>}
+          {/* 5D.8: trabajo pendiente, no «hay archivo». Se apaga al confirmar o
+              rechazar el último comprobante en pending_review. */}
+          {order.paymentReviewPending && <Flag tone="amber">🧾 Pago por revisar</Flag>}
         </div>
       )}
 

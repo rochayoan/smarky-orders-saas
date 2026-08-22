@@ -217,21 +217,82 @@ describe('seguridad 5D.6 — comprobantes de pago', () => {
     expect(src).toContain('storage_key');
   });
 
-  it('el panel no puede MUTAR la revisión todavía (eso es 5D.8)', () => {
+  it('5D.8: el panel muta la revisión SOLO por la Server Action', () => {
+    // Este test sustituye al candado de 5D.6 («todavía no se puede mutar»), que
+    // existía para congelar la decisión hasta que se tomara. Ya está tomada, así
+    // que lo que se congela ahora es CÓMO se muta: por la acción y por nada más.
     const section = componentSrc('ProofSection.tsx');
-    // Lo prohibido es escribir, no que haya botones: «Reintentar» es un botón
-    // legítimo que solo vuelve a pedir la imagen. Se busca lo que ACTÚA sobre
-    // los datos, y no la palabra «Rechazar» —que aparece en un comentario
-    // explicando justamente que no existe—.
-    expect(section).not.toContain('updateReviewStatus');
-    expect(section).not.toMatch(/Action\(/);
-    expect(section).not.toMatch(/method:\s*'POST'/);
+
+    expect(section).toContain('reviewPaymentProofAction');
+    // Nada de escribir a mano por HTTP desde el navegador: sin endpoint propio,
+    // el CSRF lo cubre el chequeo de Origin de las Server Actions.
+    expect(section).not.toMatch(/method:\s*'(POST|PATCH|PUT|DELETE)'/);
     expect(section).not.toMatch(/fetch\(/);
-    // Los únicos textos de botón del bloque son de navegación/reintento.
-    const textosDeBoton = [...section.matchAll(/>\s*([A-ZÁÉÍÓÚÑ][^<>{}]*?)\s*</g)].map((m) => m[1]);
-    for (const t of textosDeBoton) {
-      expect(t).not.toMatch(/Confirmar|Rechazar|Aprobar/);
+    // Y jamás toca Supabase desde el cliente.
+    expect(section).not.toContain('@supabase/supabase-js');
+    expect(section).not.toContain('payment_proofs');
+  });
+
+  it('5D.8: la revisión no puede volver a `pending_review`', () => {
+    // La monotonía es la única trazabilidad posible sin `reviewed_by`: si una
+    // decisión pudiera deshacerse, no quedaría rastro de cuál era.
+    const review = read('./proof-review.ts');
+    const source = read('./proofs-data-source.ts');
+
+    expect(review).toContain("REVIEW_DECISIONS = ['accepted', 'rejected']");
+    // El CAS solo sale DE `pending_review`; nunca entra.
+    expect(source).toMatch(/update\(\{ review_status: decision[\s\S]{0,200}pending_review'\)/);
+    expect(source).not.toMatch(/review_status:\s*'pending_review'/);
+  });
+
+  it('5D.8: el CAS impide aceptar un comprobante sin asignar', () => {
+    // Esconder el botón es ergonomía; la regla vive en el WHERE. Una llamada
+    // directa a la acción con el UUID de un `ambiguous` no actualiza nada.
+    const source = read('./proofs-data-source.ts');
+    const i = source.indexOf('casReview');
+    const cas = source.slice(i, i + 1200);
+
+    expect(cas).toContain("eq('review_status', 'pending_review')");
+    expect(cas).toContain("not('order_id', 'is', null)");
+    expect(cas).toContain("in('match_method'");
+  });
+
+  it('5D.8: la revisión NO toca captura, análisis, almacenamiento ni el pedido', () => {
+    const source = read('./proofs-data-source.ts');
+    const i = source.indexOf('casReview');
+    const cas = source.slice(i, i + 1200);
+    const update = cas.slice(cas.indexOf('.update('), cas.indexOf('.select('));
+
+    // El UPDATE escribe exactamente dos columnas.
+    expect(update).toContain('review_status');
+    expect(update).toContain('reviewed_at');
+    for (const intocable of [
+      'capture_status',
+      'analysis_status',
+      'storage_key',
+      'match_method',
+      'order_id',
+      'review_notes',
+    ]) {
+      expect(update, `el UPDATE toca ${intocable}`).not.toContain(`${intocable}:`);
     }
+    // Y la acción no cambia el estado operativo del pedido.
+    expect(read('../../app/dashboard/actions.ts')).not.toMatch(
+      /reviewPaymentProofAction[\s\S]*?updateStatus/,
+    );
+  });
+
+  it('5D.8: el chip de la lista es un booleano, sin datos del comprobante', () => {
+    const list = componentSrc('OrderList.tsx');
+    const view = read('./order-view.ts');
+
+    expect(list).toContain('order.paymentReviewPending');
+    // Nada identificable ni sensible viaja en el polling de 12 s.
+    for (const prohibido of ['proofId', 'mimeType', 'detectedAmount', 'customerPhone']) {
+      expect(list, `la lista expone ${prohibido}`).not.toContain(prohibido);
+    }
+    const item = view.slice(view.indexOf('interface OrderListItem'));
+    expect(item.slice(0, item.indexOf('}'))).toContain('paymentReviewPending: boolean');
   });
 
   it('el panel no muestra datos de análisis, que todavía no existen', () => {
@@ -266,11 +327,19 @@ describe('seguridad 5D.6 — comprobantes de pago', () => {
     expect(componentSrc('UnassignedProofsTray.tsx')).toContain('30_000');
   });
 
-  it('la lista de pedidos sigue SIN indicador de comprobante (congelado hasta 5D.8)', () => {
-    const list = componentSrc('OrderList.tsx');
-    expect(list).not.toContain('PaymentProofChip');
-    expect(list).not.toContain('paymentProof');
-    // Y el listado del repositorio tampoco lo consulta.
-    expect(read('./order-view.ts')).not.toMatch(/OrderListItem[\s\S]{0,600}paymentProof/);
+  it('5D.8: el indicador de la lista significa TRABAJO, no «hay archivo»', () => {
+    // Sustituye al candado de 5D.6. El chip solo puede encenderse por un
+    // comprobante que espera decisión humana: `pending_review`. Un archivo ya
+    // revisado no da trabajo y no debe llamar la atención de nadie.
+    const source = read('./proofs-data-source.ts');
+    const i = source.indexOf('export async function selectOrderIdsWithPendingReview');
+    const consulta = source.slice(i, i + 900);
+
+    expect(consulta).toContain("eq('review_status', 'pending_review')");
+    expect(consulta).not.toContain('capture_status');
+    expect(consulta).not.toContain('analysis_');
+    // Ni siquiera se trae el id del comprobante: solo el del pedido.
+    expect(consulta).toContain("select('order_id')");
+    expect(consulta).not.toMatch(/select\('id/);
   });
 });

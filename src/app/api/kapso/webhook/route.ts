@@ -11,7 +11,7 @@ import {
 import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
 import { createAgentChannel } from '@/lib/agent/service';
-import { createPaymentProofIntake } from '@/lib/payment-proof/service';
+import { createPaymentProofAck, createPaymentProofIntake } from '@/lib/payment-proof/service';
 import { quoteDynamicDeliveryForOrder } from '@/lib/delivery/quote-service';
 import { createSupabaseWebhookStore } from '@/lib/webhook/store';
 import {
@@ -79,6 +79,9 @@ export async function POST(request: Request): Promise<Response> {
       agentChannel: createAgentChannel(),
       // Negocio, no conversación: se conecta siempre, sin mirar el estado de la IA.
       paymentProof: createPaymentProofIntake(),
+      // Fase 6D.2F.5D.8: acuse de recepción. Best-effort — respeta el takeover
+      // humano, pero jamás puede impedir ni revertir la captura.
+      paymentProofAck: createPaymentProofAck(),
     };
 
     // Solo la cadena 'true' enciende el ACK durable.

@@ -81,6 +81,14 @@ export interface OrderListItem {
   notificationIssue: boolean;
   /** Estado de envío dinámico para el chip (6D.2D). `null` en pickup/legacy. */
   deliveryState: DeliveryStateView | null;
+  /**
+   * Hay al menos un comprobante de pago esperando decisión humana (5D.8).
+   *
+   * Un BOOLEANO, y por eso es seguro en el polling caliente de 12 s: no viaja el
+   * `proofId`, ni el MIME, ni el monto, ni el teléfono, ni cuántos hay. Solo si
+   * queda trabajo. Se apaga al confirmar o rechazar el último pendiente.
+   */
+  paymentReviewPending: boolean;
 }
 
 export interface OrderDetailItem {
@@ -157,6 +165,11 @@ export function toOrderListItem(
   row: RawOrderRow,
   itemCount: number,
   flags: OrderNotificationFlags = NO_FLAGS,
+  /**
+   * Por defecto `false`: sin la consulta de comprobantes no hay chip. Un pedido
+   * no se marca «por revisar» porque no hayamos mirado.
+   */
+  paymentReviewPending = false,
 ): OrderListItem {
   return {
     orderNumber: row.order_number,
@@ -172,6 +185,7 @@ export function toOrderListItem(
     manualReview: flags.manualReview,
     notificationIssue: flags.notificationIssue,
     deliveryState: deliveryStateOf(row),
+    paymentReviewPending,
   };
 }
 
