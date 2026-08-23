@@ -56,11 +56,51 @@ describe('seguridad — el dashboard no altera notificaciones ni alertas', () =>
     expect(src).toMatch(/from\('orders'\)\s*\.update\(\{ status/);
   });
 
-  it('20. la Server Action de cambio de estado no accede a notificaciones ni a Telegram/Kapso', () => {
+  it('20. las Server Actions no tocan order_notifications ni Telegram', () => {
     const actions = read('../../app/dashboard/actions.ts');
-    // No accede a la tabla de notificaciones ni importa transporte de alertas/WhatsApp.
     expect(actions).not.toMatch(/from\(\s*['"]order_notifications['"]/);
-    expect(actions).not.toMatch(/@\/lib\/alerts|createTelegramAlertSender|sendMessage|@\/lib\/kapso/);
+    expect(actions).not.toMatch(/@\/lib\/alerts|createTelegramAlertSender/);
+    // Y NUNCA el transporte de WhatsApp directamente: el único saliente que sale
+    // del panel va por el puerto de payment-proof, con un texto constante.
+    expect(actions).not.toMatch(/@\/lib\/kapso/);
+    expect(actions).not.toContain('sendText');
+  });
+
+  it('5D.9H: el ÚNICO WhatsApp del panel es el aviso de pago confirmado', () => {
+    // Hasta 5D.9H el panel no mandaba ningún mensaje, y el test anterior lo
+    // congelaba. Producto decidió una excepción concreta y esto la acota: un
+    // solo saliente, con texto constante, y solo tras ganar el CAS de accepted.
+    const actions = read('../../app/dashboard/actions.ts');
+    const notice = read('../../lib/payment-proof/accepted-notice.ts');
+
+    expect(actions).toContain('createPaymentProofAcceptedNotice');
+    // `updateOrderStatusAction` sigue sin mandar nada: el aviso cuelga de
+    // `notifyAccepted`, que solo existe en la revisión de comprobantes.
+    const estado = actions.slice(
+      actions.indexOf('export async function updateOrderStatusAction'),
+      actions.indexOf('export type ReviewProofActionResult'),
+    );
+    expect(estado).not.toContain('Notice');
+    expect(estado).not.toContain('notify');
+
+    // El texto es una constante, no algo que redacte un modelo.
+    expect(notice).toContain("const PAYMENT_ACCEPTED_NOTICE_TEXT = 'Pago confirmado");
+    expect(notice).not.toMatch(/openai|OPENAI|model/i);
+  });
+
+  it('5D.9H: el aviso no expone datos del pago ni del cliente', () => {
+    const notice = read('../../lib/payment-proof/accepted-notice.ts');
+    const texto = notice.slice(notice.indexOf('PAYMENT_ACCEPTED_NOTICE_TEXT'));
+    const constante = texto.slice(0, texto.indexOf('\n'));
+
+    // Ni monto, ni banco, ni referencia, ni número de pedido, ni interpolación.
+    expect(constante).not.toMatch(/\$\{|ORD-|Bs|detected|amount|bank|reference/i);
+    // Y los logs del cableado no llevan teléfono, WAMID ni cuerpo del proveedor.
+    const service = read('../../lib/payment-proof/service.ts');
+    const bloque = service.slice(service.indexOf('createPaymentProofAcceptedNotice'));
+    expect(bloque).toMatch(/log\.info\('payment_proof_accepted_notice', \{ result: outcome \}\)/);
+    expect(bloque).not.toMatch(/log\.\w+\([^)]*customerPhone/);
+    expect(bloque).not.toMatch(/log\.\w+\([^)]*wamid/);
   });
 });
 

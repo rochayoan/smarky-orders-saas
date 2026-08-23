@@ -341,6 +341,14 @@ export const PROOF_REVIEW_CONFIRM_LABEL: Readonly<Record<ReviewDecision, string>
   rejected: 'Sí, rechazar',
 });
 
+/**
+ * El pago SÍ quedó confirmado; lo que falló fue avisar al cliente. Decirlo
+ * completo evita las dos lecturas equivocadas: que no se confirmó, y que el
+ * cliente ya está enterado.
+ */
+export const PROOF_REVIEW_NOTICE_FAILED_MESSAGE =
+  'Pago confirmado, pero no se pudo enviar el aviso por WhatsApp.\nAvísale tú al cliente.';
+
 export const PROOF_REVIEW_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
   conflict: 'Otra persona ya revisó este comprobante. Se recargó su estado.',
   unassigned: 'Este comprobante no está asignado a ningún pedido.',

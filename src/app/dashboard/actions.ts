@@ -19,7 +19,9 @@ import {
   reviewPaymentProof,
   type ReviewDecision,
   type ReviewFailure,
+  type ReviewNotification,
 } from '@/lib/dashboard/proof-review';
+import { createPaymentProofAcceptedNotice } from '@/lib/payment-proof/service';
 import type { PaymentProofReviewStatus } from '@/types/database';
 
 export interface LoginState {
@@ -74,7 +76,20 @@ export async function updateOrderStatusAction(
 }
 
 export type ReviewProofActionResult =
-  | { ok: true; reviewStatus: ReviewDecision; reviewedAt: string }
+  | {
+      ok: true;
+      reviewStatus: ReviewDecision;
+      reviewedAt: string;
+      /**
+       * Aviso al cliente. Va SEPARADO de `ok` a proposito: la decision
+       * financiera y el WhatsApp son dos hechos distintos, y un envio caido no
+       * puede hacer que un pago confirmado parezca no confirmado.
+       *
+       * `undefined` = no tocaba mandarlo (rechazo, o repeticion de una decision
+       * ya tomada), que no es lo mismo que haber fallado.
+       */
+      notification?: ReviewNotification;
+    }
   | {
       ok: false;
       reason: ReviewFailure | 'unauthorized' | 'invalid_decision' | 'error';
@@ -110,12 +125,25 @@ export async function reviewPaymentProofAction(
   try {
     const outcome = await reviewPaymentProof(
       { proofId, decision },
-      { port: createSupabaseProofReviewPort(), clock: () => new Date() },
+      {
+        port: createSupabaseProofReviewPort(),
+        clock: () => new Date(),
+        // Solo se invoca cuando ESTE CAS gano por primera vez con `accepted`.
+        // El telefono lo pone el servidor —sale de la fila que el CAS gano— y
+        // nunca vuelve en la respuesta: aqui entra y aqui muere.
+        notifyAccepted: (customerPhone) =>
+          createPaymentProofAcceptedNotice().notify(customerPhone),
+      },
     );
 
     if (outcome.ok) {
       revalidatePath('/dashboard');
-      return { ok: true, reviewStatus: outcome.reviewStatus, reviewedAt: outcome.reviewedAt };
+      return {
+        ok: true,
+        reviewStatus: outcome.reviewStatus,
+        reviewedAt: outcome.reviewedAt,
+        notification: outcome.notification,
+      };
     }
     return { ok: false, reason: outcome.reason, current: outcome.current };
   } catch {

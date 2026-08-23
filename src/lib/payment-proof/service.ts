@@ -9,6 +9,13 @@ import { getKapsoClient } from '@/lib/kapso/client';
 import { createAgentStore } from '@/lib/agent/memory/repository';
 import { getConversationPauseState, isPauseActive } from '@/lib/agent/control/pause-gate';
 import {
+  PAYMENT_ACCEPTED_NOTICE_TEXT,
+  sendPaymentAcceptedNotice,
+  type AcceptedNoticeMemoryPort,
+  type AcceptedNoticeOutcome,
+  type AcceptedNoticeSendPort,
+} from './accepted-notice';
+import {
   PAYMENT_PROOF_ACK_TEXT,
   sendPaymentProofAck,
   type AckMemoryPort,
@@ -212,6 +219,69 @@ export function createPaymentProofAck(): PaymentProofAckPort {
 
       // Ni teléfono, ni WAMID, ni texto, ni cuerpo de la respuesta de Kapso.
       log.info('payment_proof_ack', { result: outcome });
+
+      return outcome;
+    },
+  };
+}
+
+/**
+ * Aviso al cliente tras confirmar el pago desde el panel (Fase 6D.2F.5D.9H).
+ *
+ * Sin puerto de pausa, a diferencia del acuse de recepción: detrás de esto hay
+ * una persona que pulsó «Confirmar pago». Ver `accepted-notice.ts`.
+ *
+ * Sin `phoneNumberId`: no venimos de un evento entrante, así que no hay número
+ * por el que «responder». El transporte cae a `KAPSO_PHONE_NUMBER_ID`, que es
+ * su valor por defecto documentado y el número del negocio.
+ */
+export interface PaymentProofAcceptedNoticePort {
+  notify(customerPhone: string): Promise<AcceptedNoticeOutcome>;
+}
+
+export function createPaymentProofAcceptedNotice(): PaymentProofAcceptedNoticePort {
+  const store = createAgentStore(getSupabaseAdmin());
+
+  const send: AcceptedNoticeSendPort = {
+    async send({ customerPhone, text }) {
+      const res = await getKapsoClient().sendText(customerPhone, text);
+      return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, wamid: null };
+    },
+  };
+
+  const memory: AcceptedNoticeMemoryPort = {
+    async record({ customerPhone, providerMessageId, sentAt }) {
+      const conversation = await store.upsertConversation({
+        customerPhone,
+        providerConversationId: null,
+        providerPhoneNumberId: null,
+      });
+
+      await store.insertMessage({
+        agentConversationId: conversation.id,
+        providerMessageId,
+        providerConversationId: null,
+        direction: 'outbound',
+        role: 'assistant',
+        actor: 'automation',
+        content: PAYMENT_ACCEPTED_NOTICE_TEXT,
+        contentType: 'text',
+        metadata: { action: 'payment_proof_accepted' },
+        messageTimestamp: sentAt,
+      });
+    },
+  };
+
+  return {
+    async notify(customerPhone) {
+      const outcome = await sendPaymentAcceptedNotice(customerPhone, {
+        send,
+        memory,
+        clock: () => new Date(),
+      });
+
+      // Ni teléfono, ni WAMID, ni texto, ni cuerpo de la respuesta de Kapso.
+      log.info('payment_proof_accepted_notice', { result: outcome });
 
       return outcome;
     },

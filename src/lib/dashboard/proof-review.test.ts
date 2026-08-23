@@ -30,16 +30,19 @@ function fila(over: Partial<ReviewRow> = {}): ReviewRow {
  * el doble aceptara lo que Postgres rechaza, los tests de `ambiguous` pasarían
  * mientras producción hace lo contrario.
  */
+const TELEFONO = '59170000001';
+
 function baseDeDatos(inicial: ReviewRow | null) {
   let row = inicial === null ? null : { ...inicial };
   const port: ProofReviewPort = {
     async casReview({ decision, reviewedAt }) {
-      if (row === null) return false;
-      if (row.review_status !== 'pending_review') return false;
-      if (row.order_id === null) return false;
-      if (!(ASSIGNED_MATCH_METHODS as readonly string[]).includes(row.match_method)) return false;
+      if (row === null) return null;
+      if (row.review_status !== 'pending_review') return null;
+      if (row.order_id === null) return null;
+      if (!(ASSIGNED_MATCH_METHODS as readonly string[]).includes(row.match_method)) return null;
       row = { ...row, review_status: decision, reviewed_at: reviewedAt };
-      return true;
+      // El teléfono sale de la fila ganada, igual que en el UPDATE real.
+      return { customerPhone: TELEFONO };
     },
     async findReviewRow() {
       return row === null ? null : { ...row };
@@ -50,6 +53,18 @@ function baseDeDatos(inicial: ReviewRow | null) {
 
 function deps(port: ProofReviewPort, clock = () => AHORA) {
   return { port, clock };
+}
+
+/** Notificador instrumentado: registra a quién se avisó y cuántas veces. */
+function notificador(resultado: 'sent' | 'failed' = 'sent') {
+  const avisos: string[] = [];
+  return {
+    avisos,
+    notifyAccepted: async (customerPhone: string) => {
+      avisos.push(customerPhone);
+      return resultado;
+    },
+  };
 }
 
 describe('5D.8 — el dominio de la decisión', () => {
@@ -277,5 +292,140 @@ describe('5D.8 — el proofId es un handle con forma fija', () => {
     ]) {
       expect(PROOF_ID_PATTERN.test(malo), malo).toBe(false);
     }
+  });
+});
+
+describe('5D.9H — el aviso al cliente sale con el CAS ganador, y solo entonces', () => {
+  it('A. pendiente → aceptado avisa exactamente una vez', async () => {
+    const db = baseDeDatos(fila());
+    const notif = notificador();
+
+    const r = await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: notif.notifyAccepted },
+    );
+
+    expect(r).toMatchObject({ ok: true, repeated: false, notification: 'sent' });
+    expect(notif.avisos).toEqual([TELEFONO]);
+  });
+
+  it('B. repetir `accepted` NO manda un segundo WhatsApp', async () => {
+    // La señal es haber GANADO el CAS, no que el estado final sea `accepted`.
+    // Una repetición también termina en `accepted`, y por eso mirar el estado
+    // final habría mandado dos mensajes por un doble clic.
+    const db = baseDeDatos(fila());
+    const notif = notificador();
+    const d = { ...deps(db.port), notifyAccepted: notif.notifyAccepted };
+
+    await reviewPaymentProof({ proofId: PROOF_ID, decision: 'accepted' }, d);
+    const segunda = await reviewPaymentProof({ proofId: PROOF_ID, decision: 'accepted' }, d);
+
+    expect(segunda).toMatchObject({ ok: true, repeated: true });
+    expect(segunda.ok && segunda.notification).toBeUndefined();
+    expect(notif.avisos).toEqual([TELEFONO]);
+  });
+
+  it('C. rechazar no avisa a nadie', async () => {
+    // Un rechazo puede necesitar explicación humana; no se automatiza.
+    const db = baseDeDatos(fila());
+    const notif = notificador();
+
+    const r = await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'rejected' },
+      { ...deps(db.port), notifyAccepted: notif.notifyAccepted },
+    );
+
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.notification).toBeUndefined();
+    expect(notif.avisos).toEqual([]);
+  });
+
+  it('D. en un conflicto solo avisa quien ganó el CAS', async () => {
+    const db = baseDeDatos(fila());
+    const notif = notificador();
+    const d = { ...deps(db.port), notifyAccepted: notif.notifyAccepted };
+
+    await reviewPaymentProof({ proofId: PROOF_ID, decision: 'accepted' }, d);
+    const perdedor = await reviewPaymentProof({ proofId: PROOF_ID, decision: 'rejected' }, d);
+
+    expect(perdedor).toMatchObject({ ok: false, reason: 'conflict' });
+    expect(notif.avisos).toEqual([TELEFONO]);
+  });
+
+  it('D-bis. si gana el rechazo, el `accepted` perdedor tampoco avisa', async () => {
+    const db = baseDeDatos(fila());
+    const notif = notificador();
+    const d = { ...deps(db.port), notifyAccepted: notif.notifyAccepted };
+
+    await reviewPaymentProof({ proofId: PROOF_ID, decision: 'rejected' }, d);
+    const perdedor = await reviewPaymentProof({ proofId: PROOF_ID, decision: 'accepted' }, d);
+
+    expect(perdedor).toMatchObject({ ok: false, reason: 'conflict' });
+    expect(notif.avisos).toEqual([]);
+  });
+
+  it('E. un comprobante sin asignar no avisa', async () => {
+    const db = baseDeDatos(fila({ match_method: 'ambiguous', order_id: null }));
+    const notif = notificador();
+
+    const r = await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: notif.notifyAccepted },
+    );
+
+    expect(r).toMatchObject({ ok: false, reason: 'unassigned' });
+    expect(notif.avisos).toEqual([]);
+  });
+
+  it('un comprobante inexistente no avisa', async () => {
+    const db = baseDeDatos(null);
+    const notif = notificador();
+
+    await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: notif.notifyAccepted },
+    );
+
+    expect(notif.avisos).toEqual([]);
+  });
+
+  it('G. si WhatsApp falla, el pago SIGUE aceptado', async () => {
+    // La decisión financiera ya ocurrió. Un envío caído no la deshace, no la
+    // devuelve a `pending_review` y no hace que parezca no confirmada.
+    const db = baseDeDatos(fila());
+    const notif = notificador('failed');
+
+    const r = await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: notif.notifyAccepted },
+    );
+
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'accepted', notification: 'failed' });
+    expect(db.actual()?.review_status).toBe('accepted');
+    expect(db.actual()?.reviewed_at).toBe(AHORA.toISOString());
+  });
+
+  it('el teléfono sale de la fila que el CAS ganó, no de quien llama', async () => {
+    // `reviewPaymentProof` no recibe teléfono por parámetro: no hay forma de que
+    // el navegador proponga a quién avisar.
+    const db = baseDeDatos(fila());
+    const notif = notificador();
+
+    await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: notif.notifyAccepted },
+    );
+
+    expect(notif.avisos).toEqual([TELEFONO]);
+  });
+
+  it('sin notificador cableado la revisión funciona igual', async () => {
+    const db = baseDeDatos(fila());
+
+    const r = await reviewPaymentProof({ proofId: PROOF_ID, decision: 'accepted' }, deps(db.port));
+
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'accepted' });
+    expect(r.ok && r.notification).toBeUndefined();
+    expect(db.actual()?.review_status).toBe('accepted');
   });
 });

@@ -8,6 +8,7 @@ import {
   PROOF_REVIEW_CONFIRM_PROMPT,
   PROOF_REVIEW_ERROR_TEXT,
   PROOF_REVIEW_LABEL,
+  PROOF_REVIEW_NOTICE_FAILED_MESSAGE,
   PROOF_RUNTIME_FALLBACK_MESSAGE,
   isProofReviewable,
   proofDisplay,
@@ -72,6 +73,11 @@ function ReviewActions({
       const result = await reviewPaymentProofAction(proofId, decision);
       if (result.ok) {
         setConfirming(null);
+        // El pago quedó confirmado igual: esto NO es un fallo de la revisión,
+        // es un aviso que no salió. Se dice para que alguien avise a mano.
+        if (result.notification === 'failed') {
+          setError(PROOF_REVIEW_NOTICE_FAILED_MESSAGE);
+        }
         await onReviewed();
         return;
       }

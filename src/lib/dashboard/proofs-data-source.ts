@@ -151,10 +151,16 @@ export function createSupabaseProofReviewPort(
         .eq('review_status', 'pending_review')
         .not('order_id', 'is', null)
         .in('match_method', [...ASSIGNED_MATCH_METHODS])
-        .select('id');
+        // `customer_phone` viene de la fila que ESTE update ganó, no de una
+        // lectura aparte. Es server-only: sirve para avisar al cliente y no
+        // entra en ningún valor de retorno que llegue al navegador.
+        .select('id,customer_phone');
 
       if (error) throw new Error('proof_review_failed');
-      return (data ?? []).length === 1;
+
+      const filas = (data ?? []) as unknown as Array<{ customer_phone: string }>;
+      if (filas.length !== 1) return null;
+      return { customerPhone: filas[0].customer_phone };
     },
 
     async findReviewRow(proofId) {

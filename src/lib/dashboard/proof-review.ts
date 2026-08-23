@@ -59,13 +59,30 @@ export interface ReviewRow {
 
 export type ReviewFailure = 'not_found' | 'unassigned' | 'conflict';
 
+/**
+ * Desenlace del aviso al cliente. `undefined` = no tocaba mandarlo (rechazo,
+ * repetición, o sin notificador cableado), que es distinto de «falló».
+ *
+ * Va SEPARADO de `ok` a propósito: la decisión financiera y el mensaje son dos
+ * hechos independientes, y un WhatsApp caído no puede hacer que un pago
+ * confirmado parezca no confirmado.
+ */
+export type ReviewNotification = 'sent' | 'failed';
+
 export type ReviewOutcome =
   /**
    * `repeated` distingue «yo acabo de decidirlo» de «ya estaba así». El
    * desenlace es idéntico y por eso ambos son `ok`; el matiz solo sirve para no
-   * volver a contar el evento en el log.
+   * volver a contar el evento en el log —y, desde 5D.9H, para no mandar un
+   * segundo WhatsApp por un doble clic.
    */
-  | { ok: true; reviewStatus: ReviewDecision; reviewedAt: string; repeated: boolean }
+  | {
+      ok: true;
+      reviewStatus: ReviewDecision;
+      reviewedAt: string;
+      repeated: boolean;
+      notification?: ReviewNotification;
+    }
   | { ok: false; reason: ReviewFailure; current: PaymentProofReviewStatus | null };
 
 /**
@@ -123,18 +140,22 @@ export function classifyReviewMiss(row: ReviewRow | null, decision: ReviewDecisi
 
 export interface ProofReviewPort {
   /**
-   * El UPDATE condicional. `true` = esta llamada fue la que decidió.
+   * El UPDATE condicional. Devuelve la fila ganada, o `null` si no tocó nada.
    *
    * La guarda completa vive DENTRO del WHERE, no en quien llama: id, estado
    * pendiente, pedido presente y método asignado. Así, una llamada directa a la
    * Server Action con el UUID de un `ambiguous` no actualiza nada, aunque la UI
    * jamás haya enseñado ese botón.
+   *
+   * Devuelve el teléfono porque es el de LA FILA QUE ESTE CAS GANÓ. Leerlo
+   * aparte abriría una ventana en la que el destinatario podría no ser el de la
+   * decisión que acabamos de tomar.
    */
   casReview(input: {
     proofId: string;
     decision: ReviewDecision;
     reviewedAt: string;
-  }): Promise<boolean>;
+  }): Promise<{ customerPhone: string } | null>;
   /** Lectura ÚNICA para clasificar un CAS fallido. */
   findReviewRow(proofId: string): Promise<ReviewRow | null>;
 }
@@ -142,6 +163,16 @@ export interface ProofReviewPort {
 export interface ProofReviewDeps {
   port: ProofReviewPort;
   clock: () => Date;
+  /**
+   * Aviso al cliente, SOLO cuando este CAS ganó por primera vez con `accepted`.
+   *
+   * Es una función y no un dato de salida a propósito: así el teléfono nunca
+   * entra en `ReviewOutcome` y, por tanto, no puede acabar en el navegador por
+   * un descuido. Lo que sale de aquí es un desenlace, no un destinatario.
+   *
+   * NUNCA lanza: un fallo de WhatsApp no puede deshacer un pago confirmado.
+   */
+  notifyAccepted?(customerPhone: string): Promise<ReviewNotification>;
 }
 
 /**
@@ -161,14 +192,22 @@ export async function reviewPaymentProof(
 ): Promise<ReviewOutcome> {
   const reviewedAt = deps.clock().toISOString();
 
-  const decidido = await deps.port.casReview({
+  const ganada = await deps.port.casReview({
     proofId: input.proofId,
     decision: input.decision,
     reviewedAt,
   });
 
-  if (decidido) {
-    return { ok: true, reviewStatus: input.decision, reviewedAt, repeated: false };
+  if (ganada !== null) {
+    // La señal para avisar es HABER GANADO EL CAS, no que el estado final sea
+    // `accepted`. Una repetición también termina en `accepted` y no vuelve por
+    // aquí: sale más abajo por `classifyReviewMiss` con `repeated: true`, sin
+    // llamar a nadie. Es lo que impide que un doble clic mande dos WhatsApp.
+    let notification: ReviewNotification | undefined;
+    if (input.decision === 'accepted' && deps.notifyAccepted) {
+      notification = await deps.notifyAccepted(ganada.customerPhone);
+    }
+    return { ok: true, reviewStatus: input.decision, reviewedAt, repeated: false, notification };
   }
 
   return classifyReviewMiss(await deps.port.findReviewRow(input.proofId), input.decision);
