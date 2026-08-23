@@ -427,6 +427,22 @@ describe('proofs-handler · respuesta correcta', () => {
     // Un flujo que NUNCA produce nada y NUNCA se cierra. Si el handler juntara
     // los bytes para construir la respuesta, se quedaría esperando para siempre
     // y la carrera la ganaría el temporizador.
+    //
+    // ── Por qué el presupuesto es generoso y no ajustado ──────────────────
+    //
+    // Lo que separa las dos hipótesis NO es «rápido contra lento»: es «finito
+    // contra infinito». Un handler que bufereara este flujo no tardaría medio
+    // segundo de más, se quedaría esperando PARA SIEMPRE. Así que cualquier
+    // presupuesto por encima del ruido del planificador distingue exactamente
+    // lo mismo, y uno ajustado solo añade una forma de fallar que no tiene
+    // nada que ver con la propiedad.
+    //
+    // Con 300 ms este test falló una vez en una máquina cargada. El handler no
+    // hace E/S real —los dobles resuelven en el acto—, así que su trabajo son
+    // microsegundos: agotar 300 ms solo puede significar que el proceso no
+    // llegó a ejecutarse a tiempo, no que bufereara nada.
+    const PRESUPUESTO_MS = 2_000;
+
     const eterno = new ReadableStream<Uint8Array>({
       pull() {
         /* silencio deliberado: no llega ni un byte */
@@ -438,7 +454,7 @@ describe('proofs-handler · respuesta correcta', () => {
         peticion(),
         deps({ openStream: async () => ({ ok: true, body: eterno, byteSize: null }) }),
       ),
-      new Promise<'BLOQUEADO'>((r) => setTimeout(() => r('BLOQUEADO'), 300)),
+      new Promise<'BLOQUEADO'>((r) => setTimeout(() => r('BLOQUEADO'), PRESUPUESTO_MS)),
     ]);
 
     expect(resultado, 'el handler se quedó esperando al cuerpo').not.toBe('BLOQUEADO');
