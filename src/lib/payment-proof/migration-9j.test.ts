@@ -507,14 +507,60 @@ describe('5D.9J — lo que ninguna migración puede hacer', () => {
     expect((M0022.match(/security invoker/g) ?? []).length).toBe(3);
   });
 
-  it('las RPC nuevas se conceden solo a service_role', () => {
+  /**
+   * ── REVOCAR DE `public` NO BASTA EN SUPABASE ─────────────────────────────
+   *
+   * Supabase trae un DEFAULT ACL que concede EXECUTE **nominalmente** a
+   * `anon`, `authenticated` y `service_role` sobre cada función nueva de
+   * `public`. Un grant nominal y el implícito de PUBLIC son entradas distintas
+   * de la ACL: `revoke ... from public` borra una y deja la otra.
+   *
+   * Se comprobó sobre Production. Estos tests fijan que los tres roles se
+   * nombren, en las seis funciones que estas migraciones crean.
+   */
+  it('las RPC nuevas revocan de public, anon Y authenticated', () => {
     for (const f of [
       'route_and_claim_payment_proof',
       'decide_payment_attempt',
       'assign_payment_proof_to_order_v2',
     ]) {
-      expect(M0022, f).toMatch(new RegExp(`revoke all on function public\\.${f}`));
-      expect(M0022, f).toMatch(new RegExp(`grant execute on function public\\.${f}`));
+      // El `[\s\S]*?` cruza la firma multilínea sin tragarse la sentencia
+      // siguiente: `;` cierra antes de que pueda alcanzar otro `revoke`.
+      expect(M0022, f).toMatch(
+        new RegExp(`revoke all on function public\\.${f}\\(?[^;]*?from public, anon, authenticated;`),
+      );
+      expect(M0022, f).toMatch(new RegExp(`grant execute on function public\\.${f}[^;]*?to service_role;`));
+    }
+  });
+
+  it('ninguna función de 0022 se queda con el revoke incompleto', () => {
+    // La forma vieja —`from public;` a secas— es la que dejaba abiertos a
+    // anon y authenticated. No debe quedar ni una.
+    expect(M0022).not.toMatch(/revoke all on function[^;]*from public;/);
+  });
+
+  it('el puente de 0020 se cierra a los mismos tres roles', () => {
+    for (const f of [
+      'reconcile_legacy_payment_proof',
+      'bridge_legacy_proof_insert',
+      'bridge_legacy_proof_review',
+    ]) {
+      expect(M0020, f).toMatch(
+        new RegExp(`revoke all on function public\\.${f}\\(?[^;]*?from public, anon, authenticated;`),
+      );
+    }
+    expect(M0020).not.toMatch(/revoke all on function[^;]*from public;/);
+  });
+
+  it('el puente NO se concede a nadie: lo invocan los triggers', () => {
+    // `security invoker` + trigger = corre con los privilegios de quien
+    // escribe. Un grant aquí sería autoridad regalada sin motivo.
+    for (const f of [
+      'reconcile_legacy_payment_proof',
+      'bridge_legacy_proof_insert',
+      'bridge_legacy_proof_review',
+    ]) {
+      expect(M0020, f).not.toMatch(new RegExp(`grant execute on function public\\.${f}`));
     }
   });
 });

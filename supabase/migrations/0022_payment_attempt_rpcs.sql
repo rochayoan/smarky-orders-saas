@@ -631,21 +631,41 @@ end $$;
 
 
 -- ── Privilegios ─────────────────────────────────────────────────────────────
--- Postgres concede EXECUTE a PUBLIC por defecto en cada función nueva. Se
--- revoca y se concede solo a `service_role`, igual que hizo 0019.
+--
+-- ══ REVOCAR DE `public` NO BASTA EN SUPABASE ═══════════════════════════════
+--
+-- Postgres concede EXECUTE a PUBLIC por defecto en cada función nueva. Eso es
+-- cierto y no es todo: Supabase añade encima un DEFAULT ACL que concede EXECUTE
+-- **nominalmente** a `anon`, `authenticated` y `service_role` sobre las
+-- funciones nuevas de `public`.
+--
+-- Son dos entradas distintas de la ACL. `revoke ... from public` borra la
+-- implícita y deja las nominales, así que `anon` y `authenticated` se quedaban
+-- con EXECUTE sobre las tres RPC de dinero. Se comprobó sobre Production.
+--
+-- El daño real estaba acotado —las tres son `security invoker` y 0017/0020
+-- revocan las tablas a esos roles, así que la llamada habría muerto en el
+-- primer acceso— pero era la última línea de defensa haciendo todo el trabajo,
+-- y esta capa tiene que sostenerse sola.
+--
+-- 0019 ya nombraba los tres roles. Estas migraciones decían «igual que 0019» y
+-- no lo copiaron; ahora sí.
 
 revoke all on function public.route_and_claim_payment_proof(
   text, text, text, uuid, text, integer, text, uuid, text, text, text, text,
-  text, bigint, text, timestamptz, timestamptz, integer) from public;
+  text, bigint, text, timestamptz, timestamptz, integer)
+  from public, anon, authenticated;
 grant execute on function public.route_and_claim_payment_proof(
   text, text, text, uuid, text, integer, text, uuid, text, text, text, text,
   text, bigint, text, timestamptz, timestamptz, integer) to service_role;
 
-revoke all on function public.decide_payment_attempt(uuid, text, timestamptz) from public;
+revoke all on function public.decide_payment_attempt(uuid, text, timestamptz)
+  from public, anon, authenticated;
 grant execute on function public.decide_payment_attempt(uuid, text, timestamptz) to service_role;
 
 revoke all on function public.assign_payment_proof_to_order_v2(
-  uuid, uuid, timestamptz, timestamptz) from public;
+  uuid, uuid, timestamptz, timestamptz)
+  from public, anon, authenticated;
 grant execute on function public.assign_payment_proof_to_order_v2(
   uuid, uuid, timestamptz, timestamptz) to service_role;
 

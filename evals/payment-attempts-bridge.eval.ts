@@ -380,3 +380,90 @@ activo('0023 — el catch-up recoge lo que el puente no vio', () => {
     expect(Number(rows[0].n)).toBe(0);
   });
 });
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PRIVILEGIOS DEL ANDAMIO — mientras existe, tampoco es alcanzable
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ── Por qué esto tiene su PROPIA base ──────────────────────────────────────
+//
+// El bloque de arriba termina aplicando el catch-up de 0023, que retira los
+// tres triggers y las tres funciones del puente. Colgarse de esa misma base
+// haría que esta comprobación dependiera del orden en que vitest ejecuta los
+// `describe` — y una comprobación de seguridad que pasa o falla según el orden
+// no es una comprobación. Con base propia parada en 0022, el andamio está en
+// pie mire cuando mire.
+//
+// ── Qué se comprueba ──────────────────────────────────────────────────────
+//
+// Las tres las invocan los triggers con los privilegios de quien escribe
+// (`security invoker`), así que no necesitan grant de nadie. Pero el DEFAULT
+// ACL de Supabase les daba EXECUTE a `anon` y `authenticated` igualmente, y
+// `revoke ... from public` no lo quitaba: el grant nominal y el implícito de
+// PUBLIC son entradas distintas de la ACL. Se comprobó sobre Production.
+
+const BASE_ACL = 'la_fija_acl';
+
+const PUENTE = [
+  'public.reconcile_legacy_payment_proof(uuid,uuid,text,timestamptz,text,text,timestamptz)',
+  'public.bridge_legacy_proof_insert()',
+  'public.bridge_legacy_proof_review()',
+];
+
+activo('privilegios — el andamio tampoco se expone', () => {
+  let acl: Pool;
+
+  beforeAll(async () => {
+    const admin = new Client({ connectionString: PGLOCAL_URL });
+    await admin.connect();
+    try {
+      await admin.query(`drop database if exists ${BASE_ACL} with (force)`);
+      await admin.query(`create database ${BASE_ACL}`);
+    } finally {
+      await admin.end();
+    }
+    const u = new URL(PGLOCAL_URL);
+    u.pathname = `/${BASE_ACL}`;
+    await prepararEsquema(u.toString(), '0022');
+    acl = crearPool(u.toString());
+  }, 180_000);
+
+  afterAll(async () => {
+    if (acl) await acl.end();
+  });
+
+  async function privilegios(firma: string) {
+    const { rows } = await acl.query<{ anon: boolean; authenticated: boolean }>(
+      `select has_function_privilege('anon',          $1, 'EXECUTE') as anon,
+              has_function_privilege('authenticated', $1, 'EXECUTE') as authenticated`,
+      [firma],
+    );
+    return rows[0];
+  }
+
+  it('anon y authenticated NO pueden ejecutar ninguna de las tres', async () => {
+    for (const firma of PUENTE) {
+      const p = await privilegios(firma);
+      expect(p.anon, firma).toBe(false);
+      expect(p.authenticated, firma).toBe(false);
+    }
+  });
+
+  it('el DEFAULT ACL está reproducido: si no, lo de arriba no probaría nada', async () => {
+    // Guarda del guarda. Una función nueva a la que nadie le toca los
+    // privilegios TIENE que salir alcanzable; si no, el bootstrap dejó de
+    // modelar Supabase y el caso anterior pasaría en vacío — que es justo lo
+    // que ocurría antes de este fix.
+    await acl.query(
+      'create or replace function public.sonda_acl() returns int language sql as $$ select 1 $$',
+    );
+    try {
+      const p = await privilegios('public.sonda_acl()');
+      expect(p.anon).toBe(true);
+      expect(p.authenticated).toBe(true);
+    } finally {
+      await acl.query('drop function public.sonda_acl()');
+    }
+  });
+});

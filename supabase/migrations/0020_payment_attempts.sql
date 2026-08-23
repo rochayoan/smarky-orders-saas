@@ -728,11 +728,28 @@ revoke all on table public.payment_attempts from service_role;
 grant select, insert, update on table public.payment_attempts to service_role;
 
 -- Las funciones del puente las invocan los triggers con los privilegios de
--- quien escribe (`security invoker`), así que no hace falta concederlas a
--- nadie. Se revoca EXECUTE de PUBLIC porque Postgres lo concede por defecto.
+-- quien escribe (`security invoker`), así que no hace falta concederlas a nadie.
+--
+-- ══ REVOCAR DE `public` NO BASTA EN SUPABASE ═══════════════════════════════
+--
+-- Postgres concede EXECUTE a PUBLIC por defecto en cada función nueva, y hasta
+-- aquí el razonamiento era que revocar PUBLIC lo cerraba todo. En Supabase es
+-- FALSO, y quedó demostrado sobre Production: el proyecto trae un DEFAULT ACL
+-- que concede EXECUTE **nominalmente** a `anon`, `authenticated` y
+-- `service_role` sobre las funciones nuevas del schema `public`.
+--
+-- Un grant nominal y el grant implícito de PUBLIC son dos entradas distintas de
+-- la ACL. `revoke ... from public` borra la segunda y deja la primera intacta,
+-- así que `anon` y `authenticated` conservaban EXECUTE.
+--
+-- Por eso se nombran los tres explícitamente. Es lo que 0019 ya hacía bien y
+-- estas migraciones no copiaron.
 revoke all on function public.reconcile_legacy_payment_proof(
-  uuid, uuid, text, timestamptz, text, text, timestamptz) from public;
-revoke all on function public.bridge_legacy_proof_insert() from public;
-revoke all on function public.bridge_legacy_proof_review() from public;
+  uuid, uuid, text, timestamptz, text, text, timestamptz)
+  from public, anon, authenticated;
+revoke all on function public.bridge_legacy_proof_insert()
+  from public, anon, authenticated;
+revoke all on function public.bridge_legacy_proof_review()
+  from public, anon, authenticated;
 
 commit;

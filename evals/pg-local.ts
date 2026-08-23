@@ -86,6 +86,21 @@ const BOOTSTRAP = `
       create role service_role nologin noinherit bypassrls;
     end if;
   end $$;
+
+  -- ══ MODELAR EL DEFAULT ACL DE SUPABASE ════════════════════════════════════
+  --
+  -- Un Postgres desnudo NO se parece a Supabase en esto, y la diferencia se
+  -- llevó por delante una comprobación de seguridad entera.
+  --
+  -- Supabase concede EXECUTE **nominalmente** a anon/authenticated/service_role
+  -- sobre cada función nueva del schema public. En un Postgres limpio esos roles
+  -- solo heredan EXECUTE a través de PUBLIC, así que un simple
+  -- \`revoke ... from public\` los dejaba sin privilegio y cualquier test de
+  -- privilegios efectivos habría pasado — mientras Production quedaba abierta.
+  --
+  -- Reproducirlo aquí es lo que convierte esa comprobación en una prueba.
+  alter default privileges in schema public
+    grant execute on functions to anon, authenticated, service_role;
 `;
 
 /** Las migraciones, en orden numérico. El orden ES el contrato. */

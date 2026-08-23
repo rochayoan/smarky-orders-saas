@@ -857,3 +857,73 @@ activo('§7 — el candado de 0023, sobre datos reales', () => {
     expect(Number(rows[0].n)).toBe(0);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PRIVILEGIOS EFECTIVOS — el ACL que Supabase pone y `from public` no quita
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Este bloque no existía, y su ausencia dejó pasar un fallo real de Production:
+// las seis funciones de 0020/0022 quedaban con EXECUTE para `anon` y
+// `authenticated`. El motivo es que Supabase concede EXECUTE **nominalmente** a
+// esos roles sobre cada función nueva de `public`, y un `revoke ... from public`
+// borra el grant implícito de PUBLIC sin tocar el nominal: son dos entradas
+// distintas de la ACL.
+//
+// La comprobación solo vale porque `BOOTSTRAP` reproduce ese DEFAULT ACL. En un
+// Postgres desnudo `anon` únicamente hereda EXECUTE vía PUBLIC, así que el SQL
+// defectuoso habría pasado este test — que es exactamente lo que ocurría antes.
+
+/** Firmas exactas: el nombre a secas es ambiguo cuando hay sobrecarga. */
+const RPC_ACTIVAS = [
+  `public.route_and_claim_payment_proof(text,text,text,uuid,text,integer,text,uuid,
+     text,text,text,text,text,bigint,text,timestamptz,timestamptz,integer)`,
+  'public.decide_payment_attempt(uuid,text,timestamptz)',
+  'public.assign_payment_proof_to_order_v2(uuid,uuid,timestamptz,timestamptz)',
+];
+
+// Las tres funciones del puente NO se comprueban aquí: esta base llega hasta
+// 0023, que las retira. Viven —y se auditan— en `payment-attempts-bridge`.
+
+async function privilegios(firma: string) {
+  const { rows } = await pool.query<{
+    anon: boolean;
+    authenticated: boolean;
+    service_role: boolean;
+  }>(
+    `select has_function_privilege('anon',          $1, 'EXECUTE') as anon,
+            has_function_privilege('authenticated', $1, 'EXECUTE') as authenticated,
+            has_function_privilege('service_role',  $1, 'EXECUTE') as service_role`,
+    [firma.replace(/\s+/g, '')],
+  );
+  return rows[0];
+}
+
+activo('privilegios — las RPC de dinero no son alcanzables desde el navegador', () => {
+  it('anon y authenticated NO pueden ejecutar ninguna de las tres RPC', async () => {
+    for (const firma of RPC_ACTIVAS) {
+      const p = await privilegios(firma);
+      expect(p.anon, firma).toBe(false);
+      expect(p.authenticated, firma).toBe(false);
+    }
+  });
+
+  it('service_role SÍ puede: es quien las llama desde el servidor', async () => {
+    for (const firma of RPC_ACTIVAS) {
+      expect((await privilegios(firma)).service_role, firma).toBe(true);
+    }
+  });
+
+  it('el DEFAULT ACL de Supabase está reproducido: si no, esto no probaría nada', async () => {
+    // Guarda del guarda. Se crea una función nueva sin tocar sus privilegios: si
+    // `anon` NO la puede ejecutar, es que el bootstrap dejó de modelar Supabase
+    // y los tres casos de arriba habrían pasado en vacío.
+    await pool.query('create or replace function public.sonda_acl() returns int language sql as $$ select 1 $$');
+    try {
+      const p = await privilegios('public.sonda_acl()');
+      expect(p.anon).toBe(true);
+      expect(p.authenticated).toBe(true);
+    } finally {
+      await pool.query('drop function public.sonda_acl()');
+    }
+  });
+});
