@@ -3,7 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { createSupabasePaymentProofRepository, structuralBounds } from '@/lib/payment-proof/repository';
 import {
   CLOSED_ORDER_STATUSES,
-  QR_MATCH_WINDOW_MS,
+  QR_DISCOVERY_WINDOW_MS,
   resolveAssociation,
 } from '@/lib/payment-proof/association';
 import { maskPhone, normalizePhone } from '@/lib/phone';
@@ -398,7 +398,7 @@ describe.skipIf(!configurado)('smoke · repositorio de Payment Proof (READ-ONLY)
     // Es un instante DERIVADO del dato real, no `Date.now()`: el mismo fixture
     // da el mismo veredicto se ejecute cuando se ejecute.
     const receivedAt = new Date(
-      fixtureExacto.sentAt.getTime() + QR_MATCH_WINDOW_MS + 60 * 60 * 1000,
+      fixtureExacto.sentAt.getTime() + QR_DISCOVERY_WINDOW_MS + 60 * 60 * 1000,
     );
 
     const entrada = {

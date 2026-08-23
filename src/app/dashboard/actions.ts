@@ -13,8 +13,8 @@ import {
 import { createOrdersRepository } from '@/lib/dashboard/orders-repository';
 import { createSupabaseOrdersDataSource } from '@/lib/dashboard/data-source';
 import {
+  createSupabaseAttemptReviewPort,
   createSupabaseProofAssignmentPort,
-  createSupabaseProofReviewPort,
   UNASSIGNED_TRAY_LIMIT,
 } from '@/lib/dashboard/proofs-data-source';
 import {
@@ -24,13 +24,13 @@ import {
   type AssignmentCandidate,
 } from '@/lib/dashboard/proof-assignment';
 import {
-  PROOF_ID_PATTERN,
-  isReviewDecision,
-  reviewPaymentProof,
-  type ReviewDecision,
-  type ReviewFailure,
-  type ReviewNotification,
-} from '@/lib/dashboard/proof-review';
+  ATTEMPT_ID_PATTERN,
+  isAttemptDecision,
+  reviewPaymentAttempt,
+  type AttemptDecision,
+  type AttemptNotification,
+  type AttemptReviewFailure,
+} from '@/lib/dashboard/attempt-review';
 import { createPaymentProofAcceptedNotice } from '@/lib/payment-proof/service';
 import type { PaymentProofReviewStatus } from '@/types/database';
 
@@ -85,11 +85,12 @@ export async function updateOrderStatusAction(
   }
 }
 
-export type ReviewProofActionResult =
+export type ReviewAttemptActionResult =
   | {
       ok: true;
-      reviewStatus: ReviewDecision;
-      reviewedAt: string;
+      reviewStatus: AttemptDecision;
+      /** Instante REAL de la decision. En una repeticion, el de la original. */
+      reviewedAt: string | null;
       /**
        * Aviso al cliente. Va SEPARADO de `ok` a proposito: la decision
        * financiera y el WhatsApp son dos hechos distintos, y un envio caido no
@@ -98,45 +99,51 @@ export type ReviewProofActionResult =
        * `undefined` = no tocaba mandarlo (rechazo, o repeticion de una decision
        * ya tomada), que no es lo mismo que haber fallado.
        */
-      notification?: ReviewNotification;
+      notification?: AttemptNotification;
     }
   | {
       ok: false;
-      reason: ReviewFailure | 'unauthorized' | 'invalid_decision' | 'error';
-      /** Estado vigente cuando se conoce. Permite al panel decir qué quedó. */
+      reason: AttemptReviewFailure | 'unauthorized' | 'invalid_decision' | 'error';
+      /** Estado vigente cuando se conoce. Permite al panel decir que quedo. */
       current?: PaymentProofReviewStatus | null;
     };
 
 /**
- * Revision humana de un comprobante de pago (Fase 6D.2F.5D.8).
+ * DECISION HUMANA SOBRE UN INTENTO DE PAGO (Fase 6D.2F.5D.9J).
  *
- * La PRIMERA escritura del dashboard sobre `payment_proofs`. Hasta aqui el
- * panel solo leia comprobantes; lo unico que escribia era `orders.status`.
+ * Sucede a `reviewPaymentProofAction`, que decidia sobre ARCHIVOS y ya no
+ * existe. La diferencia es la que da nombre a la fase: un cliente que manda
+ * tres archivos del mismo pago genera UNA tarea, no tres, y por tanto una sola
+ * decision. Antes se podia aceptar la foto y rechazar el PDF del mismo dinero.
  *
- * Como `updateOrderStatusAction`: valida sesion en servidor, valida la entrada
- * y delega. Y como aquella, NUNCA toca order_notifications ni envia WhatsApp —
- * el unico mensaje de 5D.8 sale del webhook al RECIBIR el comprobante, no de
- * este clic. Tampoco toca `orders.status`: dinero y operacion van separados, y
- * ademas `preparing` ni siquiera es alcanzable desde `confirmed`.
+ * Escribe por `decide_payment_attempt` (0022) y no por un `.update()`: PostgREST
+ * abre una transaccion por llamada HTTP, asi que un CAS desde aqui no podria ni
+ * capturar el 23505 del indice vivo ni devolver el telefono de la fila ganada
+ * sin abrir una ventana entre escritura y lectura.
  *
- * `proofId` es un handle, no una credencial: la sesion se comprueba ANTES de
+ * Como sus predecesoras: valida sesion en servidor, valida la entrada y delega.
+ * NUNCA toca `order_notifications`. NUNCA toca `orders.status` — dinero y
+ * operacion van separados. El unico WhatsApp que sale de aqui es el aviso de
+ * pago confirmado, y solo cuando ESTE CAS gano por primera vez.
+ *
+ * `attemptId` es un handle, no una credencial: la sesion se comprueba ANTES de
  * leerlo, y la autorizacion no depende en ningun momento de conocer el UUID.
  */
-export async function reviewPaymentProofAction(
-  proofId: string,
+export async function reviewPaymentAttemptAction(
+  attemptId: string,
   decision: string,
-): Promise<ReviewProofActionResult> {
+): Promise<ReviewAttemptActionResult> {
   if (!(await hasValidSession())) return { ok: false, reason: 'unauthorized' };
-  if (!isReviewDecision(decision)) return { ok: false, reason: 'invalid_decision' };
-  if (typeof proofId !== 'string' || !PROOF_ID_PATTERN.test(proofId)) {
+  if (!isAttemptDecision(decision)) return { ok: false, reason: 'invalid_decision' };
+  if (typeof attemptId !== 'string' || !ATTEMPT_ID_PATTERN.test(attemptId)) {
     return { ok: false, reason: 'not_found', current: null };
   }
 
   try {
-    const outcome = await reviewPaymentProof(
-      { proofId, decision },
+    const outcome = await reviewPaymentAttempt(
+      { attemptId, decision },
       {
-        port: createSupabaseProofReviewPort(),
+        port: createSupabaseAttemptReviewPort(),
         clock: () => new Date(),
         // Solo se invoca cuando ESTE CAS gano por primera vez con `accepted`.
         // El telefono lo pone el servidor —sale de la fila que el CAS gano— y
@@ -157,6 +164,7 @@ export async function reviewPaymentProofAction(
     }
     return { ok: false, reason: outcome.reason, current: outcome.current };
   } catch {
+    // Error de base sanitizado: nunca se expone SQL ni stack al navegador.
     return { ok: false, reason: 'error' };
   }
 }
@@ -166,16 +174,21 @@ export type AssignProofActionResult =
   | { ok: false; reason: AssignFailure; currentOrderNumber?: string };
 
 /**
- * Asignacion manual de un comprobante ambiguo (Fase 6D.2F.5D.9I).
+ * Asignacion manual de un comprobante sin adjudicar (5D.9I, v2 en 5D.9J).
  *
- * La SEGUNDA escritura del dashboard sobre `payment_proofs`, y la unica que
- * pasa por una RPC. Responde «de que pedido es este comprobante», no «este pago
- * es bueno»: al terminar, `review_status` sigue `pending_review` y hace falta la
- * misma decision humana de 5D.8.
+ * Responde «de que pedido es este comprobante», no «este pago es bueno»: al
+ * terminar hay un intento en `pending_review` y hace falta la misma decision
+ * humana, que ahora se toma con `reviewPaymentAttemptAction`.
+ *
+ * Desde 5D.9J escribe por `assign_payment_proof_to_order_v2` (0022), que ademas
+ * de asignar CREA O REUTILIZA el episodio de pago. Asignar sin abrirlo dejaria
+ * un comprobante con pedido y sin tarea: el pago invisible que esta fase existe
+ * para impedir. Y admite las excepciones de routing, que es donde vive la mitad
+ * de los casos que necesitan a una persona.
  *
  * NO manda WhatsApp. El cliente ya recibio el acuse cuando llego el
  * comprobante, y el aviso de pago confirmado cuelga exclusivamente de
- * `reviewPaymentProofAction`. Tampoco toca `orders.status`.
+ * `reviewPaymentAttemptAction`. Tampoco toca `orders.status`.
  *
  * El navegador PROPONE `orderId`; el servidor lo demuestra dos veces: contra la
  * lista de candidatos recalculada aqui, y otra vez dentro de la transaccion de

@@ -11,7 +11,11 @@ import {
 import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
 import { createAgentChannel } from '@/lib/agent/service';
-import { createPaymentProofAck, createPaymentProofIntake } from '@/lib/payment-proof/service';
+import {
+  createPaymentProofAck,
+  createPaymentProofIntake,
+  createPaymentProofLateNotice,
+} from '@/lib/payment-proof/service';
 import { quoteDynamicDeliveryForOrder } from '@/lib/delivery/quote-service';
 import { createSupabaseWebhookStore } from '@/lib/webhook/store';
 import {
@@ -82,6 +86,9 @@ export async function POST(request: Request): Promise<Response> {
       // Fase 6D.2F.5D.8: acuse de recepción. Best-effort — respeta el takeover
       // humano, pero jamás puede impedir ni revertir la captura.
       paymentProofAck: createPaymentProofAck(),
+      // Fase 6D.2F.5D.9J: aviso de pago fuera de plazo. SUSTITUYE al acuse
+      // cuando la RPC decide que a este archivo le toca avisar.
+      paymentProofLateNotice: createPaymentProofLateNotice(),
     };
 
     // Solo la cadena 'true' enciende el ACK durable.

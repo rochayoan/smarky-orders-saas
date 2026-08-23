@@ -3,12 +3,17 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { getPaymentProofStream } from '@/lib/storage/payment-proof-storage';
 import {
+  toExceptionProofView,
   toUnassignedProofView,
+  type ExceptionProofView,
+  type RawExceptionProofRow,
   type RawProofRow,
   type RawUnassignedProofRow,
   type UnassignedProofView,
 } from './proof-view';
-import { ASSIGNED_MATCH_METHODS, type ProofReviewPort, type ReviewRow } from './proof-review';
+import type { RawAttemptRow } from './attempt-view';
+import type { AttemptReviewPort } from './attempt-review';
+import type { PaymentProofReviewStatus } from '@/types/database';
 import {
   isAssignable,
   type AssignmentCandidate,
@@ -44,7 +49,13 @@ import type { ProofFileRow, ProofStreamResult } from './proofs-handler';
 export const PROOF_VIEW_COLUMNS =
   'id,received_at,content_type,media_mime_type,media_byte_size,' +
   'match_method,candidate_count,capture_status,storage_expires_at,' +
-  'review_status,reviewed_at';
+  // `attempt_id` decide EN QUÉ TARJETA se pinta el archivo, y `routing_
+  // exception` explica por qué no hay tarjeta. Son los dos únicos campos que
+  // 5D.9J añade a esta lista: ninguna columna sensible entra con ellos.
+  'review_status,reviewed_at,attempt_id,routing_exception,duplicate_of_id';
+
+/** Columnas de `payment_attempts` que alimentan `AttemptView`. Nada más. */
+export const ATTEMPT_VIEW_COLUMNS = 'id,opened_at,opened_as,review_status,reviewed_at';
 
 /** La bandeja necesita además el teléfono, que se enmascara al mapear. */
 const UNASSIGNED_COLUMNS = `${PROOF_VIEW_COLUMNS},customer_phone`;
@@ -54,13 +65,6 @@ const UNASSIGNED_COLUMNS = `${PROOF_VIEW_COLUMNS},customer_phone`;
  * viaja hasta `getPaymentProofStream`. No entra en ninguna respuesta HTTP.
  */
 const PROOF_FILE_COLUMNS = 'capture_status,storage_key,storage_expires_at,media_mime_type';
-
-/**
- * Lo justo para clasificar un CAS de revisión fallido (5D.8). Ni `detected_*`,
- * ni `customer_phone`, ni `storage_key`: nada de esto sale hacia el navegador,
- * pero tampoco hace falta traerlo para responder «otra persona ya decidió».
- */
-const REVIEW_ROW_COLUMNS = 'review_status,reviewed_at,order_id,match_method';
 
 /**
  * Cuántos comprobantes sin asignar se muestran.
@@ -73,7 +77,18 @@ export const UNASSIGNED_TRAY_LIMIT = 20;
 export interface ProofsDataSource {
   findProofForFile(proofId: string): Promise<ProofFileRow | null>;
   listUnassigned(now: number): Promise<UnassignedProofView[]>;
+  /** Bandeja de EXCEPCIONES (5D.9J). Ver `listExceptions`. */
+  listExceptions(now: number): Promise<ExceptionProofView[]>;
 }
+
+/**
+ * Cuántas excepciones de routing se muestran.
+ *
+ * Igual que la bandeja de sin asignar y por el mismo motivo: si alguna vez
+ * hubiera más de veinte casos financieros excepcionales a la vez, el problema
+ * que hay que resolver no es la paginación.
+ */
+export const EXCEPTION_TRAY_LIMIT = 20;
 
 export function createSupabaseProofsDataSource(
   client: SupabaseClient = getSupabaseAdmin(),
@@ -126,64 +141,160 @@ export function createSupabaseProofsDataSource(
         toUnassignedProofView(row, now),
       );
     },
+
+    /**
+     * BANDEJA DE EXCEPCIONES (5D.9J): todo lo que tiene `routing_exception`.
+     *
+     * ── Por qué existe ────────────────────────────────────────────────────
+     *
+     * Una excepción de routing es un comprobante que SÍ se guardó y que a
+     * propósito NO generó tarea de cobro. Sin esta lista, el archivo quedaría
+     * en la base y en R2 sin que nadie lo viera nunca: un pago invisible. Es
+     * exactamente el caso que 5D.9J existe para impedir, y por eso la lista es
+     * requisito del primer deploy y no una mejora posterior.
+     *
+     * El filtro es UNO y estructural —`routing_exception is not null`— y no una
+     * enumeración de tipos: si mañana se añadiera un motivo nuevo al dominio,
+     * aparecería aquí solo, sin que nadie tenga que acordarse. Una lista de
+     * casos habría dejado el motivo nuevo invisible justo el día que se
+     * estrena.
+     *
+     * El `order_number` se resuelve en una SEGUNDA consulta y solo para los que
+     * tienen pedido: `payment_proofs` no tiene ninguna columna con el número, y
+     * el UUID no puede salir hacia el navegador.
+     */
+    async listExceptions(now) {
+      const { data, error } = await client
+        .from('payment_proofs')
+        .select(`${UNASSIGNED_COLUMNS},order_id`)
+        .not('routing_exception', 'is', null)
+        .order('received_at', { ascending: false })
+        .limit(EXCEPTION_TRAY_LIMIT);
+
+      if (error) throw new Error('exceptions_lookup_failed');
+
+      const filas = (data ?? []) as unknown as Array<
+        RawUnassignedProofRow & { order_id: string | null }
+      >;
+
+      const pedidoIds = [...new Set(filas.map((f) => f.order_id).filter((id): id is string => id !== null))];
+
+      const numeros = new Map<string, string>();
+      if (pedidoIds.length > 0) {
+        const { data: pedidos, error: errorPedidos } = await client
+          .from('orders')
+          .select('id,order_number')
+          .in('id', pedidoIds);
+
+        if (errorPedidos) throw new Error('exceptions_orders_failed');
+        for (const p of (pedidos ?? []) as Array<{ id: string; order_number: string }>) {
+          numeros.set(p.id, p.order_number);
+        }
+      }
+
+      return filas.map((fila) => {
+        const { order_id, ...resto } = fila;
+        const row: RawExceptionProofRow = {
+          ...resto,
+          // `null` cuando el routing no supo de qué pedido es, y ese `null`
+          // llega intacto hasta la pantalla: no se sustituye por un candidato
+          // «probable». Ver `toExceptionProofView`.
+          order_number: order_id === null ? null : numeros.get(order_id) ?? null,
+        };
+        return toExceptionProofView(row, now);
+      });
+    },
   };
 }
 
 /**
- * Puerto de revisión humana (5D.8). Separado de `ProofsDataSource` porque
- * aquella sirve a los dos GET del panel y esta es la ÚNICA escritura que el
- * dashboard hace sobre `payment_proofs`.
+ * Puerto de DECISIÓN SOBRE EL INTENTO (5D.9J). Sustituye al CAS de 5D.8 sobre
+ * `payment_proofs`, que ya no existe.
+ *
+ * Por qué RPC y no `.update()`: PostgREST abre una transacción por llamada HTTP
+ * y la suelta al terminar, así que un CAS desde JavaScript no puede ni capturar
+ * el 23505 del índice vivo ni devolver el teléfono de la fila que ganó sin
+ * abrir una ventana entre la escritura y la lectura. `decide_payment_attempt`
+ * (0022) hace las dos cosas dentro de la misma transacción.
+ *
+ * La RPC nunca lanza por una carrera: las carreras vuelven como desenlace
+ * tipado. Lo único que puede lanzar aquí es un fallo de transporte, y entonces
+ * la Server Action responde `error` sin tocar nada.
  */
-export function createSupabaseProofReviewPort(
+export function createSupabaseAttemptReviewPort(
   client: SupabaseClient = getSupabaseAdmin(),
-): ProofReviewPort {
+): AttemptReviewPort {
   return {
-    async casReview({ proofId, decision, reviewedAt }) {
-      // Las cuatro condiciones van en el WHERE, no en quien llama:
-      //
-      //   id                → esta fila
-      //   review_status     → nadie ha decidido todavía  (la valla del CAS)
-      //   order_id not null → hay un pedido al que imputar el pago
-      //   match_method      → y el vínculo es real, no `ambiguous`
-      //
-      // Las dos últimas son la protección de servidor: quien invoque la Server
-      // Action a mano con el UUID de un comprobante sin asignar no actualiza
-      // nada. Esconder el botón no es una defensa; esto sí.
-      //
-      // `updated_at` lo mueve el trigger de 0001; no se toca aquí. Tampoco se
-      // tocan `capture_*`, `analysis_*`, `storage_*`, `match_method` ni
-      // `order_id`: revisar es decir qué opina una persona, no reescribir cómo
-      // llegó el archivo.
-      const { data, error } = await client
-        .from('payment_proofs')
-        .update({ review_status: decision, reviewed_at: reviewedAt })
-        .eq('id', proofId)
-        .eq('review_status', 'pending_review')
-        .not('order_id', 'is', null)
-        .in('match_method', [...ASSIGNED_MATCH_METHODS])
-        // `customer_phone` viene de la fila que ESTE update ganó, no de una
-        // lectura aparte. Es server-only: sirve para avisar al cliente y no
-        // entra en ningún valor de retorno que llegue al navegador.
-        .select('id,customer_phone');
+    async decide({ attemptId, decision, reviewedAt }) {
+      const { data, error } = await client.rpc('decide_payment_attempt', {
+        p_attempt_id: attemptId,
+        p_decision: decision,
+        p_reviewed_at: reviewedAt,
+      });
 
-      if (error) throw new Error('proof_review_failed');
+      // El mensaje se traga a propósito: el detalle de PostgREST no tiene por
+      // qué existir fuera de aquí.
+      if (error) throw new Error('attempt_decide_failed');
 
-      const filas = (data ?? []) as unknown as Array<{ customer_phone: string }>;
-      if (filas.length !== 1) return null;
-      return { customerPhone: filas[0].customer_phone };
-    },
+      const r = (data ?? {}) as {
+        outcome?: string;
+        customer_phone?: string | null;
+        review_status?: string | null;
+        reviewed_at?: string | null;
+      };
 
-    async findReviewRow(proofId) {
-      const { data, error } = await client
-        .from('payment_proofs')
-        .select(REVIEW_ROW_COLUMNS)
-        .eq('id', proofId)
-        .maybeSingle();
-
-      if (error) throw new Error('proof_review_lookup_failed');
-      return data === null ? null : (data as unknown as ReviewRow);
+      switch (r.outcome) {
+        case 'won':
+          // `customer_phone` sale de la fila que ESTE CAS ganó. Es server-only:
+          // llega hasta el notificador y no entra en ningún valor de retorno
+          // que vea el navegador.
+          return {
+            outcome: 'won',
+            customerPhone: r.customer_phone ?? '',
+            reviewedAt: r.reviewed_at ?? reviewedAt,
+          };
+        case 'repeated':
+          return {
+            outcome: 'repeated',
+            reviewStatus: (r.review_status === 'accepted' ? 'accepted' : 'rejected'),
+            reviewedAt: r.reviewed_at ?? null,
+          };
+        case 'not_found':
+          return { outcome: 'not_found' };
+        case 'already_settled':
+          return { outcome: 'already_settled' };
+        default:
+          // `conflict` y cualquier cosa que no reconozcamos. Fail-closed: se
+          // trata como conflicto y se enseña el estado vigente, nunca se
+          // reintenta ni se asume que la decisión se aplicó.
+          return {
+            outcome: 'conflict',
+            reviewStatus: (r.review_status ?? null) as PaymentProofReviewStatus | null,
+          };
+      }
     },
   };
+}
+
+/**
+ * Los intentos de pago de un pedido, del más reciente al más antiguo.
+ *
+ * Va en el mismo `Promise.all` de `getDetail` que los comprobantes: son la
+ * misma pregunta partida en dos tablas, y pedirlas en serie dejaría el panel
+ * esperando dos veces por algo que se puede resolver a la vez.
+ */
+export async function selectAttemptsForOrder(
+  client: SupabaseClient,
+  orderId: string,
+): Promise<RawAttemptRow[]> {
+  const { data, error } = await client
+    .from('payment_attempts')
+    .select(ATTEMPT_VIEW_COLUMNS)
+    .eq('order_id', orderId)
+    .order('opened_at', { ascending: false });
+
+  if (error) throw new Error('order_attempts_failed');
+  return (data ?? []) as unknown as RawAttemptRow[];
 }
 
 /**
@@ -208,17 +319,27 @@ export async function selectProofsForOrder(
 }
 
 /**
- * Qué pedidos de ESTA página tienen algún comprobante por revisar (5D.8).
+ * Qué pedidos de ESTA página tienen un pago POR DECIDIR (5D.8, rehecho en 5D.9J).
+ *
+ * ── Cambió la tabla, y con ella la pregunta ────────────────────────────────
+ *
+ * Antes se preguntaba a `payment_proofs.review_status`, que contaba ARCHIVOS
+ * pendientes. Tres fotos del mismo pago encendían el chip tres veces sobre un
+ * pedido que solo tiene una decisión que tomar — y peor: tras el corte esa
+ * columna deja de recibir escrituras, así que un pago ya aceptado en
+ * `payment_attempts` habría seguido encendiendo el chip para siempre.
+ *
+ * Ahora se pregunta a `payment_attempts`, que es donde vive la autoridad. Un
+ * pedido enciende el chip si tiene un EPISODIO abierto: ni más de una vez, ni
+ * después de decidirlo.
  *
  * UNA consulta por página, no una por pedido: mismo patrón que el `.in()` de
- * `order_items` y `order_notifications` con el que ya comparte el `Promise.all`
- * de `listOrders`. Va por `ix_payment_proofs_order (order_id, received_at desc)
- * where order_id is not null`; el filtro por `review_status` recomprueba en el
- * heap sobre un puñado de filas por pedido.
+ * `order_items` y `order_notifications` con el que comparte el `Promise.all` de
+ * `listOrders`.
  *
- * Devuelve un conjunto de `order_id` y NADA más. Ni `id`, ni MIME, ni monto, ni
- * teléfono: al navegador solo llegará un booleano derivado de aquí, y lo que no
- * se selecciona no se puede filtrar mal más adelante.
+ * Devuelve un conjunto de `order_id` y NADA más. Al navegador solo llega un
+ * booleano derivado de aquí, y lo que no se selecciona no se puede filtrar mal
+ * más adelante.
  */
 export async function selectOrderIdsWithPendingReview(
   client: SupabaseClient,
@@ -227,7 +348,7 @@ export async function selectOrderIdsWithPendingReview(
   if (orderIds.length === 0) return new Set();
 
   const { data, error } = await client
-    .from('payment_proofs')
+    .from('payment_attempts')
     .select('order_id')
     .in('order_id', [...orderIds])
     .eq('review_status', 'pending_review');
@@ -275,7 +396,10 @@ export async function openProofStream(storageKey: string): Promise<ProofStreamRe
  * `payment_proofs` a la vez, y PostgREST no puede meter eso en el WHERE de un
  * UPDATE. Sin la transacción habría que leer primero y escribir después,
  * dejando un hueco en el que el pedido puede ser cancelado o recibir un pago
- * aceptado. `assign_payment_proof_to_order` de 0019 cierra ese hueco.
+ * assigned. `assign_payment_proof_to_order_v2` de 0022 cierra ese hueco, y
+ * además abre el episodio de pago en la misma transacción: asignar sin abrirlo
+ * dejaría un comprobante con pedido y sin tarea, que es justo el pago invisible
+ * que 5D.9J persigue.
  *
  * El teléfono del comprobante se usa AQUÍ DENTRO para reconstruir los
  * candidatos y no sale: `CandidateLoad` no lo transporta.
@@ -287,7 +411,10 @@ export function createSupabaseProofAssignmentPort(
     async loadCandidates(proofId) {
       const { data, error } = await client
         .from('payment_proofs')
-        .select('id,customer_phone,received_at,match_method,review_status,order_id')
+        .select(
+          'id,customer_phone,received_at,match_method,review_status,order_id,' +
+            'attempt_id,routing_exception',
+        )
         .eq('id', proofId)
         .maybeSingle();
 
@@ -300,39 +427,33 @@ export function createSupabaseProofAssignmentPort(
         match_method: string;
         review_status: string;
         order_id: string | null;
+        attempt_id: string | null;
+        routing_exception: string | null;
       };
 
       const receivedAt = new Date(fila.received_at);
       const { lower, upper } = structuralBounds(receivedAt);
 
-      // Ya tiene pedido: no hay nada que elegir. Se devuelve el estado —con el
-      // número del pedido real, para poder explicar el conflicto— y ni siquiera
-      // se pagan las consultas de candidatos.
+      // El número del pedido que ya consta, si consta. Hace falta en las DOS
+      // ramas: para explicar un conflicto, y porque una excepción puede llevar
+      // pedido y seguir siendo asignable.
+      let orderNumber: string | null = null;
       if (fila.order_id !== null) {
         const { data: pedido } = await client
           .from('orders')
           .select('order_number')
           .eq('id', fila.order_id)
           .maybeSingle();
-
-        return {
-          current: {
-            matchMethod: fila.match_method,
-            reviewStatus: fila.review_status,
-            orderId: fila.order_id,
-            orderNumber: (pedido as { order_number: string } | null)?.order_number ?? null,
-          },
-          confirmationFrom: lower,
-          confirmationTo: upper,
-          candidates: [],
-        };
+        orderNumber = (pedido as { order_number: string } | null)?.order_number ?? null;
       }
 
       const current = {
         matchMethod: fila.match_method,
         reviewStatus: fila.review_status,
-        orderId: null,
-        orderNumber: null,
+        orderId: fila.order_id,
+        orderNumber,
+        attemptId: fila.attempt_id,
+        routingException: fila.routing_exception,
       };
       const vacio = {
         current,
@@ -341,6 +462,10 @@ export function createSupabaseProofAssignmentPort(
         candidates: [],
       };
 
+      // Ya adjudicado: no hay nada que elegir y ni siquiera se pagan las
+      // consultas de candidatos. La guarda mira `attemptId`, NO `orderId` — una
+      // excepción de routing puede llevar pedido sin llevar episodio, y ésa sí
+      // se puede asignar.
       if (!isAssignable(current)) return vacio;
 
       // ── Reconstrucción con EL RELOJ DEL COMPROBANTE ─────────────────────────
@@ -349,8 +474,13 @@ export function createSupabaseProofAssignmentPort(
       // ahora, un comprobante de anteayer se quedaría sin candidatos por
       // caducidad de la ventana y la bandeja sería una trampa sin salida.
       //
-      // `contextMessageId: null` porque justamente no hubo respuesta al QR: por
-      // eso quedó ambiguo. Así la consulta A del repositorio ni se ejecuta.
+      // `contextMessageId: null` a propósito, también para las excepciones. En
+      // un `ambiguous` es que no hubo respuesta al QR. En un `signal_conflict`
+      // o un `payment_already_accepted` SÍ la hubo, y precisamente por eso no
+      // se vuelve a usar: rehacer el nivel 1 devolvería el mismo pedido que ya
+      // se descartó, y lo que esta persona necesita es la lista completa de
+      // pedidos plausibles para elegir ella. Así la consulta A del repositorio
+      // ni se ejecuta.
       const repo = createSupabasePaymentProofRepository(client);
       const encontrados = await repo.findOrderCandidates({
         customerPhone: fila.customer_phone,
@@ -412,10 +542,14 @@ export function createSupabaseProofAssignmentPort(
     },
 
     async assign({ proofId, orderId, confirmationFrom, confirmationTo }) {
+      // `_v2` (0022), NUNCA la de 0019. La diferencia no es de nombre: ésta
+      // crea o reutiliza el `payment_attempt` en la misma transacción, así que
+      // no puede quedar un comprobante con pedido y sin tarea de cobro.
+      //
       // Los límites los calcula el servidor a partir de `received_at`. NUNCA
       // llegan del navegador: son la política de 24 h, y dejar que el cliente
       // la propusiera sería dejarle ensanchar la ventana a su gusto.
-      const { data, error } = await client.rpc('assign_payment_proof_to_order', {
+      const { data, error } = await client.rpc('assign_payment_proof_to_order_v2', {
         p_proof_id: proofId,
         p_order_id: orderId,
         p_confirmation_from: confirmationFrom.toISOString(),
@@ -424,24 +558,22 @@ export function createSupabaseProofAssignmentPort(
 
       if (error) throw new Error('proof_assign_failed');
 
-      const r = (data ?? {}) as {
-        assigned?: boolean;
-        reason?: string;
-        order_number?: string | null;
-      };
+      const r = (data ?? {}) as { outcome?: string; attempt_id?: string | null };
 
-      if (r.assigned === true) return { assigned: true, orderNumber: r.order_number ?? '' };
-
-      const orderNumber = r.order_number ?? null;
-      switch (r.reason) {
-        case 'repeated':
-          return { assigned: false, reason: 'repeated', orderNumber };
-        case 'not_candidate':
+      switch (r.outcome) {
+        case 'assigned':
+          return { assigned: true, attemptId: r.attempt_id ?? '' };
+        case 'already_settled':
+          return { assigned: false, reason: 'already_settled' };
+        case 'not_a_candidate':
           return { assigned: false, reason: 'not_candidate' };
         case 'not_found':
           return { assigned: false, reason: 'not_found' };
         default:
-          return { assigned: false, reason: 'conflict', orderNumber };
+          // `already_assigned` y cualquier cosa que no reconozcamos. Fail-closed:
+          // se trata como «ya está adjudicado» y la pantalla se recarga, nunca
+          // se reintenta ni se asume que la asignación se aplicó.
+          return { assigned: false, reason: 'already_assigned' };
       }
     },
   };

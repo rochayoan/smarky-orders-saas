@@ -38,9 +38,9 @@ import type {
   PaymentProofContentType,
   PaymentProofMatchMethod,
   PaymentProofReviewStatus,
+  PaymentProofRoutingException,
 } from '@/types/database';
 import { maskPhone } from '@/lib/phone';
-import type { ReviewDecision } from './proof-review';
 
 /**
  * MIME que el panel sabe servir. Es LA MISMA lista cerrada de
@@ -85,11 +85,38 @@ export interface RawProofRow {
   storage_expires_at: string | null;
   review_status: string;
   reviewed_at: string | null;
+  // ── 5D.9J ──
+  //
+  // `attempt_id` decide DÓNDE se pinta el comprobante: dentro de su episodio, o
+  // en la lista de los que no generaron tarea. Es un dato de agrupación, no una
+  // autorización, y por eso sale hacia el navegador igual que `id`.
+  attempt_id: string | null;
+  routing_exception: string | null;
+  /**
+   * El comprobante del que este es copia byte a byte, o `null`.
+   *
+   * Se selecciona pero NO sale: la vista publica un booleano derivado. El UUID
+   * de OTRO comprobante no le dice nada a quien mira la pantalla, y `proofId`
+   * es la única excepción de identificadores internos que esta frontera admite.
+   */
+  duplicate_of_id: string | null;
 }
 
 /** Fila de la bandeja: lo mismo más el teléfono, que se enmascara al mapear. */
 export interface RawUnassignedProofRow extends RawProofRow {
   customer_phone: string | null;
+}
+
+/**
+ * Fila de la BANDEJA DE EXCEPCIONES. Añade el número de pedido cuando se
+ * conoce — y solo entonces.
+ *
+ * `order_number` viene de un JOIN que el data source resuelve aparte; llega
+ * `null` para un `unresolved`, que es justo el caso en que NO hay que inventar
+ * ningún pedido.
+ */
+export interface RawExceptionProofRow extends RawUnassignedProofRow {
+  order_number: string | null;
 }
 
 export interface ProofView {
@@ -108,11 +135,47 @@ export interface ProofView {
   expiresAt: string | null;
   reviewStatus: PaymentProofReviewStatus;
   reviewedAt: string | null;
+  /**
+   * Episodio de pago al que pertenece, o `null`.
+   *
+   * `null` NO significa «huérfano»: significa que este archivo, a propósito, no
+   * abrió ni se unió a ninguna tarea de cobro. El motivo está en
+   * `routingException` y nunca falta cuando esto es `null` y hay pedido.
+   */
+  attemptId: string | null;
+  /** Por qué no hay episodio. `null` en un comprobante adjudicado. */
+  routingException: PaymentProofRoutingException | null;
+  /**
+   * ¿Es el MISMO archivo que ya recibimos antes?
+   *
+   * Se deriva de DOS hechos, y hacen falta los dos. `match_method='duplicate'`
+   * lo escribe el routing nuevo; `duplicate_of_id` lo rellena además el puente
+   * de compatibilidad sobre filas que el código VIEJO insertó — y aquel no
+   * reescribe `match_method`, a propósito: esa columna registra qué concluyó el
+   * routing en su momento, y falsearla sería reescribir la historia.
+   *
+   * Mirar solo el método dejaría sin contar como repetidos justamente los
+   * archivos de la ventana de corte, que es cuando más se van a mirar.
+   */
+  isDuplicate: boolean;
 }
 
 export interface UnassignedProofView extends ProofView {
   /** `*******4203`. El número completo NO sale del servidor. */
   customerPhoneMasked: string;
+}
+
+/**
+ * Lo que ve el mostrador en la bandeja de excepciones.
+ *
+ * `orderNumber` es `null` cuando el routing no supo de qué pedido se trata, y
+ * ese `null` se respeta hasta el final: la pantalla dice «sin pedido
+ * identificado» y NO ofrece ninguno. Enseñar un pedido plausible junto a un
+ * comprobante que no se pudo adjudicar sería sugerir una respuesta que el
+ * sistema no tiene.
+ */
+export interface ExceptionProofView extends UnassignedProofView {
+  orderNumber: string | null;
 }
 
 /**
@@ -185,6 +248,9 @@ export function toProofView(row: RawProofRow, now: number): ProofView {
     expiresAt: availability === 'available' ? row.storage_expires_at : null,
     reviewStatus: row.review_status as PaymentProofReviewStatus,
     reviewedAt: row.reviewed_at,
+    attemptId: row.attempt_id,
+    routingException: row.routing_exception as PaymentProofRoutingException | null,
+    isDuplicate: row.match_method === 'duplicate' || row.duplicate_of_id !== null,
   };
 }
 
@@ -194,6 +260,21 @@ export function toUnassignedProofView(row: RawUnassignedProofRow, now: number): 
     // El encargado necesita algo con lo que cotejar contra un pedido. Cuatro
     // dígitos bastan para eso y no son una exportación de la agenda.
     customerPhoneMasked: maskPhone(row.customer_phone),
+  };
+}
+
+/**
+ * Fila de la bandeja de excepciones.
+ *
+ * `orderNumber` pasa TAL CUAL, `null` incluido. No se rellena con ningún
+ * candidato: un `unresolved` es exactamente el caso en que no se sabe de qué
+ * pedido es, y ofrecer uno «probable» junto a la evidencia empujaría a decidir
+ * con una pista que el sistema se acaba de negar a dar.
+ */
+export function toExceptionProofView(row: RawExceptionProofRow, now: number): ExceptionProofView {
+  return {
+    ...toUnassignedProofView(row, now),
+    orderNumber: row.order_number,
   };
 }
 
@@ -232,6 +313,31 @@ export const PROOF_MATCH_LABEL: Readonly<Record<PaymentProofMatchMethod, string>
   // 0019. Se dice que fue una persona: quien mire este pedido mañana tiene que
   // poder distinguir lo que dedujo el sistema de lo que decidió alguien.
   manual: 'Asignado manualmente',
+  // ── 5D.9J ──
+  //
+  // Los tres primeros describen decisiones DISTINTAS y por eso no comparten
+  // texto con `single_open_qr_order`: quien lea esto dentro de un mes tiene que
+  // poder distinguir «no había alternativa» de «elegimos nosotros» y de «no
+  // elegimos nada, heredó».
+  current_qr_order: 'Vinculado por el QR más reciente',
+  attached: 'Añadido a un pago ya abierto',
+  duplicate: 'Mismo archivo recibido otra vez',
+  unresolved: 'Sin asignar',
+});
+
+/**
+ * Por qué un comprobante NO generó tarea, en lenguaje de persona.
+ *
+ * Cada texto dice lo que pasó Y lo que hay que mirar: quien abre la bandeja de
+ * excepciones necesita decidir, no clasificar.
+ */
+export const PROOF_EXCEPTION_LABEL: Readonly<
+  Record<PaymentProofRoutingException, string>
+> = Object.freeze({
+  signal_conflict: 'El archivo y la respuesta señalan pedidos distintos',
+  expired_target: 'Llegó fuera del plazo de asociación automática',
+  payment_already_accepted: 'Ese pedido ya tiene un pago confirmado',
+  closed_order: 'Ese pedido está cancelado o ya se entregó',
 });
 
 /**
@@ -313,8 +419,12 @@ export const PROOF_RUNTIME_FALLBACK_MESSAGE =
   'No se pudo cargar el comprobante.\nIntenta abrirlo nuevamente.';
 
 /**
- * Estado de revisión. En 5D.6 es SOLO informativo: no hay botones, y confirmar o
- * rechazar sigue siendo 5D.8.
+ * Estado histórico de revisión DEL ARCHIVO.
+ *
+ * Desde 5D.9J es solo informativo y solo mira al pasado: las decisiones nuevas
+ * las toma `payment_attempts`, y esta columna deja de recibir escrituras. Se
+ * sigue mostrando porque los comprobantes anteriores al corte la tienen puesta
+ * y esconderla borraría de la pantalla decisiones que sí se tomaron.
  */
 export const PROOF_REVIEW_LABEL: Readonly<Record<PaymentProofReviewStatus, string>> = Object.freeze({
   pending_review: 'Pendiente de revisión',
@@ -322,46 +432,21 @@ export const PROOF_REVIEW_LABEL: Readonly<Record<PaymentProofReviewStatus, strin
   rejected: 'Comprobante rechazado',
 });
 
-// ── Revisión humana (5D.8) ──────────────────────────────────────────────────
-
-export const PROOF_REVIEW_ACTION_LABEL: Readonly<Record<ReviewDecision, string>> = Object.freeze({
-  accepted: 'Confirmar pago',
-  rejected: 'Rechazar',
-});
-
-/**
- * La decisión NO se puede deshacer —no hay `reviewed_by` ni historial—, así que
- * las DOS piden confirmación. Rechazar tampoco es inocuo: no destruye el
- * archivo, pero sí gasta la única decisión que esa fila va a admitir nunca.
- */
-export const PROOF_REVIEW_CONFIRM_PROMPT: Readonly<Record<ReviewDecision, string>> = Object.freeze({
-  accepted: '¿Confirmar que revisaste el comprobante y el pago es correcto?',
-  rejected: '¿Confirmar que deseas rechazar este comprobante?',
-});
-
-export const PROOF_REVIEW_CONFIRM_LABEL: Readonly<Record<ReviewDecision, string>> = Object.freeze({
-  accepted: 'Sí, confirmar pago',
-  rejected: 'Sí, rechazar',
-});
-
-/**
- * El pago SÍ quedó confirmado; lo que falló fue avisar al cliente. Decirlo
- * completo evita las dos lecturas equivocadas: que no se confirmó, y que el
- * cliente ya está enterado.
- */
-export const PROOF_REVIEW_NOTICE_FAILED_MESSAGE =
-  'Pago confirmado, pero no se pudo enviar el aviso por WhatsApp.\nAvísale tú al cliente.';
-
-export const PROOF_REVIEW_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
-  conflict: 'Otra persona ya revisó este comprobante. Se recargó su estado.',
-  unassigned: 'Este comprobante no está asignado a ningún pedido.',
-  not_found: 'Este comprobante ya no está disponible.',
-  unauthorized: 'Tu sesión expiró. Vuelve a iniciar sesión.',
-  invalid_decision: 'Acción no válida.',
-  error: 'No se pudo registrar la revisión. Intenta de nuevo.',
-});
-
-/** ¿Se puede decidir sobre este comprobante? Solo lo pendiente y asignado. */
-export function isProofReviewable(proof: Pick<ProofView, 'matchMethod' | 'reviewStatus'>): boolean {
-  return proof.reviewStatus === 'pending_review' && proof.matchMethod !== 'ambiguous';
-}
+// ── Revisión humana ─────────────────────────────────────────────────────────
+//
+// LOS BOTONES DE REVISIÓN YA NO VIVEN AQUÍ (5D.9J).
+//
+// Hasta 5D.9H este módulo exportaba `isProofReviewable` y los textos de
+// «Confirmar pago» / «Rechazar», porque la unidad de revisión era el ARCHIVO.
+// Ya no lo es: la decisión se toma sobre el EPISODIO, y con ella se fueron a
+// `attempt-review.ts` los textos, la confirmación y la lista de estados
+// decidibles.
+//
+// No es una mudanza cosmética. Mientras existiera un predicado que dijera «este
+// comprobante se puede confirmar», alguien podía volver a colgarle un botón, y
+// entonces habría dos autoridades sobre el mismo dinero: `payment_proofs.
+// review_status` y `payment_attempts.review_status`. Con una sola en pie, la
+// pregunta no se puede hacer mal.
+//
+// `PROOF_REVIEW_LABEL` sí se queda: el estado histórico de un comprobante se
+// sigue MOSTRANDO. Mostrar no es decidir.

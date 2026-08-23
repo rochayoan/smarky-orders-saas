@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { mergeCandidates, structuralBounds } from './repository';
 import {
   QR_MATCH_FUTURE_SKEW_MS,
-  QR_MATCH_WINDOW_MS,
+  QR_DISCOVERY_WINDOW_MS,
   resolveAssociation,
   type OrderCandidate,
 } from './association';
@@ -27,7 +27,7 @@ describe('structuralBounds — el skew ensancha SOLO el lado futuro', () => {
   it('el límite histórico es receivedAt - 24 h, sin restarle el skew', () => {
     const { lower } = structuralBounds(RECIBIDO);
 
-    expect(lower.getTime()).toBe(RECIBIDO.getTime() - QR_MATCH_WINDOW_MS);
+    expect(lower.getTime()).toBe(RECIBIDO.getTime() - QR_DISCOVERY_WINDOW_MS);
   });
 
   it('el límite futuro es receivedAt + 5 min', () => {
@@ -56,10 +56,15 @@ describe('structuralBounds — el skew ensancha SOLO el lado futuro', () => {
       }).match;
     }
 
-    it('exactamente receivedAt - 24 h: DENTRO, y es el lower bound', () => {
+    it('exactamente receivedAt - 24 h: DENTRO de la consulta, y es el lower bound', () => {
       const { lower } = structuralBounds(RECIBIDO);
 
-      expect(veredicto(lower)).toBe('single_open_qr_order');
+      // 5D.9J: el lower bound es la ventana de DESCUBRIMIENTO. A esa distancia
+      // el pedido ya no adjudica solo —para eso están las 4 h— pero SÍ tiene que
+      // llegar hasta el resolver, porque es lo que le permite decir
+      // `expired_target` en vez de perder el archivo. Que salga `unresolved` y
+      // no `no_match` es exactamente la prueba de que la consulta lo trajo.
+      expect(veredicto(lower)).toBe('unresolved');
     });
 
     it('1 ms antes del lower bound: FUERA', () => {
@@ -105,7 +110,7 @@ describe('mergeCandidates — como mucho uno por orderId', () => {
     );
   });
 
-  it('y esconderlo convertiría un veredicto resuelto en ambiguous', () => {
+  it('y esconderlo cambiaría a qué pedido se imputa el pago', () => {
     // El porqué de que falle en vez de deduplicar en silencio.
     const duplicado = [candidato({ orderId: 'a' }), candidato({ orderId: 'a' })];
 
@@ -116,7 +121,11 @@ describe('mergeCandidates — como mucho uno por orderId', () => {
       orders: duplicado,
     });
 
-    expect(sinDetectar.match).toBe('ambiguous');
+    // Un `orderId` repetido convierte un `single_open_qr_order` —«no había
+    // alternativa»— en un `current_qr_order` —«elegimos entre varios»—. El
+    // pedido resulta ser el mismo por casualidad; lo que se corrompe es el
+    // conteo y, con él, la trazabilidad de por qué se imputó ahí.
+    expect(sinDetectar.match).toBe('current_qr_order');
     expect(sinDetectar.candidateCount).toBe(2);
   });
 

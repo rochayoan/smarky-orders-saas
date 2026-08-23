@@ -39,15 +39,18 @@ function fila(over: Partial<RawProofRow> = {}): RawProofRow {
     storage_expires_at: '2026-09-20T18:00:00.000Z',
     review_status: 'pending_review',
     reviewed_at: null,
+    attempt_id: null,
+    routing_exception: null,
+    duplicate_of_id: null,
     ...over,
   };
 }
 
 describe('5D.6 — la sección vive DENTRO del pedido', () => {
-  it('OrderDetailPanel monta ProofSection entre Totales y Observaciones', () => {
+  it('OrderDetailPanel monta PaymentSection entre Totales y Observaciones', () => {
     const panel = comp('OrderDetailPanel');
     const totales = panel.indexOf('Bloque: Totales');
-    const proof = panel.indexOf('<ProofSection');
+    const proof = panel.indexOf('<PaymentSection');
     const observaciones = panel.indexOf('Bloque: Observaciones');
 
     expect(totales).toBeGreaterThan(-1);
@@ -58,21 +61,26 @@ describe('5D.6 — la sección vive DENTRO del pedido', () => {
   it('no existe ninguna página ni drawer paralelo de comprobantes', () => {
     // El operador sigue trabajando dentro del pedido, con productos y total
     // delante. Un panel aparte partiría la decisión en dos pantallas.
-    const section = comp('ProofSection');
+    const section = comp('PaymentSection');
     expect(section).not.toContain('role="dialog"');
     expect(section).not.toContain('fixed inset-0');
     expect(comp('OrdersDashboard')).not.toContain('ProofDetailPanel');
   });
 
-  it('la sección recibe los comprobantes ya sanitizados del detalle', () => {
-    expect(comp('OrderDetailPanel')).toContain('proofs={detail.paymentProofs}');
+  it('la sección recibe la vista de pago ya sanitizada del detalle', () => {
+    expect(comp('OrderDetailPanel')).toContain('payment={detail.payment}');
   });
 });
 
-describe('5D.6 — sin comprobantes no hay sección', () => {
-  it('ProofSection devuelve null con la lista vacía', () => {
-    const section = comp('ProofSection');
-    expect(section).toMatch(/proofs\.length === 0\) return null/);
+describe('5D.6 — sin nada de pago no hay sección', () => {
+  it('PaymentSection devuelve null sin intentos y sin sueltos', () => {
+    const section = comp('PaymentSection');
+    // Las DOS listas vacías. Con una sola condición, un pedido cuyo único
+    // comprobante quedó en excepción no habría dibujado nada y el caso
+    // habría desaparecido de la única pantalla donde se busca.
+    expect(section).toMatch(
+      /payment\.attempts\.length === 0 && payment\.unattached\.length === 0\) return null/,
+    );
   });
 
   it('el detalle de un pedido sin comprobantes trae un array vacío', async () => {
@@ -108,7 +116,7 @@ describe('5D.6 — sin comprobantes no hay sección', () => {
       [],
     );
 
-    expect(detalle.paymentProofs).toEqual([]);
+    expect(detalle.payment).toEqual({ attempts: [], unattached: [] });
   });
 });
 
@@ -124,7 +132,7 @@ describe('5D.6 — varios comprobantes, del más reciente al más antiguo', () =
   });
 
   it('cada tarjeta se identifica por su handle', () => {
-    expect(comp('ProofSection')).toContain('key={p.proofId}');
+    expect(comp('PaymentSection')).toContain('key={p.proofId}');
   });
 });
 
@@ -167,7 +175,7 @@ describe('5D.6 — cada estado dice lo que le toca', () => {
     const vista = toProofView(fila({ media_mime_type: 'application/pdf' }), AHORA);
 
     expect(proofDisplay(vista)).toEqual({ kind: 'pdf' });
-    expect(comp('ProofSection')).toContain('Abrir comprobante');
+    expect(comp('PaymentSection')).toContain('Abrir comprobante');
   });
 });
 
@@ -175,7 +183,7 @@ describe('5D.6 — la imagen rota tiene salida digna', () => {
   it('el componente maneja onError y no deja el icono roto', () => {
     // Hay una carrera real: la base dice «disponible» al abrir el pedido y el
     // objeto puede desaparecer antes de que el navegador lo pida.
-    const section = comp('ProofSection');
+    const section = comp('PaymentSection');
 
     expect(section).toContain('onError=');
     expect(section).toContain('setRuntimeFailed(true)');
@@ -191,7 +199,7 @@ describe('5D.6 — la imagen rota tiene salida digna', () => {
   });
 
   it('ofrece reintentar, y el reintento cambia la URL', () => {
-    const section = comp('ProofSection');
+    const section = comp('PaymentSection');
 
     expect(section).toContain('Reintentar');
     expect(section).toContain('setAttempt((n) => n + 1)');
@@ -203,7 +211,7 @@ describe('5D.6 — la imagen rota tiene salida digna', () => {
   it('la imagen se pide con <img>, no con next/image', () => {
     // El optimizador de Next pediría la URL desde el servidor, sin la cookie de
     // sesión, y el endpoint respondería 401.
-    const section = comp('ProofSection');
+    const section = comp('PaymentSection');
 
     expect(section).toContain('<img');
     expect(section).not.toContain("from 'next/image'");

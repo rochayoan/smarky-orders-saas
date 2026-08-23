@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 /**
- * Tests de la SERVER ACTION de revisión (5D.8).
+ * Tests de la SERVER ACTION de decisión (5D.8 · por intento desde 5D.9J).
  *
- * Aquí no se prueba la regla —eso vive en `proof-review.test.ts` y se ejercita
+ * Aquí no se prueba la regla —eso vive en `attempt-review.test.ts` y se ejercita
  * con dobles— sino la FRONTERA: qué se comprueba, en qué orden, y qué se toca
  * antes de haberlo comprobado.
  *
@@ -13,9 +13,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
  */
 
 const hasValidSession = vi.fn<() => Promise<boolean>>();
-const casReview = vi.fn<() => Promise<{ customerPhone: string } | null>>();
-const findReviewRow = vi.fn();
-const crearPuerto = vi.fn(() => ({ casReview, findReviewRow }));
+/** La RPC `decide_payment_attempt`, ya traducida a desenlace tipado. */
+const decide = vi.fn();
+const crearPuerto = vi.fn(() => ({ decide }));
 const revalidatePath = vi.fn();
 /** Aviso al cliente (5D.9H). Registra a quién se avisó y cuántas veces. */
 const notify = vi.fn<(phone: string) => Promise<'sent' | 'failed'>>();
@@ -40,7 +40,7 @@ vi.mock('@/lib/dashboard/auth', () => ({
 
 vi.mock('@/lib/dashboard/proofs-data-source', async (original) => ({
   ...(await original<Record<string, unknown>>()),
-  createSupabaseProofReviewPort: () => crearPuerto(),
+  createSupabaseAttemptReviewPort: () => crearPuerto(),
   createSupabaseProofAssignmentPort: () => crearPuertoAsignacion(),
 }));
 
@@ -52,17 +52,21 @@ vi.mock('@/lib/payment-proof/service', () => ({
   createPaymentProofAck: () => ({ sendReceipt: async () => 'sent' }),
 }));
 
-const { reviewPaymentProofAction, assignPaymentProofAction, listProofCandidatesAction } =
+const { reviewPaymentAttemptAction, assignPaymentProofAction, listProofCandidatesAction } =
   await import('./actions');
 
 const PROOF_ID = '11111111-2222-4333-8444-555555555555';
 const ORDER_ID = 'aaaaaaaa-2222-4333-8444-555555555555';
+const ATTEMPT_ID = 'bbbbbbbb-2222-4333-8444-555555555555';
 
 beforeEach(() => {
   vi.clearAllMocks();
   hasValidSession.mockResolvedValue(true);
-  casReview.mockResolvedValue({ customerPhone: TELEFONO });
-  findReviewRow.mockResolvedValue(null);
+  decide.mockResolvedValue({
+    outcome: 'won',
+    customerPhone: TELEFONO,
+    reviewedAt: '2026-08-23T18:00:00.000Z',
+  });
   notify.mockResolvedValue('sent');
   loadCandidates.mockResolvedValue({
     current: {
@@ -70,6 +74,8 @@ beforeEach(() => {
       reviewStatus: 'pending_review',
       orderId: null,
       orderNumber: null,
+      attemptId: null,
+      routingException: null,
     },
     confirmationFrom: new Date('2026-08-21T22:30:00.000Z'),
     confirmationTo: new Date('2026-08-22T22:35:00.000Z'),
@@ -82,51 +88,50 @@ beforeEach(() => {
       },
     ],
   });
-  assign.mockResolvedValue({ assigned: true, orderNumber: 'ORD-000034' });
+  assign.mockResolvedValue({ assigned: true, attemptId: ATTEMPT_ID });
 });
 
 describe('5D.8 — la sesión se comprueba antes que nada', () => {
   it('sin sesión responde unauthorized y NO toca la base', async () => {
     hasValidSession.mockResolvedValue(false);
 
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(r).toEqual({ ok: false, reason: 'unauthorized' });
     expect(crearPuerto).not.toHaveBeenCalled();
-    expect(casReview).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
   });
 
-  it('sin sesión no revalida ni filtra si el comprobante existe', async () => {
+  it('sin sesión no revalida nada', async () => {
     hasValidSession.mockResolvedValue(false);
 
-    await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(revalidatePath).not.toHaveBeenCalled();
-    expect(findReviewRow).not.toHaveBeenCalled();
   });
 });
 
 describe('5D.8 — validación de entrada, sin tocar la base', () => {
   it('una decisión inventada se rechaza antes de mirar el proofId', async () => {
-    const r = await reviewPaymentProofAction(PROOF_ID, 'paid');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'paid');
 
     expect(r).toEqual({ ok: false, reason: 'invalid_decision' });
     expect(crearPuerto).not.toHaveBeenCalled();
   });
 
   it('`pending_review` no es una decisión que se pueda pedir', async () => {
-    const r = await reviewPaymentProofAction(PROOF_ID, 'pending_review');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'pending_review');
 
     expect(r).toEqual({ ok: false, reason: 'invalid_decision' });
-    expect(casReview).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
   });
 
-  it('un proofId con forma inválida no llega a la consulta', async () => {
+  it('un attemptId con forma inválida no llega a la consulta', async () => {
     for (const malo of ['', 'x', `${PROOF_ID}' or '1'='1`, '../../secreto']) {
       vi.clearAllMocks();
       hasValidSession.mockResolvedValue(true);
 
-      const r = await reviewPaymentProofAction(malo, 'accepted');
+      const r = await reviewPaymentAttemptAction(malo, 'accepted');
 
       expect(r, malo).toEqual({ ok: false, reason: 'not_found', current: null });
       expect(crearPuerto, malo).not.toHaveBeenCalled();
@@ -136,7 +141,7 @@ describe('5D.8 — validación de entrada, sin tocar la base', () => {
 
 describe('5D.8 — el desenlace que llega al navegador', () => {
   it('una decisión ganada responde ok y revalida el panel', async () => {
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(r.ok).toBe(true);
     expect(r).toMatchObject({ reviewStatus: 'accepted' });
@@ -144,40 +149,44 @@ describe('5D.8 — el desenlace que llega al navegador', () => {
   });
 
   it('un error de Supabase sale saneado, sin SQL ni stack', async () => {
-    casReview.mockRejectedValue(new Error('duplicate key value violates "payment_proofs_pkey"'));
+    decide.mockRejectedValue(new Error('duplicate key value violates "payment_proofs_pkey"'));
 
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(r).toEqual({ ok: false, reason: 'error' });
     expect(JSON.stringify(r)).not.toMatch(/payment_proofs_pkey|duplicate key/);
   });
 
   it('un fallo NO revalida: no hubo cambio que mostrar', async () => {
-    casReview.mockRejectedValue(new Error('boom'));
+    decide.mockRejectedValue(new Error('boom'));
 
-    await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(revalidatePath).not.toHaveBeenCalled();
   });
 
-  it('un comprobante sin asignar llega al cliente como `unassigned`', async () => {
-    casReview.mockResolvedValue(null);
-    findReviewRow.mockResolvedValue({
-      review_status: 'pending_review',
-      reviewed_at: null,
-      order_id: null,
-      match_method: 'ambiguous',
-    });
+  it('un intento inexistente llega al cliente como `not_found`', async () => {
+    decide.mockResolvedValue({ outcome: 'not_found' });
 
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
-    expect(r).toMatchObject({ ok: false, reason: 'unassigned' });
+    expect(r).toMatchObject({ ok: false, reason: 'not_found' });
+  });
+
+  it('un 23505 del índice vivo llega TIPADO, nunca como error genérico', async () => {
+    // Requisito de 5D.9J §12: una carrera no puede convertirse en un 500 opaco
+    // en la pantalla de quien está decidiendo un pago.
+    decide.mockResolvedValue({ outcome: 'already_settled' });
+
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
+
+    expect(r).toEqual({ ok: false, reason: 'already_settled', current: null });
   });
 });
 
 describe('5D.9H — el aviso al cliente desde la acción', () => {
   it('A. una confirmación ganada avisa una vez y lo reporta', async () => {
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(r).toMatchObject({ ok: true, reviewStatus: 'accepted', notification: 'sent' });
     expect(notify).toHaveBeenCalledTimes(1);
@@ -185,7 +194,7 @@ describe('5D.9H — el aviso al cliente desde la acción', () => {
   });
 
   it('C. un rechazo no avisa a nadie', async () => {
-    const r = await reviewPaymentProofAction(PROOF_ID, 'rejected');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'rejected');
 
     expect(r.ok).toBe(true);
     expect(notify).not.toHaveBeenCalled();
@@ -194,9 +203,9 @@ describe('5D.9H — el aviso al cliente desde la acción', () => {
   it('F. sin sesión no se toca la base NI se avisa', async () => {
     hasValidSession.mockResolvedValue(false);
 
-    await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
-    expect(casReview).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -205,29 +214,27 @@ describe('5D.9H — el aviso al cliente desde la acción', () => {
     // cliente no se enteró». Son dos cosas muy distintas en el mostrador.
     notify.mockResolvedValue('failed');
 
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(r).toMatchObject({ ok: true, reviewStatus: 'accepted', notification: 'failed' });
   });
 
   it('el teléfono NUNCA vuelve al navegador', async () => {
     // Entra por el puerto y muere ahí: `ReviewOutcome` no lo transporta.
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     expect(JSON.stringify(r)).not.toContain(TELEFONO);
     expect(Object.keys(r)).not.toContain('customerPhone');
   });
 
   it('un CAS perdido no avisa aunque la decisión pedida fuera accepted', async () => {
-    casReview.mockResolvedValue(null);
-    findReviewRow.mockResolvedValue({
-      review_status: 'accepted',
-      reviewed_at: '2026-08-01T10:00:00.000Z',
-      order_id: 'ord-1',
-      match_method: 'reply_to_qr',
+    decide.mockResolvedValue({
+      outcome: 'repeated',
+      reviewStatus: 'accepted',
+      reviewedAt: '2026-08-01T10:00:00.000Z',
     });
 
-    const r = await reviewPaymentProofAction(PROOF_ID, 'accepted');
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
 
     // Idempotente para el panel, mudo para WhatsApp.
     expect(r).toMatchObject({ ok: true, reviewStatus: 'accepted' });
@@ -238,7 +245,7 @@ describe('5D.9H — el aviso al cliente desde la acción', () => {
     const { readFileSync } = await import('node:fs');
     const { fileURLToPath } = await import('node:url');
     const src = readFileSync(fileURLToPath(new URL('./actions.ts', import.meta.url)), 'utf8');
-    const bloque = src.slice(src.indexOf('export async function reviewPaymentProofAction'));
+    const bloque = src.slice(src.indexOf('export async function reviewPaymentAttemptAction'));
 
     expect(bloque).not.toContain('updateStatus');
     expect(bloque).not.toContain('preparing');
@@ -250,6 +257,7 @@ describe('5D.9I — la acción de asignación manual', () => {
   it('asigna y devuelve el número de pedido', async () => {
     const r = await assignPaymentProofAction(PROOF_ID, ORDER_ID);
 
+    // El número sale del candidato elegido, no de la RPC: `_v2` habla en UUIDs.
     expect(r).toEqual({ ok: true, orderNumber: 'ORD-000034', repeated: false });
     expect(assign).toHaveBeenCalledTimes(1);
   });

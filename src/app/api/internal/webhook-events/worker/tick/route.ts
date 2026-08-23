@@ -10,7 +10,11 @@ import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
 import { createAgentChannel } from '@/lib/agent/service';
 import { quoteDynamicDeliveryForOrder } from '@/lib/delivery/quote-service';
-import { createPaymentProofAck, createPaymentProofIntake } from '@/lib/payment-proof/service';
+import {
+  createPaymentProofAck,
+  createPaymentProofIntake,
+  createPaymentProofLateNotice,
+} from '@/lib/payment-proof/service';
 import { createSupabaseDueSelector, createSupabaseWebhookStore } from '@/lib/webhook/store';
 import { handleInboxTick } from '@/lib/webhook/inbox-worker';
 
@@ -78,6 +82,9 @@ export async function POST(request: Request): Promise<Response> {
         // y ni se sube un segundo objeto ni se saluda dos veces.
         paymentProof: createPaymentProofIntake(),
         paymentProofAck: createPaymentProofAck(),
+      // Fase 6D.2F.5D.9J: aviso de pago fuera de plazo. SUSTITUYE al acuse
+      // cuando la RPC decide que a este archivo le toca avisar.
+      paymentProofLateNotice: createPaymentProofLateNotice(),
       },
     };
   } catch {

@@ -515,6 +515,9 @@ describe('proofs-handler · bandeja de sin asignar', () => {
     expiresAt: MANANA,
     reviewStatus: 'pending_review',
     reviewedAt: null,
+    attemptId: null,
+    routingException: null,
+    isDuplicate: false,
     customerPhoneMasked: '*******4203',
   };
 

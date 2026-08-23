@@ -1,19 +1,33 @@
 import { describe, it, expect } from 'vitest';
 import {
   CLOSED_ORDER_STATUSES,
+  QR_AUTO_MATCH_WINDOW_MS,
+  QR_DISCOVERY_WINDOW_MS,
   QR_MATCH_FUTURE_SKEW_MS,
-  QR_MATCH_WINDOW_MS,
   resolveAssociation,
   structuralCandidates,
   type AssociationInput,
   type OrderCandidate,
+  type PriorSameFile,
 } from './association';
 import { ORDER_STATUSES } from '@/types/database';
+
+/**
+ * ROUTING DE COMPROBANTES — la tabla de decisión de 5D.9J.
+ *
+ * Cada `it` de la primera sección es una fila de la tabla congelada. Están
+ * escritos como escenarios y no como pruebas de función porque lo que hay que
+ * poder auditar dentro de seis meses no es «qué devuelve este método», sino
+ * «qué pasa cuando un cliente hace esto».
+ */
 
 const TELEFONO = '59171234567';
 const OTRO_TELEFONO = '59179999999';
 const AHORA = new Date('2026-08-21T18:00:00.000Z');
 const WAMID_QR = 'wamid.QR_DEL_PEDIDO_A';
+const WAMID_QR_B = 'wamid.QR_DEL_PEDIDO_B';
+
+const HORA = 60 * 60 * 1000;
 
 function pedido(over: Partial<OrderCandidate> = {}): OrderCandidate {
   return {
@@ -22,8 +36,8 @@ function pedido(over: Partial<OrderCandidate> = {}): OrderCandidate {
     paymentMethod: 'qr',
     status: 'confirmed',
     confirmationExternalMessageId: WAMID_QR,
-    // Una hora antes: dentro de la ventana, sin rozar ningún borde.
-    confirmationSentAt: new Date(AHORA.getTime() - 60 * 60 * 1000),
+    // Una hora antes: dentro de la ventana AUTOMÁTICA, sin rozar ningún borde.
+    confirmationSentAt: new Date(AHORA.getTime() - HORA),
     hasAcceptedProof: false,
     ...over,
   };
@@ -39,554 +53,527 @@ function entrada(over: Partial<AssociationInput> = {}): AssociationInput {
   };
 }
 
-describe('NIVEL 1 — respuesta exacta al QR', () => {
-  it('asocia por igualdad exacta de WAMID', () => {
-    const res = resolveAssociation(entrada({ contextMessageId: WAMID_QR }));
+/** Un pedido cuyo QR se envió hace `horas`. */
+function pedidoDeHace(horas: number, over: Partial<OrderCandidate> = {}): OrderCandidate {
+  return pedido({ confirmationSentAt: new Date(AHORA.getTime() - horas * HORA), ...over });
+}
 
-    expect(res).toEqual({ match: 'reply_to_qr', orderId: 'order-a', candidateCount: 1 });
-  });
+function original(over: Partial<PriorSameFile> = {}): PriorSameFile {
+  return {
+    proofId: 'proof-original',
+    orderId: 'order-a',
+    attemptId: 'attempt-1',
+    receivedAt: new Date(AHORA.getTime() - 5 * 60 * 1000),
+    ...over,
+  };
+}
 
-  it('exige además el mismo teléfono y payment_method=qr', () => {
-    expect(
-      resolveAssociation(
-        entrada({
-          contextMessageId: WAMID_QR,
-          orders: [pedido({ customerPhone: OTRO_TELEFONO })],
-        }),
-      ).match,
-    ).toBe('no_match');
+// ═══════════════════════════════════════════════════════════════════════════
+// LA TABLA CONGELADA
+// ═══════════════════════════════════════════════════════════════════════════
 
-    expect(
-      resolveAssociation(
-        entrada({ contextMessageId: WAMID_QR, orders: [pedido({ paymentMethod: 'cash' })] }),
-      ).match,
-    ).toBe('no_match');
-  });
-
-  it('la igualdad es EXACTA: parecerse no cuenta', () => {
-    const casi = [
-      `${WAMID_QR}X`,
-      WAMID_QR.slice(0, -1),
-      WAMID_QR.toUpperCase(),
-      ` ${WAMID_QR}`,
-    ];
-
-    for (const contextMessageId of casi) {
-      expect(resolveAssociation(entrada({ contextMessageId })).match).not.toBe('reply_to_qr');
-    }
-  });
-
-  describe('un reply exacto NO caduca ni se filtra', () => {
-    // Los cuatro casos que un filtro descartaría son justo los que hay que ver:
-    // son problemas reales de dinero.
-
-    it('pago tardío: tres días después del QR', () => {
-      const res = resolveAssociation(
-        entrada({
-          contextMessageId: WAMID_QR,
-          orders: [
-            pedido({
-              confirmationSentAt: new Date(AHORA.getTime() - 3 * 24 * 60 * 60 * 1000),
-            }),
-          ],
-        }),
-      );
-
-      expect(res).toEqual({ match: 'reply_to_qr', orderId: 'order-a', candidateCount: 1 });
-    });
-
-    it('pedido ya entregado', () => {
-      expect(
-        resolveAssociation(
-          entrada({ contextMessageId: WAMID_QR, orders: [pedido({ status: 'delivered' })] }),
-        ).match,
-      ).toBe('reply_to_qr');
-    });
-
-    it('pedido cancelado — probablemente hay que devolverle el dinero', () => {
-      expect(
-        resolveAssociation(
-          entrada({ contextMessageId: WAMID_QR, orders: [pedido({ status: 'cancelled' })] }),
-        ).match,
-      ).toBe('reply_to_qr');
-    });
-
-    it('ya existe otro comprobante aceptado — pago duplicado', () => {
-      expect(
-        resolveAssociation(
-          entrada({ contextMessageId: WAMID_QR, orders: [pedido({ hasAcceptedProof: true })] }),
-        ).match,
-      ).toBe('reply_to_qr');
-    });
-
-    it('un sent_at MUY futuro tampoco lo invalida: la ventana no es del nivel 1', () => {
-      // El mismo dato que en el nivel 2 descartaría el pedido por corrupto aquí
-      // no cambia nada: la afirmación del cliente no depende de ningún reloj.
-      expect(
-        resolveAssociation(
-          entrada({
-            contextMessageId: WAMID_QR,
-            orders: [
-              pedido({
-                confirmationSentAt: new Date(AHORA.getTime() + 365 * 24 * 60 * 60 * 1000),
-              }),
-            ],
-          }),
-        ).match,
-      ).toBe('reply_to_qr');
-    });
-
-    it('los cuatro problemas a la vez siguen asociando', () => {
-      expect(
-        resolveAssociation(
-          entrada({
-            contextMessageId: WAMID_QR,
-            orders: [
-              pedido({
-                status: 'cancelled',
-                hasAcceptedProof: true,
-                confirmationSentAt: new Date(AHORA.getTime() - 30 * 24 * 60 * 60 * 1000),
-              }),
-            ],
-          }),
-        ).match,
-      ).toBe('reply_to_qr');
-    });
-  });
-
-  it('un context que no corresponde a ningún QR cae al nivel estructural', () => {
-    // Responder a la foto del menú no dice nada sobre qué se está pagando.
-    const res = resolveAssociation(entrada({ contextMessageId: 'wamid.OTRA_COSA' }));
-
-    expect(res).toEqual({
-      match: 'single_open_qr_order',
-      orderId: 'order-a',
-      candidateCount: 1,
-    });
-  });
-
-  it('un context que no corresponde y sin candidatos: no_match, sin inventar', () => {
-    const res = resolveAssociation(
-      entrada({ contextMessageId: 'wamid.OTRA_COSA', orders: [pedido({ status: 'cancelled' })] }),
-    );
-
-    expect(res).toEqual({ match: 'no_match', orderId: null, candidateCount: 0 });
-  });
-
-  it('dos pedidos con el MISMO wamid de QR: no elige, baja a estructural', () => {
-    // No debería poder ocurrir. Si ocurriera sería una contradicción de datos, y
-    // elegir uno sería inventarse cuál.
+describe('5D.9J — tabla de routing', () => {
+  it('A · pedido pagado + MISMO archivo → duplicate, hereda el episodio', () => {
     const res = resolveAssociation(
       entrada({
-        contextMessageId: WAMID_QR,
-        orders: [pedido({ orderId: 'a' }), pedido({ orderId: 'b' })],
+        orders: [pedido({ hasAcceptedProof: true })],
+        priorSameFile: [original()],
       }),
     );
 
-    expect(res.match).toBe('ambiguous');
+    expect(res.match).toBe('duplicate');
+    expect(res.orderId).toBe('order-a');
+    expect(res.duplicateOfProofId).toBe('proof-original');
+    expect(res.routingException).toBeNull();
+  });
+
+  it('B · pedido pagado + archivo DISTINTO + reply exacto → conserva identidad, sin episodio', () => {
+    const res = resolveAssociation(
+      entrada({
+        contextMessageId: WAMID_QR,
+        orders: [pedido({ hasAcceptedProof: true })],
+      }),
+    );
+
+    expect(res.match).toBe('reply_to_qr');
+    // La identidad NO se tira: el cliente la afirmó y es la señal más fuerte.
+    expect(res.orderId).toBe('order-a');
+    expect(res.routingException).toBe('payment_already_accepted');
+  });
+
+  it('C · pedido pagado + archivo DISTINTO + SIN reply → excepción, nunca no_match silencioso', () => {
+    const res = resolveAssociation(entrada({ orders: [pedido({ hasAcceptedProof: true })] }));
+
+    expect(res.match).toBe('unresolved');
+    expect(res.routingException).toBe('payment_already_accepted');
+    // Sin reply no hay identidad que conservar: adjudicar aquí sería inventar.
     expect(res.orderId).toBeNull();
-    expect(res.candidateCount).toBe(2);
+  });
+
+  it('D · pedido pagado + QR NUEVO de otro pedido → el nuevo es el destino', () => {
+    const res = resolveAssociation(
+      entrada({
+        orders: [
+          pedido({ hasAcceptedProof: true }),
+          pedido({
+            orderId: 'order-b',
+            confirmationExternalMessageId: WAMID_QR_B,
+            confirmationSentAt: new Date(AHORA.getTime() - 10 * 60 * 1000),
+          }),
+        ],
+      }),
+    );
+
+    expect(res.match).toBe('single_open_qr_order');
+    expect(res.orderId).toBe('order-b');
+  });
+
+  it('E · rechazado previo + archivo nuevo DENTRO de plazo → intento normal', () => {
+    // Los intentos rechazados no viajan en `OrderCandidate`: no cierran el
+    // pedido y por tanto no cambian nada del veredicto. Lo que se comprueba es
+    // justamente eso — un pedido con rechazos se ve igual que uno sin ellos.
+    const res = resolveAssociation(entrada({ contextMessageId: WAMID_QR }));
+
+    expect(res.match).toBe('reply_to_qr');
+    expect(res.openedAs).toBe('normal');
+  });
+
+  it('F · rechazado previo + reply exacto FUERA de plazo → intento late', () => {
+    const res = resolveAssociation(
+      entrada({ contextMessageId: WAMID_QR, orders: [pedidoDeHace(5)] }),
+    );
+
+    expect(res.match).toBe('reply_to_qr');
+    expect(res.orderId).toBe('order-a');
+    // Rechazar no reenvía el QR ni reinicia su reloj.
+    expect(res.openedAs).toBe('late');
+  });
+
+  it('G · reply a pedido pagado persiste con candidate_count estructural 0', () => {
+    const res = resolveAssociation(
+      entrada({
+        contextMessageId: WAMID_QR,
+        // Pagado Y fuera de la ventana automática: cero candidatos estructurales.
+        orders: [pedidoDeHace(10, { hasAcceptedProof: true })],
+      }),
+    );
+
+    expect(res.match).toBe('reply_to_qr');
+    expect(res.orderId).toBe('order-a');
+    expect(res.routingException).toBe('payment_already_accepted');
+    // El 1 es LITERAL, no un conteo: significa «una respuesta exacta casó».
+    // 0021 no le pone condición numérica justamente por esto.
+    expect(res.candidateCount).toBe(1);
   });
 });
 
-describe('NIVEL 2 — candidatos estructurales', () => {
-  it('un solo pedido compatible', () => {
-    expect(resolveAssociation(entrada())).toEqual({
-      match: 'single_open_qr_order',
-      orderId: 'order-a',
-      candidateCount: 1,
+// ═══════════════════════════════════════════════════════════════════════════
+// LAS DOS VENTANAS
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('5D.9J — descubrimiento 24 h vs auto-match 4 h', () => {
+  it('las dos ventanas son las aprobadas y no se confunden', () => {
+    expect(QR_AUTO_MATCH_WINDOW_MS).toBe(4 * HORA);
+    expect(QR_DISCOVERY_WINDOW_MS).toBe(24 * HORA);
+    expect(QR_AUTO_MATCH_WINDOW_MS).toBeLessThan(QR_DISCOVERY_WINDOW_MS);
+  });
+
+  it('dentro de 4 h asocia sola', () => {
+    expect(resolveAssociation(entrada({ orders: [pedidoDeHace(3)] })).match).toBe(
+      'single_open_qr_order',
+    );
+  });
+
+  it('el borde exacto de 4 h todavía asocia', () => {
+    const justo = pedido({
+      confirmationSentAt: new Date(AHORA.getTime() - QR_AUTO_MATCH_WINDOW_MS),
     });
+    expect(resolveAssociation(entrada({ orders: [justo] })).match).toBe('single_open_qr_order');
   });
 
-  it('descarta pago en efectivo', () => {
-    expect(
-      resolveAssociation(entrada({ orders: [pedido({ paymentMethod: 'cash' })] })).match,
-    ).toBe('no_match');
+  it('un milisegundo después de 4 h ya NO asocia sola: expired_target', () => {
+    const pasado = pedido({
+      confirmationSentAt: new Date(AHORA.getTime() - QR_AUTO_MATCH_WINDOW_MS - 1),
+    });
+    const res = resolveAssociation(entrada({ orders: [pasado] }));
+
+    expect(res.match).toBe('unresolved');
+    expect(res.routingException).toBe('expired_target');
   });
 
-  it('descarta otro teléfono', () => {
+  it('entre 4 h y 24 h: se descubre, se conserva, NO se adjudica', () => {
+    for (const horas of [5, 12, 23]) {
+      const res = resolveAssociation(entrada({ orders: [pedidoDeHace(horas)] }));
+      expect(res.match, `${horas} h`).toBe('unresolved');
+      expect(res.routingException, `${horas} h`).toBe('expired_target');
+    }
+  });
+
+  it('el borde exacto de 24 h sigue descubriéndose', () => {
+    const justo = pedido({
+      confirmationSentAt: new Date(AHORA.getTime() - QR_DISCOVERY_WINDOW_MS),
+    });
+    expect(resolveAssociation(entrada({ orders: [justo] })).routingException).toBe(
+      'expired_target',
+    );
+  });
+
+  it('más allá de 24 h no se descubre nada: no_match de verdad', () => {
+    const viejo = pedido({
+      confirmationSentAt: new Date(AHORA.getTime() - QR_DISCOVERY_WINDOW_MS - 1),
+    });
+    const res = resolveAssociation(entrada({ orders: [viejo] }));
+
+    expect(res.match).toBe('no_match');
+    expect(res.routingException).toBeNull();
+  });
+
+  it('más allá de 24 h el reply exacto SIGUE asociando: el nivel 1 no caduca', () => {
+    const antiquisimo = pedido({
+      confirmationSentAt: new Date(AHORA.getTime() - 30 * 24 * HORA),
+    });
+    const res = resolveAssociation(
+      entrada({ contextMessageId: WAMID_QR, orders: [antiquisimo] }),
+    );
+
+    expect(res.match).toBe('reply_to_qr');
+    expect(res.openedAs).toBe('late');
+  });
+
+  it('el desfase de relojes se tolera acotado, igual que antes', () => {
+    const futuro = (ms: number) =>
+      entrada({ orders: [pedido({ confirmationSentAt: new Date(AHORA.getTime() + ms) })] });
+
+    expect(resolveAssociation(futuro(QR_MATCH_FUTURE_SKEW_MS)).match).toBe(
+      'single_open_qr_order',
+    );
+    // Más allá del skew ya no es desfase: es un dato corrupto, y no se descubre.
+    expect(resolveAssociation(futuro(QR_MATCH_FUTURE_SKEW_MS + 1)).match).toBe('no_match');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DUPLICADOS Y CONFLICTO DE SEÑALES
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('5D.9J — nivel 0: el mismo archivo otra vez', () => {
+  it('hereda el episodio del original y no consume otro pedido', () => {
+    const res = resolveAssociation(
+      entrada({
+        orders: [pedido({ orderId: 'order-b', confirmationExternalMessageId: WAMID_QR_B })],
+        priorSameFile: [original()],
+      }),
+    );
+
+    // Sin el nivel 0, el nivel 2 lo habría adjudicado a `order-b`: el mismo
+    // comprobante pagando dos pedidos.
+    expect(res.match).toBe('duplicate');
+    expect(res.orderId).toBe('order-a');
+  });
+
+  it('un original SIN episodio no puede prestar lo que no tiene', () => {
+    const res = resolveAssociation(
+      entrada({ priorSameFile: [original({ attemptId: null })] }),
+    );
+
+    expect(res.match).toBe('single_open_qr_order');
+    expect(res.duplicateOfProofId).toBeNull();
+  });
+
+  it('el sha dice un pedido y el reply dice otro → signal_conflict, sin adjudicar', () => {
+    const res = resolveAssociation(
+      entrada({
+        contextMessageId: WAMID_QR_B,
+        orders: [
+          pedido(),
+          pedido({ orderId: 'order-b', confirmationExternalMessageId: WAMID_QR_B }),
+        ],
+        priorSameFile: [original({ orderId: 'order-a' })],
+      }),
+    );
+
+    expect(res.match).toBe('unresolved');
+    expect(res.routingException).toBe('signal_conflict');
+    expect(res.orderId).toBeNull();
+  });
+
+  it('sha y reply de acuerdo → duplicate, sin conflicto', () => {
+    const res = resolveAssociation(
+      entrada({ contextMessageId: WAMID_QR, priorSameFile: [original({ orderId: 'order-a' })] }),
+    );
+
+    expect(res.match).toBe('duplicate');
+    expect(res.orderId).toBe('order-a');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MOTIVOS DE EXCEPCIÓN
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('5D.9J — por qué no se adjudicó', () => {
+  it('pedido cerrado dentro de plazo → closed_order', () => {
+    for (const status of CLOSED_ORDER_STATUSES) {
+      const res = resolveAssociation(entrada({ orders: [pedido({ status })] }));
+      expect(res.match, status).toBe('unresolved');
+      expect(res.routingException, status).toBe('closed_order');
+    }
+  });
+
+  it('la pregunta es «¿había algo que todavía se pudiera pagar?»', () => {
+    // ORD-A pagado hace 20 h, ORD-B abierto hace 6 h. El cliente casi seguro
+    // pagaba B: decir «ya está pagado» sería hablar del pedido equivocado.
+    const res = resolveAssociation(
+      entrada({
+        orders: [
+          pedidoDeHace(20, { hasAcceptedProof: true }),
+          pedidoDeHace(6, { orderId: 'order-b', confirmationExternalMessageId: WAMID_QR_B }),
+        ],
+      }),
+    );
+
+    expect(res.routingException).toBe('expired_target');
+  });
+
+  it('un pedido pagado Y tardío no cuenta como «solo tarde»', () => {
+    const res = resolveAssociation(
+      entrada({ orders: [pedidoDeHace(20, { hasAcceptedProof: true })] }),
+    );
+    expect(res.routingException).toBe('payment_already_accepted');
+  });
+
+  it('nada nuestro en 24 h → no se captura: no se capturan comprobantes globalmente', () => {
+    expect(resolveAssociation(entrada({ orders: [] })).match).toBe('no_match');
     expect(
       resolveAssociation(entrada({ orders: [pedido({ customerPhone: OTRO_TELEFONO })] })).match,
     ).toBe('no_match');
-  });
-
-  it('descarta si la confirmación nunca se envió', () => {
-    // Sin `sent_at` no hubo QR que el cliente pudiera pagar.
+    expect(
+      resolveAssociation(entrada({ orders: [pedido({ paymentMethod: 'cash' })] })).match,
+    ).toBe('no_match');
     expect(
       resolveAssociation(entrada({ orders: [pedido({ confirmationSentAt: null })] })).match,
     ).toBe('no_match');
   });
 
-  it('descarta si ya tiene un comprobante aceptado', () => {
-    expect(
-      resolveAssociation(entrada({ orders: [pedido({ hasAcceptedProof: true })] })).match,
-    ).toBe('no_match');
-  });
+  it('un `unresolved` NUNCA sale sin motivo', () => {
+    const casos: AssociationInput[] = [
+      entrada({ orders: [pedido({ hasAcceptedProof: true })] }),
+      entrada({ orders: [pedido({ status: 'cancelled' })] }),
+      entrada({ orders: [pedidoDeHace(10)] }),
+    ];
 
-  describe('estados cerrados', () => {
-    for (const status of CLOSED_ORDER_STATUSES) {
-      it(`descarta ${status}`, () => {
-        expect(resolveAssociation(entrada({ orders: [pedido({ status })] })).match).toBe(
-          'no_match',
-        );
-      });
+    for (const caso of casos) {
+      const res = resolveAssociation(caso);
+      expect(res.match).toBe('unresolved');
+      expect(res.routingException).not.toBeNull();
     }
-
-    it('acepta todos los demás estados', () => {
-      const abiertos = ORDER_STATUSES.filter((s) => !CLOSED_ORDER_STATUSES.includes(s));
-
-      for (const status of abiertos) {
-        expect(resolveAssociation(entrada({ orders: [pedido({ status })] })).match).toBe(
-          'single_open_qr_order',
-        );
-      }
-    });
-  });
-
-  describe('ventana de 24 horas', () => {
-    function conEdad(ms: number) {
-      return entrada({
-        orders: [pedido({ confirmationSentAt: new Date(AHORA.getTime() - ms) })],
-      });
-    }
-
-    it('justo en el borde de 24 h: DENTRO (inclusivo)', () => {
-      expect(resolveAssociation(conEdad(QR_MATCH_WINDOW_MS)).match).toBe('single_open_qr_order');
-    });
-
-    it('un milisegundo más allá: FUERA', () => {
-      expect(resolveAssociation(conEdad(QR_MATCH_WINDOW_MS + 1)).match).toBe('no_match');
-    });
-
-    it('un milisegundo antes del borde: dentro', () => {
-      expect(resolveAssociation(conEdad(QR_MATCH_WINDOW_MS - 1)).match).toBe(
-        'single_open_qr_order',
-      );
-    });
-
-    it('recién enviado: dentro', () => {
-      expect(resolveAssociation(conEdad(0)).match).toBe('single_open_qr_order');
-    });
-
-    it('la ventana son exactamente 24 horas', () => {
-      expect(QR_MATCH_WINDOW_MS).toBe(86_400_000);
-    });
-  });
-
-  describe('tolerancia al desfase de relojes — ACOTADA', () => {
-    function conEdad(ms: number) {
-      return entrada({
-        orders: [pedido({ confirmationSentAt: new Date(AHORA.getTime() - ms) })],
-      });
-    }
-
-    it('desfase de unos segundos: dentro', () => {
-      // `sent_at` lo pone Postgres; `receivedAt` nace en el proveedor. Son dos
-      // relojes distintos, y un candidato de más va a revisión humana mientras
-      // que uno de menos hace que el archivo no se capture.
-      expect(resolveAssociation(conEdad(-5_000)).match).toBe('single_open_qr_order');
-    });
-
-    it('exactamente el tope de desfase: DENTRO (inclusivo)', () => {
-      expect(resolveAssociation(conEdad(-QR_MATCH_FUTURE_SKEW_MS)).match).toBe(
-        'single_open_qr_order',
-      );
-    });
-
-    it('un milisegundo más allá del tope: FUERA', () => {
-      expect(resolveAssociation(conEdad(-QR_MATCH_FUTURE_SKEW_MS - 1)).match).toBe('no_match');
-    });
-
-    it('una hora en el futuro: FUERA — eso ya no es un reloj mal puesto', () => {
-      expect(resolveAssociation(conEdad(-60 * 60 * 1000)).match).toBe('no_match');
-    });
-
-    it('un año en el futuro: FUERA', () => {
-      expect(resolveAssociation(conEdad(-365 * 24 * 60 * 60 * 1000)).match).toBe('no_match');
-    });
-
-    it('el tope son cinco minutos', () => {
-      expect(QR_MATCH_FUTURE_SKEW_MS).toBe(300_000);
-    });
-
-    it('la tolerancia futura es MUCHO menor que la ventana', () => {
-      // Si se acercaran, el desfase dejaría de ser una corrección y pasaría a
-      // ensanchar la ventana por el otro lado.
-      expect(QR_MATCH_FUTURE_SKEW_MS).toBeLessThan(QR_MATCH_WINDOW_MS / 100);
-    });
   });
 });
 
-describe('AMBIGUO — nunca se elige', () => {
-  it('dos candidatos: ambiguous con el conteo real y sin order_id', () => {
-    const res = resolveAssociation(
-      entrada({
-        orders: [
-          pedido({ orderId: 'a', confirmationExternalMessageId: 'wamid.A' }),
-          pedido({ orderId: 'b', confirmationExternalMessageId: 'wamid.B' }),
-        ],
-      }),
-    );
+// ═══════════════════════════════════════════════════════════════════════════
+// VARIOS CANDIDATOS
+// ═══════════════════════════════════════════════════════════════════════════
 
-    expect(res).toEqual({ match: 'ambiguous', orderId: null, candidateCount: 2 });
+describe('5D.9J — varios QR abiertos dentro de la ventana automática', () => {
+  const a = pedidoDeHace(3, { orderId: 'order-a' });
+  const b = pedidoDeHace(1, {
+    orderId: 'order-b',
+    confirmationExternalMessageId: WAMID_QR_B,
   });
 
-  it('NO elige el más reciente', () => {
-    const res = resolveAssociation(
-      entrada({
-        orders: [
-          pedido({ orderId: 'viejo', confirmationSentAt: new Date(AHORA.getTime() - 60_000) }),
-          pedido({ orderId: 'nuevo', confirmationSentAt: new Date(AHORA.getTime() - 1_000) }),
-        ],
-      }),
-    );
+  it('gana la confirmación MÁS RECIENTE, no la creación del pedido', () => {
+    const res = resolveAssociation(entrada({ orders: [a, b] }));
 
-    expect(res.orderId).toBeNull();
-    expect(res.match).toBe('ambiguous');
+    expect(res.match).toBe('current_qr_order');
+    expect(res.orderId).toBe('order-b');
+    expect(res.candidateCount).toBe(2);
   });
 
   it('el orden de entrada no cambia el veredicto', () => {
-    const a = pedido({ orderId: 'a' });
-    const b = pedido({ orderId: 'b' });
-
-    const directo = resolveAssociation(entrada({ orders: [a, b] }));
-    const inverso = resolveAssociation(entrada({ orders: [b, a] }));
-
-    expect(directo).toEqual(inverso);
-  });
-
-  it('cuenta solo los CANDIDATOS, no todos los pedidos del teléfono', () => {
-    const res = resolveAssociation(
-      entrada({
-        orders: [
-          pedido({ orderId: 'a' }),
-          pedido({ orderId: 'b' }),
-          pedido({ orderId: 'cancelado', status: 'cancelled' }),
-          pedido({ orderId: 'efectivo', paymentMethod: 'cash' }),
-          pedido({ orderId: 'viejo', confirmationSentAt: new Date(0) }),
-        ],
-      }),
+    expect(resolveAssociation(entrada({ orders: [a, b] }))).toEqual(
+      resolveAssociation(entrada({ orders: [b, a] })),
     );
-
-    expect(res).toEqual({ match: 'ambiguous', orderId: null, candidateCount: 2 });
   });
 
-  it('tres candidatos cuentan tres', () => {
-    const res = resolveAssociation(
-      entrada({
-        orders: [pedido({ orderId: 'a' }), pedido({ orderId: 'b' }), pedido({ orderId: 'c' })],
-      }),
-    );
-
-    expect(res.candidateCount).toBe(3);
-  });
-});
-
-describe('G · sin instante del proveedor', () => {
-  // Sin reloj de evento el nivel 2 no se puede evaluar — ES una ventana
-  // temporal. Y NO se cae a `Date.now()`: eso haría que la misma reentrega
-  // diera resultados distintos según la hora.
-
-  it('el reply exacto sigue funcionando: no depende de ningún reloj', () => {
-    const res = resolveAssociation(
-      entrada({ receivedAt: null, contextMessageId: WAMID_QR }),
-    );
-
-    expect(res).toEqual({ match: 'reply_to_qr', orderId: 'order-a', candidateCount: 1 });
-  });
-
-  it('sin reply exacto: no_match, sin evaluar candidatos estructurales', () => {
-    const res = resolveAssociation(entrada({ receivedAt: null }));
-
-    expect(res).toEqual({ match: 'no_match', orderId: null, candidateCount: 0 });
-  });
-
-  it('ni siquiera con varios candidatos perfectos baja al nivel 2', () => {
-    const res = resolveAssociation(
-      entrada({
-        receivedAt: null,
-        orders: [pedido({ orderId: 'a' }), pedido({ orderId: 'b' })],
-      }),
-    );
-
-    expect(res.match).toBe('no_match');
-  });
-});
-
-describe('NO MATCH', () => {
-  it('sin pedidos', () => {
-    expect(resolveAssociation(entrada({ orders: [] }))).toEqual({
-      match: 'no_match',
-      orderId: null,
-      candidateCount: 0,
+  it('un empate exacto se resuelve por orderId, nunca al azar', () => {
+    const mismoInstante = new Date(AHORA.getTime() - HORA);
+    const x = pedido({ orderId: 'order-x', confirmationSentAt: mismoInstante });
+    const y = pedido({
+      orderId: 'order-y',
+      confirmationExternalMessageId: WAMID_QR_B,
+      confirmationSentAt: mismoInstante,
     });
+
+    expect(resolveAssociation(entrada({ orders: [x, y] })).orderId).toBe('order-x');
+    expect(resolveAssociation(entrada({ orders: [y, x] })).orderId).toBe('order-x');
   });
 
-  it('sin context y sin ningún pedido compatible', () => {
-    expect(
-      resolveAssociation(entrada({ orders: [pedido({ paymentMethod: 'cash' })] })),
-    ).toEqual({ match: 'no_match', orderId: null, candidateCount: 0 });
+  it('el reply exacto GANA sobre cualquier cantidad de candidatos', () => {
+    const res = resolveAssociation(entrada({ contextMessageId: WAMID_QR, orders: [a, b] }));
+
+    expect(res.match).toBe('reply_to_qr');
+    expect(res.orderId).toBe('order-a');
+  });
+
+  it('el resolver ya NO produce `ambiguous`: elige, o dice por qué no', () => {
+    const res = resolveAssociation(entrada({ orders: [a, b] }));
+    expect(res.match).not.toBe('ambiguous');
   });
 });
 
-describe('coherencia con las constraints de 0017', () => {
-  // `payment_proofs_match_coherence` exige:
-  //   reply_to_qr / single_open_qr_order → order_id NOT NULL y candidate_count >= 1
-  //   ambiguous                          → order_id NULL     y candidate_count >= 2
-  const casos: AssociationInput[] = [
-    entrada({ contextMessageId: WAMID_QR }),
-    entrada(),
-    entrada({ orders: [pedido({ orderId: 'a' }), pedido({ orderId: 'b' })] }),
-    entrada({ orders: [] }),
+// ═══════════════════════════════════════════════════════════════════════════
+// INVARIANTES DE FORMA
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('5D.9J — coherencia con los CHECK de 0020/0021', () => {
+  const escenarios: Array<[string, AssociationInput]> = [
+    ['reply', entrada({ contextMessageId: WAMID_QR })],
+    ['reply a pagado', entrada({ contextMessageId: WAMID_QR, orders: [pedido({ hasAcceptedProof: true })] })],
+    ['único', entrada()],
+    ['varios', entrada({ orders: [pedidoDeHace(3), pedidoDeHace(1, { orderId: 'order-b', confirmationExternalMessageId: WAMID_QR_B })] })],
+    ['duplicado', entrada({ priorSameFile: [original()] })],
+    ['tardío', entrada({ orders: [pedidoDeHace(10)] })],
+    ['cerrado', entrada({ orders: [pedido({ status: 'cancelled' })] })],
+    ['nada', entrada({ orders: [] })],
   ];
 
-  it('ningún resultado posible violaría la constraint', () => {
-    for (const caso of casos) {
+  it('una excepción NUNCA viaja con un `duplicate`', () => {
+    for (const [nombre, caso] of escenarios) {
       const res = resolveAssociation(caso);
+      if (res.match === 'duplicate') expect(res.routingException, nombre).toBeNull();
+    }
+  });
 
-      if (res.match === 'reply_to_qr' || res.match === 'single_open_qr_order') {
-        expect(res.orderId).not.toBeNull();
-        expect(res.candidateCount).toBeGreaterThanOrEqual(1);
-      } else if (res.match === 'ambiguous') {
-        expect(res.orderId).toBeNull();
-        expect(res.candidateCount).toBeGreaterThanOrEqual(2);
-      } else {
-        expect(res.orderId).toBeNull();
-        expect(res.candidateCount).toBe(0);
+  it('`unresolved` y `no_match` nunca traen pedido', () => {
+    for (const [nombre, caso] of escenarios) {
+      const res = resolveAssociation(caso);
+      if (res.match === 'unresolved' || res.match === 'no_match') {
+        expect(res.orderId, nombre).toBeNull();
       }
     }
   });
-});
 
-describe('pureza', () => {
-  it('no muta la entrada', () => {
-    const orders = [pedido({ orderId: 'a' }), pedido({ orderId: 'b' })];
-    const copia = JSON.parse(JSON.stringify(orders));
-
-    resolveAssociation(entrada({ orders }));
-
-    expect(JSON.parse(JSON.stringify(orders))).toEqual(copia);
+  it('todo lo que adjudica trae pedido y apertura', () => {
+    for (const [nombre, caso] of escenarios) {
+      const res = resolveAssociation(caso);
+      if (res.match !== 'unresolved' && res.match !== 'no_match') {
+        expect(res.orderId, nombre).not.toBeNull();
+        expect(res.openedAs, nombre).not.toBeNull();
+      }
+    }
   });
 
-  it('el mismo input da siempre el mismo resultado', () => {
-    const input = entrada({ orders: [pedido({ orderId: 'a' }), pedido({ orderId: 'b' })] });
+  it('`single_open_qr_order` siempre reporta EXACTAMENTE 1, como exige 0021', () => {
+    const res = resolveAssociation(entrada());
+    expect(res.match).toBe('single_open_qr_order');
+    expect(res.candidateCount).toBe(1);
+  });
+
+  it('`current_qr_order` siempre reporta >= 2, como exige 0021', () => {
+    const res = resolveAssociation(
+      entrada({
+        orders: [
+          pedidoDeHace(3),
+          pedidoDeHace(1, { orderId: 'order-b', confirmationExternalMessageId: WAMID_QR_B }),
+        ],
+      }),
+    );
+    expect(res.match).toBe('current_qr_order');
+    expect(res.candidateCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it('es PURO: la misma entrada da la misma salida, y no muta nada', () => {
+    const input = entrada({
+      orders: [pedidoDeHace(3), pedidoDeHace(1, { orderId: 'order-b' })],
+    });
+    const copia = JSON.stringify(input.orders);
 
     expect(resolveAssociation(input)).toEqual(resolveAssociation(input));
+    expect(JSON.stringify(input.orders)).toBe(copia);
+  });
+
+  it('sin instante del proveedor no se baja al nivel 2, y no se cae a Date.now()', () => {
+    const res = resolveAssociation(entrada({ receivedAt: null }));
+    expect(res.match).toBe('no_match');
+  });
+
+  it('sin instante del proveedor el reply SÍ funciona: no depende de ningún reloj', () => {
+    const res = resolveAssociation(
+      entrada({ receivedAt: null, contextMessageId: WAMID_QR }),
+    );
+    expect(res.match).toBe('reply_to_qr');
+    // Sin edad medible no se puede afirmar que llegó tarde.
+    expect(res.openedAs).toBe('normal');
   });
 });
 
-describe('5D.9I — `structuralCandidates`: la lista que ve la persona', () => {
-  // La asignación manual enseña candidatos, y esa lista tiene que ser LA MISMA
-  // que produjo el `ambiguous`. Si se calculara con reglas propias, el panel
-  // ofrecería pedidos que la captura nunca consideró.
+// ═══════════════════════════════════════════════════════════════════════════
+// LA LISTA QUE VE LA PERSONA
+// ═══════════════════════════════════════════════════════════════════════════
 
-  const A = pedido({ orderId: 'order-a' });
-  const B = pedido({ orderId: 'order-b' });
+describe('5D.9I/5D.9J — `structuralCandidates` para la asignación manual', () => {
+  it('usa la ventana de DESCUBRIMIENTO, no la automática', () => {
+    // Es la diferencia entre las dos ventanas: el automatismo no se fía de un
+    // QR de hace seis horas, pero quien resuelve la excepción a mano necesita
+    // verlo — es justo el pedido que está intentando cobrar.
+    const tardio = pedidoDeHace(6);
 
-  it('devuelve exactamente los que el nivel 2 habría contado', () => {
-    const input = entrada({ orders: [A, B] });
-
-    expect(structuralCandidates(input).map((c) => c.orderId)).toEqual(['order-a', 'order-b']);
-    // Y el resolver, con los mismos datos, dice `ambiguous` con ese conteo.
-    expect(resolveAssociation(input)).toEqual({
-      match: 'ambiguous',
-      orderId: null,
-      candidateCount: 2,
-    });
+    expect(resolveAssociation(entrada({ orders: [tardio] })).routingException).toBe(
+      'expired_target',
+    );
+    expect(structuralCandidates(entrada({ orders: [tardio] }))).toHaveLength(1);
   });
 
-  it('D. otro teléfono queda fuera de la lista', () => {
-    const ajeno = pedido({ orderId: 'order-b', customerPhone: OTRO_TELEFONO });
-
-    expect(structuralCandidates(entrada({ orders: [A, ajeno] })).map((c) => c.orderId)).toEqual([
-      'order-a',
-    ]);
+  it('nunca ofrece un pedido ya pagado: sería ofrecer cobrar dos veces', () => {
+    const pagado = pedido({ orderId: 'order-b', hasAcceptedProof: true });
+    expect(
+      structuralCandidates(entrada({ orders: [pedido(), pagado] })).map((c) => c.orderId),
+    ).toEqual(['order-a']);
   });
 
-  it('E. un pedido en efectivo queda fuera', () => {
-    const cash = pedido({ orderId: 'order-b', paymentMethod: 'cash' });
-
-    expect(structuralCandidates(entrada({ orders: [A, cash] })).map((c) => c.orderId)).toEqual([
-      'order-a',
-    ]);
-  });
-
-  it('F. cancelled y delivered quedan fuera', () => {
+  it('nunca ofrece un pedido cerrado', () => {
     for (const status of CLOSED_ORDER_STATUSES) {
       const cerrado = pedido({ orderId: 'order-b', status });
-
       expect(
-        structuralCandidates(entrada({ orders: [A, cerrado] })).map((c) => c.orderId),
-        status,
+        structuralCandidates(entrada({ orders: [pedido(), cerrado] })).map((c) => c.orderId),
       ).toEqual(['order-a']);
     }
   });
 
-  it('G. un pedido que ya tiene un pago ACEPTADO queda fuera', () => {
-    const pagado = pedido({ orderId: 'order-b', hasAcceptedProof: true });
-
-    expect(structuralCandidates(entrada({ orders: [A, pagado] })).map((c) => c.orderId)).toEqual([
-      'order-a',
-    ]);
+  it('ofrece todos los estados abiertos', () => {
+    const abiertos = ORDER_STATUSES.filter((s) => !CLOSED_ORDER_STATUSES.includes(s));
+    for (const status of abiertos) {
+      expect(structuralCandidates(entrada({ orders: [pedido({ status })] })), status).toHaveLength(
+        1,
+      );
+    }
   });
 
-  it('sin confirmación enviada no hay QR que pagar', () => {
-    const sinQr = pedido({ orderId: 'order-b', confirmationSentAt: null });
-
-    expect(structuralCandidates(entrada({ orders: [A, sinQr] })).map((c) => c.orderId)).toEqual([
-      'order-a',
-    ]);
-  });
-
-  it('S. la lista depende del reloj DEL COMPROBANTE, no de `now()`', () => {
-    // Un comprobante de anteayer conserva sus candidatos si se mide con SU
-    // `received_at`. Medido con el reloj de ahora, la ventana ya caducó y la
-    // bandeja se convertiría en una trampa sin salida.
-    const anteayer = new Date(AHORA.getTime() - 48 * 60 * 60 * 1000);
-    const pedidoViejo = pedido({
-      orderId: 'order-viejo',
-      confirmationSentAt: new Date(anteayer.getTime() - 60 * 60 * 1000),
-    });
-
-    // Con el reloj del evento: sigue siendo candidato.
+  it('excluye otro teléfono, otro método de pago y sin QR', () => {
     expect(
-      structuralCandidates(entrada({ receivedAt: anteayer, orders: [pedidoViejo] })),
-    ).toHaveLength(1);
-
-    // Con el reloj de ahora: habría desaparecido.
-    expect(structuralCandidates(entrada({ receivedAt: AHORA, orders: [pedidoViejo] }))).toEqual([]);
+      structuralCandidates(entrada({ orders: [pedido({ customerPhone: OTRO_TELEFONO })] })),
+    ).toEqual([]);
+    expect(
+      structuralCandidates(entrada({ orders: [pedido({ paymentMethod: 'cash' })] })),
+    ).toEqual([]);
+    expect(
+      structuralCandidates(entrada({ orders: [pedido({ confirmationSentAt: null })] })),
+    ).toEqual([]);
   });
 
-  it('la ventana es la MISMA constante, no una copia más ancha', () => {
-    // 5D.9I decidió explícitamente NO crear una ventana manual más amplia.
-    const justo = pedido({
-      orderId: 'order-borde',
-      confirmationSentAt: new Date(AHORA.getTime() - QR_MATCH_WINDOW_MS),
-    });
-    const pasado = pedido({
-      orderId: 'order-fuera',
-      confirmationSentAt: new Date(AHORA.getTime() - QR_MATCH_WINDOW_MS - 1),
-    });
+  it('se reconstruye con el `receivedAt` del comprobante, nunca con el de ahora', () => {
+    const anteayer = new Date(AHORA.getTime() - 48 * HORA);
+    const viejo = pedido({ confirmationSentAt: new Date(anteayer.getTime() - HORA) });
 
-    expect(structuralCandidates(entrada({ orders: [justo] }))).toHaveLength(1);
-    expect(structuralCandidates(entrada({ orders: [pasado] }))).toEqual([]);
+    // Con SU reloj, el candidato existe; con el de hoy, la bandeja sería una
+    // trampa sin salida.
+    expect(structuralCandidates(entrada({ receivedAt: anteayer, orders: [viejo] }))).toHaveLength(
+      1,
+    );
+    expect(structuralCandidates(entrada({ receivedAt: AHORA, orders: [viejo] }))).toEqual([]);
   });
 
-  it('tolera el mismo skew futuro y ni un milisegundo más', () => {
-    const dentro = pedido({
-      orderId: 'order-skew',
-      confirmationSentAt: new Date(AHORA.getTime() + QR_MATCH_FUTURE_SKEW_MS),
-    });
-    const fuera = pedido({
-      orderId: 'order-skew-2',
-      confirmationSentAt: new Date(AHORA.getTime() + QR_MATCH_FUTURE_SKEW_MS + 1),
-    });
-
-    expect(structuralCandidates(entrada({ orders: [dentro] }))).toHaveLength(1);
-    expect(structuralCandidates(entrada({ orders: [fuera] }))).toEqual([]);
-  });
-
-  it('sin reloj de evento no hay lista', () => {
-    expect(structuralCandidates(entrada({ receivedAt: null, orders: [A, B] }))).toEqual([]);
+  it('sin reloj de evento no hay ventana que medir', () => {
+    expect(structuralCandidates(entrada({ receivedAt: null }))).toEqual([]);
   });
 });

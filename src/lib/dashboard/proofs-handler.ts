@@ -39,6 +39,7 @@
  * con `fetch`.
  */
 import type {
+  ExceptionProofView,
   ProofView,
   UnassignedProofView,
 } from './proof-view';
@@ -73,6 +74,12 @@ export interface ProofFileDeps {
 export interface UnassignedProofsDeps {
   isAuthorized(request: Request): boolean;
   listUnassigned(now: number): Promise<UnassignedProofView[]>;
+  now(): number;
+}
+
+export interface ExceptionProofsDeps {
+  isAuthorized(request: Request): boolean;
+  listExceptions(now: number): Promise<ExceptionProofView[]>;
   now(): number;
 }
 
@@ -282,4 +289,33 @@ export async function handleUnassignedProofsRequest(
   }
 }
 
-export type { ProofView, UnassignedProofView };
+/**
+ * `GET /api/dashboard/proofs/exceptions` — la bandeja de EXCEPCIONES (5D.9J).
+ *
+ * Todo lo que tiene `routing_exception`: comprobantes que SI se guardaron y que
+ * a proposito NO generaron tarea de cobro. Sin esta lista, el archivo quedaria
+ * en la base y en R2 sin que nadie lo viera nunca — un pago invisible, que es
+ * exactamente el caso que 5D.9J existe para impedir.
+ *
+ * JSON, como la de sin asignar y por el mismo motivo: se consume con `fetch`
+ * desde el panel, no desde un `<img>`.
+ *
+ * Mismo orden de comprobaciones que el resto: autorizacion PRIMERO, y el error
+ * nunca lleva detalle tecnico dentro.
+ */
+export async function handleExceptionProofsRequest(
+  request: Request,
+  deps: ExceptionProofsDeps,
+): Promise<Response> {
+  if (!deps.isAuthorized(request)) return json(401, { error: 'unauthorized' });
+
+  try {
+    const proofs = await deps.listExceptions(deps.now());
+    return json(200, { proofs });
+  } catch {
+    // Nunca se filtra el detalle (SQL, stack, nombres de columna).
+    return json(500, { error: 'internal_error' });
+  }
+}
+
+export type { ExceptionProofView, ProofView, UnassignedProofView };

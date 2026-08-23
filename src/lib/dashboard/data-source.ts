@@ -3,7 +3,11 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import type { OrderStatus, DeliveryType } from '@/types';
 import type { StatusCounts, RawOrderRow, OrderNotificationFlags } from './order-view';
-import { selectOrderIdsWithPendingReview, selectProofsForOrder } from './proofs-data-source';
+import {
+  selectAttemptsForOrder,
+  selectOrderIdsWithPendingReview,
+  selectProofsForOrder,
+} from './proofs-data-source';
 import type {
   OrdersDataSource,
   ListSpec,
@@ -137,7 +141,7 @@ export function createSupabaseOrdersDataSource(
 
       // `row.id` (UUID) se usa SOLO aqui, del lado del servidor, para los joins.
       // Nunca sale en la respuesta: `order-view.ts` no lo mapea.
-      const [{ data: items }, { data: notifs }, proofs] = await Promise.all([
+      const [{ data: items }, { data: notifs }, proofs, attempts] = await Promise.all([
         client
           .from('order_items')
           .select('product_name_snapshot,unit_price_snapshot,quantity,subtotal')
@@ -149,6 +153,10 @@ export function createSupabaseOrdersDataSource(
           .eq('order_id', row.id),
         // 5D.6: comprobantes del pedido, por `ix_payment_proofs_order`.
         selectProofsForOrder(client, row.id),
+        // 5D.9J: sus intentos de pago. En el MISMO `Promise.all` y no en
+        // serie: son la misma pregunta partida en dos tablas, y encadenarlas
+        // dejaría el panel esperando dos veces por algo que se resuelve a la vez.
+        selectAttemptsForOrder(client, row.id),
       ]);
 
       return {
@@ -158,6 +166,7 @@ export function createSupabaseOrdersDataSource(
           (notifs ?? []) as Array<{ manual_review_required: boolean | null; terminal_at: string | null; status: string | null }>,
         ),
         proofs,
+        attempts,
       };
     },
 

@@ -13,17 +13,20 @@ import {
 } from './proof-assignment';
 
 /**
- * Asignación manual de comprobantes ambiguos (5D.9I) — reglas puras.
+ * Asignación manual de comprobantes sin adjudicar (5D.9I · v2 en 5D.9J) —
+ * reglas puras.
  *
  * Lo que se prueba aquí es el ORDEN de las decisiones y qué NO se toca. La
- * validación real del candidato vive en la RPC de 0019, en la misma transacción
- * que la escritura; estos dobles no la sustituyen, y hay tests aparte que leen
- * el SQL para comprobar que esa validación existe.
+ * validación real del candidato vive en la RPC —`assign_payment_proof_to_order_v2`
+ * de 0022— en la misma transacción que la escritura; estos dobles no la
+ * sustituyen, y hay tests aparte que leen el SQL para comprobar que esa
+ * validación existe.
  */
 
 const PROOF = '11111111-2222-4333-8444-555555555555';
 const ORDEN_A = 'aaaaaaaa-2222-4333-8444-555555555555';
 const ORDEN_B = 'bbbbbbbb-2222-4333-8444-555555555555';
+const ATTEMPT = 'cccccccc-2222-4333-8444-555555555555';
 
 const CANDIDATO_A: AssignmentCandidate = {
   orderId: ORDEN_A,
@@ -43,6 +46,25 @@ const AMBIGUO = {
   reviewStatus: 'pending_review',
   orderId: null,
   orderNumber: null,
+  attemptId: null,
+  routingException: null,
+};
+
+/**
+ * Excepción de routing CON pedido conocido (5D.9J).
+ *
+ * Es el caso que el guard viejo dejaba fuera: el cliente citó el QR, así que se
+ * sabe de qué pedido habla, pero el pedido ya estaba pagado y a propósito no se
+ * abrió episodio. Sin `attemptId`, no está adjudicado — y por tanto SÍ se puede
+ * asignar a mano.
+ */
+const EXCEPCION_CON_PEDIDO = {
+  matchMethod: 'reply_to_qr',
+  reviewStatus: 'pending_review',
+  orderId: ORDEN_B,
+  orderNumber: 'ORD-000033',
+  attemptId: null,
+  routingException: 'payment_already_accepted',
 };
 
 function puertos(over: Partial<CandidateLoad> | null = {}, rpc?: AssignRpcResult) {
@@ -71,7 +93,7 @@ function puertos(over: Partial<CandidateLoad> | null = {}, rpc?: AssignRpcResult
       },
       async assign(input) {
         llamadas.push(input);
-        return rpc ?? { assigned: true, orderNumber: 'ORD-000034' };
+        return rpc ?? { assigned: true, attemptId: ATTEMPT };
       },
     },
   };
@@ -92,10 +114,12 @@ describe('5D.9I — A/B · asignar a uno de los candidatos', () => {
   });
 
   it('B. asigna al candidato B: la elección es de la persona, no del orden', async () => {
-    const { deps, llamadas } = puertos({}, { assigned: true, orderNumber: 'ORD-000033' });
+    const { deps, llamadas } = puertos({}, { assigned: true, attemptId: ATTEMPT });
 
     const r = await assignProof(PROOF, ORDEN_B, deps);
 
+    // El número sale del CANDIDATO que la persona eligió, no de la RPC: ésta
+    // habla en UUIDs y traducirlos dentro exigiría un JOIN que no aporta nada.
     expect(r).toEqual({ ok: true, orderNumber: 'ORD-000033', repeated: false });
     expect(llamadas[0].orderId).toBe(ORDEN_B);
   });
@@ -161,10 +185,11 @@ describe('5D.9I — H/I · idempotencia y conflicto', () => {
   it('H. reasignar al MISMO pedido es idempotente y NO reescribe', async () => {
     const { deps, llamadas } = puertos({
       current: {
+        ...AMBIGUO,
         matchMethod: 'manual',
-        reviewStatus: 'pending_review',
         orderId: ORDEN_A,
         orderNumber: 'ORD-000034',
+        attemptId: ATTEMPT,
       },
     });
 
@@ -179,10 +204,11 @@ describe('5D.9I — H/I · idempotencia y conflicto', () => {
     // enseñar lo que pasó, no lo que esta persona intentó.
     const { deps, llamadas } = puertos({
       current: {
+        ...AMBIGUO,
         matchMethod: 'manual',
-        reviewStatus: 'pending_review',
         orderId: ORDEN_B,
         orderNumber: 'ORD-000033',
+        attemptId: ATTEMPT,
       },
     });
 
@@ -195,10 +221,11 @@ describe('5D.9I — H/I · idempotencia y conflicto', () => {
   it('un comprobante resuelto por la vía automática tampoco se reasigna', async () => {
     const { deps } = puertos({
       current: {
+        ...AMBIGUO,
         matchMethod: 'reply_to_qr',
-        reviewStatus: 'pending_review',
         orderId: ORDEN_B,
         orderNumber: 'ORD-000033',
+        attemptId: ATTEMPT,
       },
     });
 
@@ -214,25 +241,28 @@ describe('5D.9I — J · dos operadores a la vez', () => {
     // Los dos pasan la comprobación previa —leyeron el mismo estado— y los dos
     // llaman a la RPC. Es la transacción la que decide, y al perdedor se le
     // dice a qué pedido quedó de verdad.
-    const { deps, llamadas } = puertos({}, {
-      assigned: false,
-      reason: 'conflict',
-      orderNumber: 'ORD-000033',
-    });
+    const { deps, llamadas } = puertos({}, { assigned: false, reason: 'already_assigned' });
 
     const r = await assignProof(PROOF, ORDEN_A, deps);
 
     expect(llamadas).toHaveLength(1);
-    expect(r).toEqual({ ok: false, reason: 'conflict', currentOrderNumber: 'ORD-000033' });
+    // Sin número: el que teníamos ya no es de fiar y la pantalla se recarga.
+    expect(r).toEqual({ ok: false, reason: 'conflict' });
   });
 
-  it('si la RPC dice `repeated`, el desenlace es OK idempotente', async () => {
-    const { deps } = puertos({}, { assigned: false, reason: 'repeated', orderNumber: 'ORD-000034' });
+  it('si el pedido recibió un pago aceptado entretanto, se dice y NO es conflict', async () => {
+    // Es un desenlace distinto y su texto también: no es que el comprobante ya
+    // esté adjudicado, es que ESE destino ya no admite cobro. Confundirlos
+    // dejaría al operador sin saber que puede elegir otro pedido.
+    const { deps, llamadas } = puertos({}, { assigned: false, reason: 'already_settled' });
 
-    expect(await assignProof(PROOF, ORDEN_A, deps)).toEqual({
-      ok: true,
-      orderNumber: 'ORD-000034',
-      repeated: true,
+    const r = await assignProof(PROOF, ORDEN_A, deps);
+
+    expect(llamadas).toHaveLength(1);
+    expect(r).toEqual({
+      ok: false,
+      reason: 'already_settled',
+      currentOrderNumber: 'ORD-000034',
     });
   });
 
@@ -272,11 +302,33 @@ describe('5D.9I — lo que NO sale hacia el navegador', () => {
 });
 
 describe('5D.9I — guardas de entrada y textos', () => {
-  it('`isAssignable` exige las tres condiciones a la vez', () => {
+  it('`isAssignable` admite el ambiguo histórico', () => {
     expect(isAssignable(AMBIGUO)).toBe(true);
     expect(isAssignable({ ...AMBIGUO, matchMethod: 'manual' })).toBe(false);
     expect(isAssignable({ ...AMBIGUO, reviewStatus: 'accepted' })).toBe(false);
     expect(isAssignable({ ...AMBIGUO, orderId: ORDEN_A })).toBe(false);
+  });
+
+  it('`isAssignable` admite una EXCEPCIÓN aunque lleve pedido (5D.9J)', () => {
+    // El bug que esto cierra: con la regla vieja —«ambiguous y sin pedido»— los
+    // comprobantes que MÁS necesitan a una persona eran justo los que ninguna
+    // persona podía tocar. `routing_exception` dice literalmente «esto no se
+    // adjudicó», así que asignarlo no reescribe nada: toma la primera decisión.
+    expect(isAssignable(EXCEPCION_CON_PEDIDO)).toBe(true);
+    expect(
+      isAssignable({ ...AMBIGUO, matchMethod: 'unresolved', routingException: 'expired_target' }),
+    ).toBe(true);
+  });
+
+  it('`attemptId` es la guarda dura: con episodio no se asigna nunca', () => {
+    // Vale para las dos formas. Tener episodio ES estar adjudicado, y ningún
+    // motivo de routing lo desbloquea.
+    expect(isAssignable({ ...AMBIGUO, attemptId: ATTEMPT })).toBe(false);
+    expect(isAssignable({ ...EXCEPCION_CON_PEDIDO, attemptId: ATTEMPT })).toBe(false);
+  });
+
+  it('una excepción ya decidida en el pasado tampoco se asigna', () => {
+    expect(isAssignable({ ...EXCEPCION_CON_PEDIDO, reviewStatus: 'rejected' })).toBe(false);
   });
 
   it('el patrón de id no admite inyección ni rutas', () => {

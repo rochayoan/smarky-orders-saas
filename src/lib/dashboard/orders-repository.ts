@@ -8,6 +8,7 @@
  */
 import type { OrderStatus, DeliveryType } from '@/types';
 import type { RawProofRow } from './proof-view';
+import type { RawAttemptRow } from './attempt-view';
 import {
   type RawOrderRow,
   type RawOrderItemRow,
@@ -53,6 +54,8 @@ export interface DetailRows {
   flags: OrderNotificationFlags;
   /** Comprobantes del pedido (5D.6). Ausente = ninguno. */
   proofs?: RawProofRow[];
+  /** Intentos de pago del pedido (5D.9J). La unidad de revisión. */
+  attempts?: RawAttemptRow[];
 }
 
 export type UpdateResult = 'updated' | 'conflict' | 'not_found';
@@ -137,7 +140,11 @@ export function createOrdersRepository(source: OrdersDataSource): OrdersReposito
     async getDetail(orderNumber, now) {
       const d = await source.getDetail(orderNumber);
       if (!d) return null;
-      return toOrderDetail(d.row, d.items, d.flags, { rows: d.proofs ?? [], now });
+      return toOrderDetail(d.row, d.items, d.flags, {
+        rows: d.proofs ?? [],
+        attempts: d.attempts ?? [],
+        now,
+      });
     },
 
     async updateStatus(orderNumber, to) {

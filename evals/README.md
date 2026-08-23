@@ -1,5 +1,84 @@
 # Evals
 
+Nada de esta carpeta forma parte de `npm test`: `vitest.config.ts` solo incluye
+`src/**/*.test.ts`. Hay **dos familias** y conviene no confundirlas.
+
+| | modelo real | Postgres local |
+|---|---|---|
+| Archivos | `action-selection.eval.ts` | `payment-attempts-*.eval.ts` |
+| Red | OpenAI | ninguna (Docker local) |
+| Coste | tokens reales | cero |
+| Resultado | probabilístico | **determinista** |
+| Escribe | no | sí, en una base desechable |
+
+Los de Postgres son deterministas y baratos: se corren siempre antes de aplicar
+una migración que toque `payment_attempts` o sus RPC.
+
+## Postgres local — concurrencia de pagos (5D.9J)
+
+### Por qué existen
+
+`migration-9j.test.ts` demuestra que el SQL **dice** lo correcto. Lo que no
+puede demostrar es lo que Postgres **hace** con ese texto cuando dos
+transacciones llegan a la vez: que un handler de PL/pgSQL deshace la
+subtransacción entera, que el 23505 del índice vivo lo atrapa el bloque interno,
+que `for update` serializa a dos revisores. Eso solo se sostiene ejecutándolo.
+
+Encontraron dos bugs que ningún test estático podía ver:
+
+1. `min(uuid)` en 0023 — Postgres no define ese agregado, así que la migración
+   abortaba **entera** en el bloque cuyo trabajo era dar un diagnóstico claro.
+2. El orden de ramas en `route_and_claim_payment_proof` — un duplicado de un
+   pago ya aceptado salía con `match_method='duplicate'` y `attempt_id=NULL`,
+   combinación prohibida por CHECK. El INSERT reventaba con `check_violation`
+   —que NO es `unique_violation` y por tanto atraviesa el handler—, se perdía la
+   evidencia y el webhook reintentaba el evento hasta agotarlo.
+
+### Setup
+
+Hace falta Docker. **No** el stack completo de Supabase: un Postgres desnudo
+basta, y las migraciones se aplican enteras (0001→0023) sobre él.
+
+```bash
+docker run -d --name la-fija-pg -e POSTGRES_PASSWORD=postgres   -p 55432:5432 postgres:17-alpine
+```
+
+Los roles (`anon`, `authenticated`, `service_role`) y `pgcrypto` los crea
+`evals/pg-local.ts` antes de migrar. **Las migraciones no se tocan**: adaptarlas
+para que corran en un contenedor de pruebas sería adaptar producción al test.
+
+### Ejecutar
+
+```bash
+PGLOCAL_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres   npm run eval:payment-attempts     # A–G: concurrencia de las RPC (29 casos)
+
+PGLOCAL_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres   npm run eval:payment-bridge       # puente + catch-up de 0023 (12 casos)
+```
+
+El del puente crea su **propia base** (`la_fija_bridge`) y para las migraciones
+en **0022**: 0023 retira los triggers, así que el puente solo se puede probar
+sobre el estado exacto de la ventana de corte.
+
+### La guarda que impide tocar Production
+
+Estos evals **escriben**. Por eso la conexión NO se lee de `SUPABASE_URL` —la
+variable del smoke read-only— sino de `PGLOCAL_URL`, y `esLocal()` la rechaza si
+el host no es loopback. Es lista **blanca**, no negra: una lista negra deja pasar
+cualquier host que nadie anticipó, y aquí equivocarse significa escribir en la
+base de un negocio real.
+
+Sin `PGLOCAL_URL`, los casos se **saltan** en vez de fallar.
+
+### Limpiar
+
+```bash
+docker rm -f la-fija-pg
+```
+
+---
+
+## Modelo real
+
 Mediciones contra el **modelo real**. No forman parte de `npm test`.
 
 | | `npm test` | `npm run eval:selection` |

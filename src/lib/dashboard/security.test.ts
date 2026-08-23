@@ -78,7 +78,7 @@ describe('seguridad — el dashboard no altera notificaciones ni alertas', () =>
     // `notifyAccepted`, que solo existe en la revisión de comprobantes.
     const estado = actions.slice(
       actions.indexOf('export async function updateOrderStatusAction'),
-      actions.indexOf('export type ReviewProofActionResult'),
+      actions.indexOf('export type ReviewAttemptActionResult'),
     );
     expect(estado).not.toContain('Notice');
     expect(estado).not.toContain('notify');
@@ -271,7 +271,7 @@ describe('seguridad 5D.6 — comprobantes de pago', () => {
   });
 
   it('el componente del comprobante pide el archivo a nuestra propia ruta', () => {
-    const section = componentSrc('ProofSection.tsx');
+    const section = componentSrc('PaymentSection.tsx');
     expect(section).toContain('proofFileUrl');
     // Sin URL firmada, sin URL pública, sin credenciales.
     expect(section).not.toContain('X-Amz-');
@@ -286,13 +286,13 @@ describe('seguridad 5D.6 — comprobantes de pago', () => {
     expect(src).toContain('storage_key');
   });
 
-  it('5D.8: el panel muta la revisión SOLO por la Server Action', () => {
+  it('5D.8: el panel muta la decisión SOLO por la Server Action', () => {
     // Este test sustituye al candado de 5D.6 («todavía no se puede mutar»), que
     // existía para congelar la decisión hasta que se tomara. Ya está tomada, así
     // que lo que se congela ahora es CÓMO se muta: por la acción y por nada más.
-    const section = componentSrc('ProofSection.tsx');
+    const section = componentSrc('PaymentSection.tsx');
 
-    expect(section).toContain('reviewPaymentProofAction');
+    expect(section).toContain('reviewPaymentAttemptAction');
     // Nada de escribir a mano por HTTP desde el navegador: sin endpoint propio,
     // el CSRF lo cubre el chequeo de Origin de las Server Actions.
     expect(section).not.toMatch(/method:\s*'(POST|PATCH|PUT|DELETE)'/);
@@ -302,53 +302,57 @@ describe('seguridad 5D.6 — comprobantes de pago', () => {
     expect(section).not.toContain('payment_proofs');
   });
 
-  it('5D.8: la revisión no puede volver a `pending_review`', () => {
+  it('5D.9J: la decisión no puede volver a `pending_review`', () => {
     // La monotonía es la única trazabilidad posible sin `reviewed_by`: si una
     // decisión pudiera deshacerse, no quedaría rastro de cuál era.
-    const review = read('./proof-review.ts');
-    const source = read('./proofs-data-source.ts');
+    const review = read('./attempt-review.ts');
+    const rpc = read('../../../supabase/migrations/0022_payment_attempt_rpcs.sql');
 
-    expect(review).toContain("REVIEW_DECISIONS = ['accepted', 'rejected']");
-    // El CAS solo sale DE `pending_review`; nunca entra.
-    expect(source).toMatch(/update\(\{ review_status: decision[\s\S]{0,200}pending_review'\)/);
-    expect(source).not.toMatch(/review_status:\s*'pending_review'/);
+    expect(review).toContain("ATTEMPT_DECISIONS = ['accepted', 'rejected'] as const");
+    // El CAS solo sale DE `pending_review`; nunca entra. La guarda vive en el
+    // WHERE de la RPC, dentro de la misma transacción que la escritura.
+    const decide = rpc.slice(rpc.indexOf('create function public.decide_payment_attempt'));
+    const cas = decide.slice(decide.indexOf('update public.payment_attempts'));
+    expect(cas.slice(0, 400)).toMatch(
+      /set review_status = p_decision[\s\S]{0,300}and review_status = 'pending_review'/,
+    );
+    expect(decide).toContain("p_decision not in ('accepted', 'rejected')");
   });
 
-  it('5D.8: el CAS impide aceptar un comprobante sin asignar', () => {
-    // Esconder el botón es ergonomía; la regla vive en el WHERE. Una llamada
-    // directa a la acción con el UUID de un `ambiguous` no actualiza nada.
-    const source = read('./proofs-data-source.ts');
-    const i = source.indexOf('casReview');
-    const cas = source.slice(i, i + 1200);
+  it('5D.9J: la decisión NO toca captura, análisis, almacenamiento ni el pedido', () => {
+    const rpc = read('../../../supabase/migrations/0022_payment_attempt_rpcs.sql');
+    const decide = rpc.slice(
+      rpc.indexOf('create function public.decide_payment_attempt'),
+      rpc.indexOf('create function public.assign_payment_proof_to_order_v2'),
+    );
 
-    expect(cas).toContain("eq('review_status', 'pending_review')");
-    expect(cas).toContain("not('order_id', 'is', null)");
-    expect(cas).toContain("in('match_method'");
-  });
-
-  it('5D.8: la revisión NO toca captura, análisis, almacenamiento ni el pedido', () => {
-    const source = read('./proofs-data-source.ts');
-    const i = source.indexOf('casReview');
-    const cas = source.slice(i, i + 1200);
-    const update = cas.slice(cas.indexOf('.update('), cas.indexOf('.select('));
-
-    // El UPDATE escribe exactamente dos columnas.
-    expect(update).toContain('review_status');
-    expect(update).toContain('reviewed_at');
+    // El UPDATE escribe exactamente dos columnas, y sobre `payment_attempts`.
+    expect(decide).toContain('update public.payment_attempts');
+    expect(decide).not.toContain('update public.payment_proofs');
+    expect(decide).not.toContain('update public.orders');
     for (const intocable of [
       'capture_status',
       'analysis_status',
       'storage_key',
       'match_method',
-      'order_id',
-      'review_notes',
+      'order_id       =',
     ]) {
-      expect(update, `el UPDATE toca ${intocable}`).not.toContain(`${intocable}:`);
+      expect(decide, `el UPDATE toca ${intocable}`).not.toContain(`${intocable} =`);
     }
     // Y la acción no cambia el estado operativo del pedido.
     expect(read('../../app/dashboard/actions.ts')).not.toMatch(
-      /reviewPaymentProofAction[\s\S]*?updateStatus/,
+      /reviewPaymentAttemptAction[\s\S]*?updateStatus/,
     );
+  });
+
+  it('5D.9J: `payment_proofs.review_status` ya no lo escribe NADIE del panel', () => {
+    // La propiedad que cierra el corte: una sola autoridad sobre el dinero.
+    // Mientras hubiera dos columnas escribibles, podrían decir lo contrario la
+    // una de la otra y nadie se enteraría hasta que un cliente reclamara.
+    const source = read('./proofs-data-source.ts');
+
+    expect(source).not.toContain('casReview');
+    expect(source).not.toMatch(/\.update\(\{[\s\S]{0,120}review_status: decision/);
   });
 
   it('5D.8: el chip de la lista es un booleano, sin datos del comprobante', () => {
@@ -365,7 +369,7 @@ describe('seguridad 5D.6 — comprobantes de pago', () => {
   });
 
   it('el panel no muestra datos de análisis, que todavía no existen', () => {
-    for (const f of ['ProofSection.tsx', 'UnassignedProofsTray.tsx']) {
+    for (const f of ['PaymentSection.tsx', 'UnassignedProofsTray.tsx', 'ExceptionTray.tsx']) {
       const src = componentSrc(f);
       for (const inventado of [
         'analysis',

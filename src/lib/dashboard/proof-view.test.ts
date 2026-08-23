@@ -38,6 +38,9 @@ function fila(over: Partial<RawProofRow> = {}): RawProofRow {
     storage_expires_at: MANANA,
     review_status: 'pending_review',
     reviewed_at: null,
+    attempt_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    routing_exception: null,
+    duplicate_of_id: null,
     ...over,
   };
 }
@@ -107,22 +110,56 @@ describe('proof-view — ningún campo sensible cruza la frontera', () => {
     }
   });
 
-  it('la vista tiene EXACTAMENTE las once claves acordadas', () => {
+  it('la vista tiene EXACTAMENTE las catorce claves acordadas', () => {
     // Si alguien añade una clave, este test falla y obliga a decidirlo a
     // conciencia en vez de que se cuele en un refactor.
+    //
+    // 5D.9J añadió dos, y las dos se decidieron aquí: `attemptId` decide en qué
+    // tarjeta se pinta el archivo y `routingException` explica por qué no hay
+    // tarjeta. Ninguna identifica a nadie ni abre nada — son los mismos handles
+    // internos que `proofId`, cuya excepción ya está razonada arriba.
     expect(Object.keys(toProofView(cruda, AHORA)).sort()).toEqual([
+      'attemptId',
       'availability',
       'byteSize',
       'candidateCount',
       'contentType',
       'expiresAt',
+      'isDuplicate',
       'matchMethod',
       'mimeType',
       'proofId',
       'receivedAt',
       'reviewStatus',
       'reviewedAt',
+      'routingException',
     ]);
+  });
+
+  it('`duplicate_of_id` NO sale: el UUID de otro comprobante no dice nada', () => {
+    // Sale un BOOLEANO derivado. El identificador interno de otra fila no le
+    // sirve a quien mira la pantalla, y `proofId` es la única excepción de esta
+    // frontera —razonada arriba— que no se extiende a nada más.
+    const original = '99999999-8888-4777-8666-555555555555';
+    const vista = toProofView({ ...cruda, duplicate_of_id: original }, AHORA);
+
+    expect(JSON.stringify(vista)).not.toContain(original);
+    expect(vista.isDuplicate).toBe(true);
+  });
+
+  it('`isDuplicate` mira los DOS hechos, no solo la etiqueta', () => {
+    // El puente de compatibilidad rellena `duplicate_of_id` sobre filas del
+    // código viejo y NO reescribe `match_method`, a propósito. Contar repetidos
+    // solo por el método dejaría sin marcar justamente los archivos de la
+    // ventana de corte.
+    expect(toProofView({ ...cruda, match_method: 'duplicate' }, AHORA).isDuplicate).toBe(true);
+    expect(
+      toProofView(
+        { ...cruda, match_method: 'single_open_qr_order', duplicate_of_id: 'otro' },
+        AHORA,
+      ).isDuplicate,
+    ).toBe(true);
+    expect(toProofView(cruda, AHORA).isDuplicate).toBe(false);
   });
 
   it('la vista de la bandeja añade SOLO el teléfono enmascarado', () => {
@@ -369,9 +406,9 @@ describe('proof-view — etiquetas de vínculo y revisión', () => {
   });
 
   it('el dominio entero tiene etiqueta y ninguna es un botón', () => {
-    // Cuatro desde 5D.9I. El número importa: si el dominio creciera sin
+    // Ocho desde 5D.9J. El número importa: si el dominio creciera sin
     // etiqueta, `PROOF_MATCH_LABEL[m]` devolvería `undefined` en pantalla.
-    expect(Object.keys(PROOF_MATCH_LABEL)).toHaveLength(4);
+    expect(Object.keys(PROOF_MATCH_LABEL)).toHaveLength(8);
     expect(toProofView(fila({ review_status: 'accepted', reviewed_at: AYER }), AHORA)).toMatchObject(
       { reviewStatus: 'accepted', reviewedAt: AYER },
     );

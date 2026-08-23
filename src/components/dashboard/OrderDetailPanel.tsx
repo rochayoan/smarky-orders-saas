@@ -8,7 +8,7 @@ import { googleMapsUrl } from '@/lib/dashboard/geo';
 import { paymentMethodMeta } from '@/lib/dashboard/payment';
 import { StatusBadge } from './StatusBadge';
 import { DeliveryStateChip } from './DeliveryStateChip';
-import { ProofSection } from './ProofSection';
+import { PaymentSection } from './PaymentSection';
 import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone, formatDistanceKm } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
 
@@ -238,11 +238,11 @@ export function OrderDetailPanel({
                 </div>
               </div>
 
-              {/* Bloque: Comprobante de pago (5D.6) — entre Totales y
-                  Observaciones. El comprobante se revisa DENTRO del pedido, con
-                  los productos y el total delante; no hay pantalla aparte. */}
-              <ProofSection
-                proofs={detail.paymentProofs}
+              {/* Bloque: Pago (5D.6 · por intento desde 5D.9J) — entre Totales
+                  y Observaciones. El pago se decide DENTRO del pedido, con los
+                  productos y el total delante; no hay pantalla aparte. */}
+              <PaymentSection
+                payment={detail.payment}
                 onReviewed={async () => {
                   // El pedido, para que la tarjeta refleje la decisión; y la
                   // lista, para que el chip «Pago por revisar» se apague sin

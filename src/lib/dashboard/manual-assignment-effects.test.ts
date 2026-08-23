@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isProofReviewable, PROOF_MATCH_LABEL } from './proof-view';
-import { ASSIGNED_MATCH_METHODS } from './proof-review';
+import { PROOF_MATCH_LABEL } from './proof-view';
+import { ASSIGNED_MATCH_METHODS, isAssignedMatchMethod } from './proof-review';
+import { isAttemptDecidable } from './attempt-view';
 import { PAYMENT_PROOF_MATCH_METHODS } from '@/types/database';
 
 /**
@@ -56,7 +57,7 @@ describe('5D.9I — L · aparece dentro del pedido', () => {
   });
 });
 
-describe('5D.9I — N · el chip «Pago por revisar»', () => {
+describe('5D.9I — N · el chip «Pago por revisar» (rehecho en 5D.9J)', () => {
   it('`selectOrderIdsWithPendingReview` filtra por order_id y estado, nada más', () => {
     const q = bloque(
       'export async function selectOrderIdsWithPendingReview',
@@ -67,6 +68,20 @@ describe('5D.9I — N · el chip «Pago por revisar»', () => {
     expect(q).toContain(".eq('review_status', 'pending_review')");
     expect(q).not.toContain('match_method');
   });
+
+  it('pregunta a `payment_attempts`, NUNCA a `payment_proofs`', () => {
+    // Dos bugs a la vez si volviera a `payment_proofs`: tres archivos del mismo
+    // pago encenderían el chip por triplicado, y —peor— tras el corte esa
+    // columna deja de recibir escrituras, así que un pago YA ACEPTADO seguiría
+    // encendiendo el chip para siempre.
+    const q = bloque(
+      'export async function selectOrderIdsWithPendingReview',
+      'pending_review_lookup_failed',
+    );
+
+    expect(q).toContain(".from('payment_attempts')");
+    expect(q).not.toContain(".from('payment_proofs')");
+  });
 });
 
 describe('5D.9I — O · asignar no confirma', () => {
@@ -75,7 +90,7 @@ describe('5D.9I — O · asignar no confirma', () => {
     // para saber si el comprobante es asignable, y prohibir la palabra
     // confundiría leer con escribir.
     const q = bloque('export function createSupabaseProofAssignmentPort', '\n}\n');
-    const llamada = q.slice(q.indexOf("rpc('assign_payment_proof_to_order'"));
+    const llamada = q.slice(q.indexOf("rpc('assign_payment_proof_to_order_v2'"));
     const args = llamada.slice(0, llamada.indexOf('});'));
 
     expect([...args.matchAll(/\bp_\w+:/g)].map((m) => m[0]).sort()).toEqual([
@@ -91,7 +106,12 @@ describe('5D.9I — O · asignar no confirma', () => {
   it('la única escritura del puerto es la RPC: ningún `.update()` suelto', () => {
     const q = bloque('export function createSupabaseProofAssignmentPort', '\n}\n');
 
-    expect(q).toContain("rpc('assign_payment_proof_to_order'");
+    expect(q).toContain("rpc('assign_payment_proof_to_order_v2'");
+    // La de 0019 NO se llama desde el panel nuevo. No se borra de la base
+    // —durante el corte sigue siendo la que puede usar el código viejo— pero
+    // aquí no puede aparecer: no abre episodio, y asignar sin abrirlo dejaría
+    // un comprobante con pedido y sin tarea de cobro.
+    expect(q).not.toMatch(/rpc\('assign_payment_proof_to_order'/);
     expect(q).not.toContain('.update(');
     expect(q).not.toContain('.delete(');
     expect(q).not.toContain('.insert(');
@@ -109,25 +129,26 @@ describe('5D.9I — O · asignar no confirma', () => {
   });
 });
 
-describe('5D.9I — los botones de revisión sobre un `manual`', () => {
-  it('la UI los enseña', () => {
-    expect(isProofReviewable({ matchMethod: 'manual', reviewStatus: 'pending_review' })).toBe(true);
+describe('5D.9J — los botones ya no cuelgan del `match_method`', () => {
+  it('un `manual` sigue siendo un método que ADJUDICA pedido', () => {
+    expect(isAssignedMatchMethod('manual')).toBe(true);
+    expect((ASSIGNED_MATCH_METHODS as readonly string[]).includes('manual')).toBe(true);
   });
 
-  it('y el servidor los acepta: la UI y el CAS coinciden', () => {
-    // Este es el par que 5D.9I casi rompe. Si divergieran, se verían botones
-    // que fallan al pulsarlos.
-    for (const m of PAYMENT_PROOF_MATCH_METHODS) {
-      const laUiLoEnsena = isProofReviewable({ matchMethod: m, reviewStatus: 'pending_review' });
-      const elServidorLoAcepta = (ASSIGNED_MATCH_METHODS as readonly string[]).includes(m);
-
-      expect(laUiLoEnsena, m).toBe(elServidorLoAcepta);
-    }
+  it('los que NO adjudican son exactamente los dos que van sin pedido', () => {
+    // `ambiguous` (histórico) y `unresolved` (excepciones). Cualquier otro valor
+    // del dominio ata el comprobante a un pedido concreto.
+    const sinPedido = PAYMENT_PROOF_MATCH_METHODS.filter((m) => !isAssignedMatchMethod(m));
+    expect([...sinPedido].sort()).toEqual(['ambiguous', 'unresolved']);
   });
 
-  it('ya decidido, la UI no los enseña aunque sea `manual`', () => {
-    expect(isProofReviewable({ matchMethod: 'manual', reviewStatus: 'accepted' })).toBe(false);
-    expect(isProofReviewable({ matchMethod: 'manual', reviewStatus: 'rejected' })).toBe(false);
+  it('lo que decide si hay botones es el ESTADO DEL INTENTO, no el archivo', () => {
+    // El cambio de 5D.9J en una línea. Antes se preguntaba «¿este comprobante
+    // se puede confirmar?», y tres archivos del mismo pago respondían que sí
+    // tres veces. Ahora se pregunta por el episodio, que es uno.
+    expect(isAttemptDecidable({ reviewStatus: 'pending_review' })).toBe(true);
+    expect(isAttemptDecidable({ reviewStatus: 'accepted' })).toBe(false);
+    expect(isAttemptDecidable({ reviewStatus: 'rejected' })).toBe(false);
   });
 });
 

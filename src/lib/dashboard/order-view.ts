@@ -13,12 +13,12 @@ import type {
   DeliveryQuoteStatus,
 } from '@/types';
 import { deliveryQuoteView, type DeliveryStateView } from './delivery-state';
+import type { RawProofRow } from './proof-view';
 import {
-  sortProofsByReceivedAtDesc,
-  toProofView,
-  type ProofView,
-  type RawProofRow,
-} from './proof-view';
+  toOrderPaymentView,
+  type OrderPaymentView,
+  type RawAttemptRow,
+} from './attempt-view';
 
 /** Fila cruda mínima de `orders` (más `id` solo para joins server-side). */
 export interface RawOrderRow {
@@ -130,10 +130,16 @@ export interface OrderDetail {
   /** Distancia de ruta en metros (6D.2D), solo delivery. `null` si no aplica/aún. */
   deliveryDistanceMeters: number | null;
   /**
-   * Comprobantes de pago de este pedido (5D.6), del más reciente al más antiguo.
-   * Vacío cuando no hay ninguno — y entonces el panel no dibuja la sección.
+   * La parte de PAGOS del pedido (5D.6, rehecho en 5D.9J).
+   *
+   * Ya no es una lista de comprobantes: es una lista de INTENTOS, cada uno con
+   * sus evidencias, más los comprobantes que a propósito no abrieron ninguno.
+   * El cambio de forma es el cambio de unidad de revisión — una tarea por pago,
+   * nunca una por archivo.
+   *
+   * Con las dos listas vacías el panel no dibuja la sección.
    */
-  paymentProofs: ProofView[];
+  payment: OrderPaymentView;
 }
 
 /** ¿Falta la ubicación de un pedido de delivery? (dato operativo, no técnico) */
@@ -190,13 +196,16 @@ export function toOrderListItem(
 }
 
 /**
- * Comprobantes del pedido. Los dos datos van JUNTOS en un objeto a propósito:
- * la disponibilidad se decide con el reloj actual, así que pasar las filas sin
- * el instante —o al revés— no es una llamada válida, y el tipo lo impide en vez
- * de confiar en que nadie lo haga.
+ * La parte de pagos del pedido, cruda. Los tres datos van JUNTOS en un objeto a
+ * propósito: la disponibilidad se decide con el reloj actual y la agrupación
+ * necesita las dos tablas, así que pasar unas filas sin las otras —o sin el
+ * instante— no es una llamada válida, y el tipo lo impide en vez de confiar en
+ * que nadie lo haga.
  */
 export interface DetailProofsInput {
   rows: readonly RawProofRow[];
+  /** Intentos de pago del pedido. Vacío si no hay ninguno. */
+  attempts: readonly RawAttemptRow[];
   /** Reloj OPERATIVO. No confundir con `received_at`, que es tiempo de evento. */
   now: number;
 }
@@ -238,12 +247,12 @@ export function toOrderDetail(
     deliveryState: deliveryStateOf(row),
     deliveryDistanceMeters:
       row.delivery_type === 'delivery' ? row.delivery_distance_meters : null,
-    // `toProofView` es la frontera: ninguna columna de `payment_proofs` llega al
-    // navegador sin pasar por ahí.
-    paymentProofs:
+    // `toOrderPaymentView` es la frontera: ninguna columna de `payment_proofs`
+    // ni de `payment_attempts` llega al navegador sin pasar por ahí.
+    payment:
       proofs === undefined
-        ? []
-        : sortProofsByReceivedAtDesc(proofs.rows.map((r) => toProofView(r, proofs.now))),
+        ? { attempts: [], unattached: [] }
+        : toOrderPaymentView(proofs.attempts, proofs.rows, proofs.now),
   };
 }
 

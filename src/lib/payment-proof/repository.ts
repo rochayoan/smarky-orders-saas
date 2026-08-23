@@ -1,11 +1,18 @@
 import 'server-only';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { normalizePhone } from '@/lib/phone';
-import type { OrderStatus, PaymentMethod, PaymentProofMatchMethod } from '@/types/database';
+import type {
+  OrderStatus,
+  PaymentMethod,
+  PaymentProofMatchMethod,
+  PaymentProofRoutingException,
+} from '@/types/database';
 import {
+  QR_DISCOVERY_WINDOW_MS,
   QR_MATCH_FUTURE_SKEW_MS,
-  QR_MATCH_WINDOW_MS,
+  type AssociationResult,
   type OrderCandidate,
+  type PriorSameFile,
 } from './association';
 
 /**
@@ -15,13 +22,25 @@ import {
  * los dos cierres. Ninguna decisión de negocio vive aquí: este módulo consulta y
  * escribe, y quien decide es `association.ts` y `intake.ts`.
  *
- * ── Sin RPC, y sin que haga falta ───────────────────────────────────────────
+ * ── Una RPC, y solo una ────────────────────────────────────────────────────
  *
- * Cada paso del claim es UNA sentencia, y una sentencia en Postgres ya es
- * atómica. El INSERT se defiende con el UNIQUE de `source_message_id`; los tres
- * UPDATE llevan su condición dentro del propio `WHERE`, así que son
- * compare-and-swap sin necesidad de transacción ni de bloqueo. Añadir un RPC
- * exigiría otra migración y no compraría ninguna garantía que no esté ya.
+ * Los tres cierres siguen siendo UNA sentencia cada uno, y una sentencia en
+ * Postgres ya es atómica: llevan su condición dentro del propio `WHERE`, así
+ * que son compare-and-swap sin necesidad de transacción ni de bloqueo. Eso no
+ * ha cambiado y no necesita RPC.
+ *
+ * El CLAIM sí. Desde 5D.9J no basta con insertar: hay que LEER el estado vivo
+ * del pedido —¿tiene episodio abierto? ¿ya está pagado?— y ESCRIBIR en función
+ * de lo leído. Supabase habla PostgREST por HTTP, y cada llamada del cliente es
+ * su propia transacción que suelta sus bloqueos al terminar; entre la lectura y
+ * la escritura cabe otra petición entera. Un `SELECT ... FOR UPDATE` desde aquí
+ * sería un candado que se abre solo antes de usarse.
+ *
+ * Por eso `routeAndClaim` es `route_and_claim_payment_proof` (0022) y no una
+ * cadena de llamadas. Y por eso el intento se resuelve DENTRO de la misma
+ * transacción que el INSERT: si el claim pierde el UNIQUE del WAMID, la
+ * subtransacción deshace también el intento, y no queda una tarea de pago sin
+ * dueño.
  *
  * ── Dos consultas para la asociación, no una ────────────────────────────────
  *
@@ -69,9 +88,6 @@ export interface NewProofClaim {
   sourceMessageId: string;
   customerPhone: string;
   contextMessageId: string | null;
-  orderId: string | null;
-  matchMethod: PaymentProofMatchMethod;
-  candidateCount: number;
   contentType: 'image' | 'document';
   mediaId: string | null;
   mediaSha256: string | null;
@@ -80,6 +96,17 @@ export interface NewProofClaim {
   mediaFilename: string | null;
   receivedAt: Date;
   claimedAt: Date;
+  /**
+   * El veredicto de IDENTIDAD del resolver puro.
+   *
+   * La RPC puede DEGRADARLO bajo lock —a `attached` si el pedido ya tenía
+   * episodio abierto, o a `payment_already_accepted` si lo aceptaron entre la
+   * decisión y el candado—. Lo que llega aquí es una propuesta informada, no
+   * una orden.
+   */
+  association: AssociationResult;
+  /** Cuánto se suprime un segundo aviso de pago tardío al mismo teléfono. */
+  lateNoticeWindowMs: number;
 }
 
 /** La fila recién reclamada: lo justo para capturar y cerrar con fencing. */
@@ -103,10 +130,59 @@ export interface ExistingProof {
   captureClaimedAt: string | null;
   mediaMimeType: string | null;
   mediaByteSize: number | null;
+  /**
+   * El routing YA decidido cuando la fila nació. Se lee, no se recalcula: una
+   * reentrega reintenta la CAPTURA, no la adjudicación. Recalcularla haría que
+   * el mismo mensaje pudiera acabar en pedidos distintos según cuándo se
+   * procese, que es justo lo que los dos relojes existen para impedir.
+   */
+  attemptId: string | null;
+  matchMethod: PaymentProofMatchMethod;
+  routingException: PaymentProofRoutingException | null;
 }
 
-export type InsertClaimResult =
-  | { ok: true; proof: ClaimedProof }
+/**
+ * Lo que la RPC decidió DE VERDAD, que puede no ser lo que se propuso.
+ *
+ * Se devuelve completo —y no solo el `proofId`— porque el resto del intake
+ * necesita saber qué quedó escrito: si hay episodio, si acabó en excepción, y
+ * si a este archivo le toca avisar de un pago tardío.
+ */
+export interface RoutedClaim extends ClaimedProof {
+  /** `null` cuando el archivo quedó como excepción o sin pedido. */
+  attemptId: string | null;
+  matchMethod: PaymentProofMatchMethod;
+  routingException: PaymentProofRoutingException | null;
+  /** `true` solo si ESTE claim abrió el episodio. Nunca al unirse a uno. */
+  attemptCreated: boolean;
+  /**
+   * ¿Le toca a este archivo mandar el aviso de pago tardío?
+   *
+   * Lo decide la RPC bajo el lock del teléfono, no TypeScript: si dos archivos
+   * tardíos llegaran a la vez, los dos leerían «no hay ninguno antes» y los dos
+   * avisarían.
+   */
+  notifyLate: boolean;
+  /**
+   * ¿Este claim ABRIO un episodio `late`?
+   *
+   * Es el otro caso tardio, y no se puede confundir con `notifyLate`:
+   *
+   *   notifyLate         `expired_target` · NO hay episodio · el pedido vencio
+   *   notifyLateAttempt  `reply_to_qr`    · SI hay episodio · el pago espera
+   *
+   * Los dos textos son distintos porque las dos situaciones lo son, y son
+   * mutuamente excluyentes por construccion: una excepcion de routing nunca
+   * lleva episodio, asi que la RPC no puede poner los dos a `true`.
+   *
+   * Lo decide la RPC bajo el lock, en la rama que inserta el episodio. No es
+   * una ventana temporal: es «esta transaccion lo creo», que es exacto.
+   */
+  notifyLateAttempt: boolean;
+}
+
+export type RouteAndClaimResult =
+  | { ok: true; proof: RoutedClaim }
   | { ok: false; conflict: true };
 
 export interface MarkStoredInput {
@@ -121,7 +197,25 @@ export interface MarkStoredInput {
 
 export interface PaymentProofRepository {
   findOrderCandidates(input: FindCandidatesInput): Promise<readonly OrderCandidate[]>;
-  insertClaim(input: NewProofClaim): Promise<InsertClaimResult>;
+  /**
+   * Archivos idénticos anteriores del MISMO teléfono, más recientes primero.
+   *
+   * La cota al teléfono no es una optimización: una coincidencia de sha entre
+   * clientes distintos imputaría el pago de uno al pedido de otro.
+   */
+  findPriorSameFile(input: {
+    customerPhone: string;
+    mediaSha256: string;
+  }): Promise<readonly PriorSameFile[]>;
+  /**
+   * Claim del comprobante Y resolución de su episodio, en UNA transacción.
+   *
+   * Es una RPC y no dos llamadas encadenadas porque Supabase habla PostgREST:
+   * cada llamada del cliente es su propia transacción y suelta sus bloqueos al
+   * terminar. Entre leer «¿hay episodio abierto?» y escribir cabe otra petición
+   * entera.
+   */
+  routeAndClaim(input: NewProofClaim): Promise<RouteAndClaimResult>;
   readProof(sourceMessageId: string): Promise<ExistingProof | null>;
   /** CAS de reclamo: `attempt → attempt + 1`. `false` = lo reclamó otro. */
   reclaim(input: { proofId: string; attempt: number; claimedAt: Date }): Promise<boolean>;
@@ -131,8 +225,15 @@ export interface PaymentProofRepository {
   markFailed(input: { proofId: string; attempt: number; errorCode: string }): Promise<boolean>;
 }
 
-/** Código de violación de UNIQUE en Postgres. Es el claim funcionando. */
-const UNIQUE_VIOLATION = '23505';
+/**
+ * Cuántos archivos idénticos anteriores se traen como mucho.
+ *
+ * El resolver solo usa el primero que tenga episodio. El tope existe para que
+ * un cliente que reenvía el mismo comprobante veinte veces no convierta una
+ * consulta de routing en una lectura creciente — y con `ix_payment_proofs_sha`
+ * ordenando por `received_at desc`, los que importan van delante.
+ */
+const PRIOR_SAME_FILE_LIMIT = 10;
 
 /** PostgREST devuelve la relación embebida como objeto o como array de uno. */
 function firstOrder(orders: OrderRow | OrderRow[] | null): OrderRow | null {
@@ -231,10 +332,18 @@ export function mergeCandidates(
  *
  * Y son límites de ACOTADO, no de decisión: la autoridad sigue siendo el
  * resolver, que vuelve a medir la edad con los dos límites.
+ *
+ * ── 5D.9J: aquí va la ventana de DESCUBRIMIENTO, no la automática ──────────
+ *
+ * La consulta sigue trayendo 24 h, exactamente igual que antes. Lo que cambió
+ * es qué se hace con lo que trae: un QR de entre 4 y 24 h ya no adjudica solo,
+ * pero tiene que LLEGAR hasta el resolver para que este pueda decir
+ * `expired_target` en vez de perder el archivo. Estrechar esta consulta a 4 h
+ * dejaría al resolver ciego justo en el caso que 5D.9J vino a arreglar.
  */
 export function structuralBounds(receivedAt: Date): { lower: Date; upper: Date } {
   return {
-    lower: new Date(receivedAt.getTime() - QR_MATCH_WINDOW_MS),
+    lower: new Date(receivedAt.getTime() - QR_DISCOVERY_WINDOW_MS),
     upper: new Date(receivedAt.getTime() + QR_MATCH_FUTURE_SKEW_MS),
   };
 }
@@ -286,13 +395,18 @@ export function createSupabasePaymentProofRepository(
       const candidatos = mergeCandidates(...conjuntos);
       if (candidatos.length === 0) return candidatos;
 
-      // ── Consulta C · ¿alguno ya tiene un comprobante ACEPTADO? ─────────────
+      // ── Consulta C · ¿alguno ya tiene un pago ACEPTADO? ────────────────────
       //
       // Solo `review_status='accepted'`, o sea, solo lo que decidió una persona.
       // NUNCA `analysis_classification` ni `analysis_status`: la IA describe, no
       // decide, y dejarla bloquear un candidato sería darle autoridad.
+      //
+      // 5D.9J: se lee de `payment_attempts`, que es la autoridad desde el corte.
+      // Leerlo de `payment_proofs` haría que tres archivos del mismo pago
+      // pudieran contradecirse entre sí, y que una decisión tomada sobre el
+      // episodio no se viera aquí.
       const { data: aceptados, error: errorAceptados } = await supabase
-        .from('payment_proofs')
+        .from('payment_attempts')
         .select('order_id')
         .in(
           'order_id',
@@ -315,57 +429,98 @@ export function createSupabasePaymentProofRepository(
       );
     },
 
-    async insertClaim(input) {
+    async findPriorSameFile(input) {
       const { data, error } = await supabase
         .from('payment_proofs')
-        .insert({
-          source_message_id: input.sourceMessageId,
-          customer_phone: input.customerPhone,
-          context_message_id: input.contextMessageId,
-          order_id: input.orderId,
-          match_method: input.matchMethod,
-          candidate_count: input.candidateCount,
-          content_type: input.contentType,
-          media_id: input.mediaId,
-          media_sha256: input.mediaSha256,
-          media_mime_type: input.mediaMimeType,
-          media_byte_size: input.mediaByteSize,
-          media_filename: input.mediaFilename,
-          received_at: input.receivedAt.toISOString(),
-          // El claim NACE reclamado: quien inserta es quien va a trabajar.
-          capture_status: 'capturing',
-          capture_claimed_at: input.claimedAt.toISOString(),
-        })
-        .select(
-          'id, created_at, capture_attempt_count, capture_max_attempts, media_mime_type, media_byte_size',
-        )
-        .single();
+        .select('id, order_id, attempt_id, received_at')
+        .eq('customer_phone', input.customerPhone)
+        .eq('media_sha256', input.mediaSha256)
+        .order('received_at', { ascending: false })
+        .limit(PRIOR_SAME_FILE_LIMIT);
+
+      if (error) throw new Error(`payment_proof_repo:sha_lookup_failed:${error.code ?? ''}`);
+
+      const filas = (data ?? []) as Array<{
+        id: string;
+        order_id: string | null;
+        attempt_id: string | null;
+        received_at: string;
+      }>;
+
+      return filas.map((f) => ({
+        proofId: f.id,
+        orderId: f.order_id,
+        attemptId: f.attempt_id,
+        receivedAt: new Date(f.received_at),
+      }));
+    },
+
+    async routeAndClaim(input) {
+      const a = input.association;
+
+      const { data, error } = await supabase.rpc('route_and_claim_payment_proof', {
+        p_source_message_id: input.sourceMessageId,
+        p_customer_phone: input.customerPhone,
+        p_context_message_id: input.contextMessageId,
+        p_order_id: a.orderId,
+        p_match_method: a.match,
+        p_candidate_count: a.candidateCount,
+        p_routing_exception: a.routingException,
+        p_duplicate_of_id: a.duplicateOfProofId,
+        p_opened_as: a.openedAs ?? 'normal',
+        p_content_type: input.contentType,
+        p_media_id: input.mediaId,
+        p_media_sha256: input.mediaSha256,
+        p_media_mime_type: input.mediaMimeType,
+        p_media_byte_size: input.mediaByteSize,
+        p_media_filename: input.mediaFilename,
+        p_received_at: input.receivedAt.toISOString(),
+        p_claimed_at: input.claimedAt.toISOString(),
+        p_late_notice_window_seconds: Math.round(input.lateNoticeWindowMs / 1000),
+      });
 
       if (error) {
-        // El UNIQUE de `source_message_id` NO es un fallo: es el claim
-        // funcionando. Significa que este WAMID ya tiene fila.
-        if (error.code === UNIQUE_VIOLATION) return { ok: false, conflict: true };
-        throw new Error(`payment_proof_repo:insert_failed:${error.code ?? ''}`);
+        // El UNIQUE de `source_message_id` lo maneja la RPC por dentro y sale
+        // como `already_claimed`, no como error. Si llega uno aquí, es otra
+        // cosa y no se disfraza de reentrega.
+        throw new Error(`payment_proof_repo:route_failed:${error.code ?? ''}`);
       }
 
       const row = data as {
-        id: string;
-        created_at: string;
-        capture_attempt_count: number;
-        capture_max_attempts: number;
-        media_mime_type: string | null;
-        media_byte_size: number | null;
-      };
+        outcome: 'claimed' | 'already_claimed';
+        proof_id: string;
+        attempt_id: string | null;
+        match_method: PaymentProofMatchMethod;
+        routing_exception: PaymentProofRoutingException | null;
+        attempt_created: boolean;
+        notify_late: boolean;
+        late_attempt_opened: boolean;
+        created_at: string | null;
+        capture_attempt_count: number | null;
+        capture_max_attempts: number | null;
+      } | null;
+
+      if (row === null) throw new Error('payment_proof_repo:route_empty');
+
+      // Reentrega del mismo WAMID: la fila ya existía y este proceso no reclamó
+      // nada. Quien decide qué hacer con ella es `intake.ts`, igual que antes.
+      if (row.outcome === 'already_claimed') return { ok: false, conflict: true };
 
       return {
         ok: true,
         proof: {
-          proofId: row.id,
-          createdAt: row.created_at,
-          attempt: row.capture_attempt_count,
-          maxAttempts: row.capture_max_attempts,
-          mediaMimeType: row.media_mime_type,
-          mediaByteSize: row.media_byte_size,
+          proofId: row.proof_id,
+          createdAt: row.created_at ?? new Date().toISOString(),
+          attempt: row.capture_attempt_count ?? 1,
+          maxAttempts: row.capture_max_attempts ?? 1,
+          mediaMimeType: input.mediaMimeType,
+          mediaByteSize: input.mediaByteSize,
+          attemptId: row.attempt_id,
+          matchMethod: row.match_method,
+          routingException: row.routing_exception,
+          attemptCreated: row.attempt_created,
+          notifyLate: row.notify_late,
+          notifyLateAttempt: row.late_attempt_opened,
         },
       };
     },
@@ -374,7 +529,7 @@ export function createSupabasePaymentProofRepository(
       const { data, error } = await supabase
         .from('payment_proofs')
         .select(
-          'id, created_at, capture_status, capture_error_code, capture_attempt_count, capture_max_attempts, capture_claimed_at, media_mime_type, media_byte_size',
+          'id, created_at, capture_status, capture_error_code, capture_attempt_count, capture_max_attempts, capture_claimed_at, media_mime_type, media_byte_size, attempt_id, match_method, routing_exception',
         )
         .eq('source_message_id', sourceMessageId)
         .maybeSingle();
@@ -392,6 +547,9 @@ export function createSupabasePaymentProofRepository(
         capture_claimed_at: string | null;
         media_mime_type: string | null;
         media_byte_size: number | null;
+        attempt_id: string | null;
+        match_method: PaymentProofMatchMethod;
+        routing_exception: PaymentProofRoutingException | null;
       };
 
       return {
@@ -404,6 +562,9 @@ export function createSupabasePaymentProofRepository(
         captureClaimedAt: row.capture_claimed_at,
         mediaMimeType: row.media_mime_type,
         mediaByteSize: row.media_byte_size,
+        attemptId: row.attempt_id,
+        matchMethod: row.match_method,
+        routingException: row.routing_exception,
       };
     },
 

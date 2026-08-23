@@ -19,6 +19,10 @@ import {
   type WebhookEventStatus,
 } from './inbox';
 import { parseKapsoProvenance } from '@/lib/kapso/channel/provenance';
+import {
+  paymentProofReply,
+  type PaymentProofNoticeKind,
+} from '@/lib/payment-proof/late-notice';
 import type { ProvenanceMessage } from '@/lib/kapso/channel/provenance';
 import type { AgentChannelPort, HumanTakeoverResult } from '@/lib/agent/core/types';
 import type { ConfirmOrderInput, ConfirmOrderResult } from '@/lib/orders/confirm';
@@ -225,7 +229,21 @@ export interface PaymentProofIntake {
    * se guardó, pero el mensaje ERA un comprobante—, y un `skipped` no la tiene
    * nunca. Los códigos de error concretos siguen siendo asunto del intake.
    */
-  capture(message: ProvenanceMessage): Promise<{ result: string; proofId?: string }>;
+  capture(message: ProvenanceMessage): Promise<{
+    result: string;
+    proofId?: string;
+    /**
+     * ── 5D.9J ──
+     *
+     * Los dos campos que decide `paymentProofReply`, y los únicos que el
+     * webhook mira además de los dos de arriba. Opcionales para que un doble de
+     * test que no los ponga siga compilando: ausentes significan «captura
+     * normal», que es el comportamiento de 5D.8 sin cambios.
+     */
+    notifyLate?: boolean;
+    notifyLateAttempt?: boolean;
+    routingException?: string | null;
+  }>;
 }
 
 /**
@@ -240,6 +258,27 @@ export interface PaymentProofIntake {
 export interface PaymentProofAck {
   /** NUNCA lanza: devuelve siempre un desenlace. */
   sendReceipt(message: ProvenanceMessage): Promise<unknown>;
+}
+
+/**
+ * Aviso de pago fuera de plazo (5D.9J). SUSTITUYE al acuse, nunca se suma a él.
+ *
+ * Opcional como todo lo demás: sin él, un `expired_target` no recibe aviso
+ * tardío — y tampoco el acuse normal, porque quien decide es
+ * `paymentProofReply` y su respuesta no depende de qué puertos estén
+ * cableados. Callar es lo correcto: el archivo está guardado y visible en la
+ * bandeja de excepciones, y prometerle al cliente que su pedido va a empezar a
+ * prepararse sería mentirle.
+ */
+export interface PaymentProofLateNotice {
+  /**
+   * NUNCA lanza: devuelve siempre un desenlace.
+   *
+   * `kind` NO es opcional. Los dos textos dan consejos opuestos —uno pide
+   * rehacer el pedido, el otro pide esperar— así que dejar que el puerto lo
+   * adivine sería dejar abierta la posibilidad de decir lo contrario.
+   */
+  sendLateNotice(message: ProvenanceMessage, kind: PaymentProofNoticeKind): Promise<unknown>;
 }
 
 export interface HandleKapsoWebhookParams {
@@ -274,6 +313,8 @@ export interface HandleKapsoWebhookParams {
   paymentProof?: PaymentProofIntake;
   /** Acuse de recepción del comprobante (Fase 6D.2F.5D.8). Opcional. */
   paymentProofAck?: PaymentProofAck;
+  /** Aviso de pago fuera de plazo (Fase 6D.2F.5D.9J). Opcional. */
+  paymentProofLateNotice?: PaymentProofLateNotice;
 }
 
 const DUPLICATE: WebhookResult = {
@@ -755,29 +796,43 @@ async function processEnvelopes(
       // agente exactamente igual que antes de esta fase.
       proofConsumed = typeof captura.proofId === 'string' && captura.proofId !== '';
 
-      // ── Acuse al cliente (5D.8) ─────────────────────────────────────────
+      // ── Qué se le contesta al cliente (5D.8 · un solo mensaje desde 5D.9J) ─
       //
-      // SOLO con `captured`, que es el único desenlace que prueba las cuatro
-      // cosas a la vez: hubo asociación, se descargó el archivo, R2 lo guardó y
-      // el CAS de `markStored` lo selló en la fila. Cualquier otro resultado
-      // —`skipped`, `failed`, `lost_claim`— significa que algo de eso no pasó, y
-      // decirle al cliente «recibimos tu comprobante» sería mentirle.
+      // La decisión NO se toma aquí: sale entera de `paymentProofReply`, que es
+      // pura y está probada aparte. Aquí solo se ejecuta.
       //
-      // Y `already_captured` tampoco: es una REENTREGA del mismo WAMID. Ahí
-      // vive toda la idempotencia del acuse, sin columna ni tabla nueva —
-      // `captured` ocurre una sola vez por `source_message_id`, que es UNIQUE.
+      // Que sea UNA decisión y no dos condiciones sueltas es el punto: con dos
+      // mensajes posibles, dos condiciones podrían decir que sí a la vez y el
+      // cliente recibiría «vamos a preparar tu pedido» seguido de «el plazo ya
+      // terminó». Un solo `switch` no puede hacer eso.
       //
-      // Los tres `match_method` lo reciben, `ambiguous` incluido: el cliente
-      // mandó su comprobante y lo guardamos. Que no sepamos a cuál de sus
-      // pedidos abiertos corresponde es un problema nuestro, no suyo.
-      if (captura.result === 'captured' && params.paymentProofAck) {
-        // El puerto no lanza por contrato. El `try` es el cinturón: una
-        // excepción aquí reintentaría el envelope ENTERO por un mensaje de
-        // cortesía, y con él una captura que ya está hecha.
+      // Lo que NO cambió de 5D.8: solo `captured` produce mensaje —es el único
+      // desenlace que prueba asociación, descarga, R2 y sello a la vez— y
+      // `already_captured` no produce ninguno, que es donde vive toda la
+      // idempotencia del acuse: `captured` ocurre una sola vez por
+      // `source_message_id`, y ese UNIQUE es la garantía.
+      //
+      // Los dos puertos no lanzan por contrato. El `try` es el cinturón: una
+      // excepción aquí reintentaría el envelope ENTERO por un mensaje, y con él
+      // una captura que ya está hecha.
+      const respuesta = paymentProofReply(captura);
+
+      if (respuesta === 'ack' && params.paymentProofAck) {
         try {
           await params.paymentProofAck.sendReceipt(message);
         } catch {
           // Saneado a propósito: sin teléfono, sin WAMID, sin cuerpo.
+        }
+      } else if (respuesta !== 'silent' && params.paymentProofLateNotice) {
+        // `respuesta` ya está estrechada a los dos avisos tardíos, así que este
+        // mapeo es total: si mañana apareciera un tercer aviso, dejaría de
+        // compilar en vez de mandar el texto equivocado.
+        const kind: PaymentProofNoticeKind =
+          respuesta === 'late_attempt_notice' ? 'late_attempt' : 'expired_target';
+        try {
+          await params.paymentProofLateNotice.sendLateNotice(message, kind);
+        } catch {
+          // Igual que arriba: un aviso de cortesía no revierte evidencia.
         }
       }
     }

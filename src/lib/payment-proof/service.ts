@@ -23,6 +23,14 @@ import {
   type AckSendPort,
   type PaymentProofAckOutcome,
 } from './ack';
+import {
+  PAYMENT_PROOF_NOTICE_TEXT,
+  sendPaymentProofLateNotice,
+  type LateNoticeMemoryPort,
+  type LateNoticeOutcome,
+  type LateNoticeSendPort,
+  type PaymentProofNoticeKind,
+} from './late-notice';
 import { createSupabasePaymentProofRepository } from './repository';
 import { downloadPaymentProofMedia } from './media';
 import {
@@ -282,6 +290,105 @@ export function createPaymentProofAcceptedNotice(): PaymentProofAcceptedNoticePo
 
       // Ni teléfono, ni WAMID, ni texto, ni cuerpo de la respuesta de Kapso.
       log.info('payment_proof_accepted_notice', { result: outcome });
+
+      return outcome;
+    },
+  };
+}
+
+/**
+ * Aviso de pago fuera de plazo (Fase 6D.2F.5D.9J).
+ *
+ * Gemelo de `createPaymentProofAck` y no una variante suya: comparte los tres
+ * puertos —pausa, envío y memoria— porque la situación es la misma (lo dispara
+ * un mensaje del cliente y lo redacta el sistema), y cambia solo el texto y la
+ * etiqueta con la que queda en el historial.
+ *
+ * Quién lo llama y cuándo lo decide `paymentProofReply`, no este archivo. Aquí
+ * no hay ninguna regla de negocio: solo construcción.
+ */
+export interface PaymentProofLateNoticePort {
+  sendLateNotice(
+    message: ProvenanceMessage,
+    kind: PaymentProofNoticeKind,
+  ): Promise<LateNoticeOutcome>;
+}
+
+/**
+ * Etiqueta con la que cada aviso queda en el historial.
+ *
+ * Separadas a propósito: quien lea la conversación dentro de un mes tiene que
+ * poder distinguir «le dijimos que rehiciera el pedido» de «le dijimos que
+ * esperara», porque son consejos opuestos y el cliente actuó sobre uno de los
+ * dos.
+ */
+const NOTICE_ACTION: Readonly<Record<PaymentProofNoticeKind, string>> = Object.freeze({
+  expired_target: 'payment_proof_late_notice',
+  late_attempt: 'payment_proof_late_attempt_notice',
+});
+
+function lateNoticeSendPort(): LateNoticeSendPort {
+  return {
+    async send({ customerPhone, text, phoneNumberId }) {
+      try {
+        const res = await getKapsoClient().sendText(customerPhone, text, { phoneNumberId });
+        return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, wamid: null };
+      } catch {
+        // Sin `error.message`: podría traer detalle del cliente HTTP.
+        return { ok: false, wamid: null };
+      }
+    },
+  };
+}
+
+/**
+ * Memoria del aviso tardío. `action` propio: quien lea el historial dentro de un
+ * mes tiene que poder distinguir un acuse normal de un aviso de plazo vencido,
+ * y compartir etiqueta los volvería indistinguibles justo en los casos que más
+ * se van a revisar.
+ */
+function lateNoticeMemoryPort(): LateNoticeMemoryPort {
+  const store = createAgentStore(getSupabaseAdmin());
+
+  return {
+    async record({ customerPhone, providerMessageId, phoneNumberId, sentAt, kind }) {
+      const conversation = await store.upsertConversation({
+        customerPhone,
+        providerConversationId: null,
+        providerPhoneNumberId: phoneNumberId,
+      });
+
+      await store.insertMessage({
+        agentConversationId: conversation.id,
+        providerMessageId,
+        providerConversationId: null,
+        direction: 'outbound',
+        role: 'assistant',
+        actor: 'automation',
+        content: PAYMENT_PROOF_NOTICE_TEXT[kind],
+        contentType: 'text',
+        metadata: { action: NOTICE_ACTION[kind] },
+        messageTimestamp: sentAt,
+      });
+    },
+  };
+}
+
+export function createPaymentProofLateNotice(): PaymentProofLateNoticePort {
+  const pause = pausePort();
+  const send = lateNoticeSendPort();
+  const memory = lateNoticeMemoryPort();
+
+  return {
+    async sendLateNotice(message, kind) {
+      const outcome = await sendPaymentProofLateNotice(
+        message,
+        { pause, send, memory, clock: () => new Date() },
+        kind,
+      );
+
+      // Ni teléfono, ni WAMID, ni texto, ni cuerpo de la respuesta de Kapso.
+      log.info('payment_proof_late_notice', { result: outcome, kind });
 
       return outcome;
     },

@@ -13,11 +13,11 @@ import {
 import { PaymentProofInProgressError, PaymentProofRetryableError } from './errors';
 import type {
   ExistingProof,
-  InsertClaimResult,
   NewProofClaim,
   PaymentProofRepository,
+  RouteAndClaimResult,
 } from './repository';
-import type { OrderCandidate } from './association';
+import type { OrderCandidate, PriorSameFile } from './association';
 
 /**
  * INTAKE DE COMPROBANTES — la máquina de estados (Fase 6D.2F.5D.5).
@@ -36,6 +36,7 @@ const RECIBIDO = new Date('2026-08-21T18:00:00.000Z');
 const OPERATIVO = new Date('2026-08-21T18:00:05.000Z');
 const PROOF_ID = '11111111-2222-4333-8444-555555555555';
 const CREADO = '2026-08-21T18:00:05.000Z';
+const ATTEMPT_ID = '99999999-8888-4777-8666-555555555555';
 
 const REFS = {
   kapsoMediaUrl: 'https://app.kapso.ai/media/x',
@@ -96,6 +97,9 @@ function filaExistente(over: Partial<ExistingProof> = {}): ExistingProof {
     captureClaimedAt: OPERATIVO.toISOString(),
     mediaMimeType: 'image/jpeg',
     mediaByteSize: 3,
+    attemptId: null,
+    matchMethod: 'single_open_qr_order',
+    routingException: null,
     ...over,
   };
 }
@@ -113,7 +117,8 @@ interface Dobles {
 
 function dobles(options: {
   candidatos?: readonly OrderCandidate[];
-  insert?: InsertClaimResult;
+  previos?: readonly PriorSameFile[];
+  insert?: RouteAndClaimResult;
   existente?: ExistingProof | null;
   reclaimOk?: boolean;
   storedOk?: boolean;
@@ -139,7 +144,10 @@ function dobles(options: {
       estado.candidatosPedidos.push({ receivedAt: input.receivedAt });
       return options.candidatos ?? [candidatoAbierto()];
     },
-    async insertClaim(input) {
+    async findPriorSameFile() {
+      return options.previos ?? [];
+    },
+    async routeAndClaim(input) {
       estado.insertadas.push(input);
       return (
         options.insert ?? {
@@ -151,6 +159,13 @@ function dobles(options: {
             maxAttempts: 3,
             mediaMimeType: input.mediaMimeType,
             mediaByteSize: input.mediaByteSize,
+            // La RPC no degrada nada por defecto: devuelve lo que se le propuso.
+            attemptId: input.association.orderId === null ? null : ATTEMPT_ID,
+            matchMethod: input.association.match as never,
+            routingException: input.association.routingException,
+            attemptCreated: input.association.orderId !== null,
+            notifyLate: false,
+            notifyLateAttempt: false,
           },
         }
       );
@@ -224,7 +239,7 @@ describe('camino feliz', () => {
     const res = await capturePaymentProof(mensaje(), d.deps);
 
     expect(res).toMatchObject({ result: 'captured', proofId: PROOF_ID });
-    expect(d.insertadas[0].matchMethod).toBe('single_open_qr_order');
+    expect(d.insertadas[0].association.match).toBe('single_open_qr_order');
     expect(d.insertadas[0].contentType).toBe('image');
     expect(d.descargas).toBe(1);
     expect(d.subidas).toBe(1);
@@ -280,9 +295,12 @@ describe('camino feliz', () => {
     const res = await capturePaymentProof(mensaje(), d.deps);
 
     expect(res).toMatchObject({ result: 'captured' });
-    expect(d.insertadas[0].matchMethod).toBe('ambiguous');
-    expect(d.insertadas[0].orderId).toBeNull();
-    expect(d.insertadas[0].candidateCount).toBe(2);
+    // 5D.9J: dos QR abiertos DENTRO de la ventana automática ya no paran el
+    // routing. Se elige el de confirmación más reciente y se deja dicho que se
+    // eligió — `current_qr_order`, nunca `single_open_qr_order`.
+    expect(d.insertadas[0].association.match).toBe('current_qr_order');
+    expect(d.insertadas[0].association.orderId).not.toBeNull();
+    expect(d.insertadas[0].association.candidateCount).toBe(2);
   });
 });
 
@@ -373,9 +391,9 @@ describe('LOS DOS RELOJES', () => {
     await capturePaymentProof(mensaje(), ahora.deps);
     await capturePaymentProof(mensaje(), tarde.deps);
 
-    expect(tarde.insertadas[0].matchMethod).toBe(ahora.insertadas[0].matchMethod);
-    expect(tarde.insertadas[0].orderId).toBe(ahora.insertadas[0].orderId);
-    expect(tarde.insertadas[0].candidateCount).toBe(ahora.insertadas[0].candidateCount);
+    expect(tarde.insertadas[0].association.match).toBe(ahora.insertadas[0].association.match);
+    expect(tarde.insertadas[0].association.orderId).toBe(ahora.insertadas[0].association.orderId);
+    expect(tarde.insertadas[0].association.candidateCount).toBe(ahora.insertadas[0].association.candidateCount);
   });
 
   it('C · un webhook VIEJO con un claim RECIÉN creado sigue fresco', async () => {
@@ -504,7 +522,7 @@ describe('LOS DOS RELOJES', () => {
     const res = await capturePaymentProof(sinReloj, d.deps);
 
     expect(res).toMatchObject({ result: 'captured' });
-    expect(d.insertadas[0].matchMethod).toBe('reply_to_qr');
+    expect(d.insertadas[0].association.match).toBe('reply_to_qr');
     // `received_at` es NOT NULL: se usa el operativo y queda constancia.
     expect(d.insertadas[0].receivedAt.toISOString()).toBe(OPERATIVO.toISOString());
   });
@@ -682,6 +700,12 @@ describe('fallos de captura y propagación al inbox', () => {
           maxAttempts: 3,
           mediaMimeType: 'image/jpeg',
           mediaByteSize: 3,
+          attemptId: ATTEMPT_ID,
+          matchMethod: 'single_open_qr_order',
+          routingException: null,
+          attemptCreated: true,
+          notifyLate: false,
+          notifyLateAttempt: false,
         },
       },
       descarga: { ok: false, error: 'transient' },

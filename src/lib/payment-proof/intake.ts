@@ -1,12 +1,13 @@
 import type { ProvenanceMessage } from '@/lib/kapso/channel/provenance';
 import { isPaymentProofMime } from '@/lib/storage/object-key';
-import { resolveAssociation, type OrderCandidate } from './association';
+import type { PaymentProofRoutingException } from '@/types/database';
+import { resolveAssociation, type OrderCandidate, type PriorSameFile } from './association';
 import {
   isRetryableCaptureError,
   PaymentProofInProgressError,
   PaymentProofRetryableError,
 } from './errors';
-import type { ClaimedProof, PaymentProofRepository } from './repository';
+import type { PaymentProofRepository, RoutedClaim } from './repository';
 
 /**
  * INTAKE DE COMPROBANTES (Fase 6D.2F.5D.5).
@@ -58,9 +59,47 @@ export const PAYMENT_PROOF_CAPTURE_LEASE_MS = 60_000;
  * (15 s), con los dos intentos del SDK, no pasa de ~40 s.
  */
 
+/**
+ * Cuánto se suprime un SEGUNDO aviso de pago tardío al mismo teléfono.
+ *
+ * El problema que resuelve es de UX, no financiero: un cliente que manda tres
+ * archivos distintos fuera de plazo recibiría tres veces el mismo mensaje. Las
+ * otras dos repeticiones ya están cubiertas —el mismo WAMID por idempotencia,
+ * el mismo archivo por `duplicate`— y esta es la que quedaba.
+ *
+ * La decisión la toma la RPC bajo el lock del teléfono, no este módulo: si dos
+ * archivos tardíos llegaran a la vez, los dos leerían «no hay ninguno antes».
+ *
+ * Media hora porque cubre de sobra una tanda de envíos del mismo cliente sin
+ * llegar a silenciar un pago tardío genuinamente distinto horas después. Y la
+ * EVIDENCIA nunca se suprime: los tres archivos se guardan y los tres se ven en
+ * la bandeja de excepciones. Lo único que se agrupa es el aviso.
+ */
+export const LATE_NOTICE_SUPPRESSION_MS = 30 * 60 * 1000;
+
 export type IntakeOutcome =
   /** Guardado en R2 y la fila lo dice. */
-  | { result: 'captured'; proofId: string; matchMethod: string }
+  | {
+      result: 'captured';
+      proofId: string;
+      matchMethod: string;
+      /** `null` = el archivo no abrió ni se unió a ningún episodio de pago. */
+      attemptId: string | null;
+      /** Por qué no hay episodio. `null` en una captura normal. */
+      routingException: PaymentProofRoutingException | null;
+      /** ¿Le toca a ESTE archivo avisar de que el pago llegó fuera de plazo? */
+      notifyLate: boolean;
+      /**
+       * ¿Este archivo ABRIÓ un episodio tardío?
+       *
+       * El otro caso tardío, y el que faltaba hasta 5D.9J.1: una respuesta
+       * exacta al QR pasadas las 4 h SÍ abre episodio y SÍ se revisa, así que
+       * no puede recibir el texto de `expired_target` —que le pide al cliente
+       * volver a generar el pedido— ni el acuse normal, que le prometería que
+       * ya se está preparando.
+       */
+      notifyLateAttempt: boolean;
+    }
   /** No era un archivo que podamos tratar. Ninguna fila, ninguna descarga. */
   | { result: 'skipped'; reason: 'not_media' | 'unsupported_mime' | 'no_wamid' | 'no_match' }
   /** Una reentrega de algo ya guardado. Ni se descarga ni se sube otra vez. */
@@ -192,20 +231,41 @@ export async function capturePaymentProof(
   if (wamid === null) return { result: 'skipped', reason: 'no_wamid' };
 
   const receivedAt = eventTime(message);
-  const candidatos: readonly OrderCandidate[] = await deps.repository.findOrderCandidates({
-    customerPhone: message.customerPhone,
-    contextMessageId: message.contextMessageId ?? null,
-    receivedAt,
-  });
+
+  // Las dos lecturas son independientes: ni el conjunto de pedidos depende del
+  // sha ni al revés. En serie sumarían sus latencias por cada archivo entrante.
+  const [candidatos, previos]: [readonly OrderCandidate[], readonly PriorSameFile[]] =
+    await Promise.all([
+      deps.repository.findOrderCandidates({
+        customerPhone: message.customerPhone,
+        contextMessageId: message.contextMessageId ?? null,
+        receivedAt,
+      }),
+      // El sha llega EN EL WEBHOOK: reconocer un archivo repetido no cuesta ni
+      // una descarga. Sin sha no hay nada que comparar y no se consulta.
+      candidato.facts.sha256 === null
+        ? Promise.resolve<readonly PriorSameFile[]>([])
+        : deps.repository.findPriorSameFile({
+            customerPhone: message.customerPhone,
+            mediaSha256: candidato.facts.sha256,
+          }),
+    ]);
 
   const asociacion = resolveAssociation({
     customerPhone: message.customerPhone,
     contextMessageId: message.contextMessageId ?? null,
     receivedAt,
     orders: candidatos,
+    priorSameFile: previos,
   });
 
-  // Ningún pedido lo reclama. No se crea fila, no se descarga y no se sube.
+  // No teníamos NADA que ver con este archivo: ni un QR de este teléfono en la
+  // ventana de descubrimiento. No se crea fila, no se descarga y no se sube.
+  //
+  // Ojo con la diferencia respecto a `unresolved`: allí SÍ había algo nuestro
+  // —un pedido pagado, cerrado o fuera de plazo— y el archivo se guarda con su
+  // motivo. Aquí no había nada, y capturarlo sería capturar comprobantes
+  // globalmente.
   if (asociacion.match === 'no_match') return { result: 'skipped', reason: 'no_match' };
 
   // ── El almacenamiento se comprueba AQUÍ: ya sabemos que vamos a capturar ──
@@ -229,14 +289,20 @@ export async function capturePaymentProof(
 
   const operationalNow = deps.clock();
 
-  // ── EL CLAIM. El UNIQUE de `source_message_id` es quien lo concede ────────
-  const insertado = await deps.repository.insertClaim({
+  // ── EL CLAIM Y EL EPISODIO, EN UNA TRANSACCIÓN ────────────────────────────
+  //
+  // El UNIQUE de `source_message_id` sigue siendo quien concede el claim; lo
+  // que cambia es que ahora la resolución del episodio viaja con él. No pueden
+  // ir en dos llamadas: cada petición de PostgREST es su propia transacción, y
+  // un intento creado por una llamada cuyo claim pierde la siguiente quedaría
+  // huérfano — una tarea de pago sin dueño en el mostrador.
+  //
+  // La RPC puede DEGRADAR el veredicto de arriba: entre que el resolver decidió
+  // y el candado se echó, alguien puede haber aceptado el pago.
+  const reclamado = await deps.repository.routeAndClaim({
     sourceMessageId: wamid,
     customerPhone: message.customerPhone,
     contextMessageId: message.contextMessageId ?? null,
-    orderId: asociacion.orderId,
-    matchMethod: asociacion.match,
-    candidateCount: asociacion.candidateCount,
     contentType: candidato.contentType,
     mediaId: candidato.facts.mediaId,
     mediaSha256: candidato.facts.sha256,
@@ -248,10 +314,12 @@ export async function capturePaymentProof(
     // el nivel 1, que no mira relojes. Queda constancia de CUÁNDO se supo.
     receivedAt: receivedAt ?? operationalNow,
     claimedAt: operationalNow,
+    association: asociacion,
+    lateNoticeWindowMs: LATE_NOTICE_SUPPRESSION_MS,
   });
 
-  if (insertado.ok) {
-    return capturar(insertado.proof, candidato, deps);
+  if (reclamado.ok) {
+    return capturar(reclamado.proof, candidato, deps);
   }
 
   // ── Ya había fila: es una reentrega ───────────────────────────────────────
@@ -338,15 +406,40 @@ async function reclamarYCapturar(
       maxAttempts: fila.captureMaxAttempts,
       mediaMimeType: fila.mediaMimeType,
       mediaByteSize: fila.mediaByteSize,
+      // El routing YA se decidió cuando esta fila nació. Esto es un reintento
+      // de la CAPTURA, no una segunda adjudicación: la fila conserva su
+      // episodio y su motivo, y aquí no se vuelven a calcular.
+      attemptId: fila.attemptId,
+      matchMethod: fila.matchMethod,
+      routingException: fila.routingException,
+      attemptCreated: false,
+      // NUNCA en un reintento. Los dos avisos tardíos se deciden una sola vez,
+      // al reclamar; volver a mandarlos porque la descarga falló dos veces
+      // sería hacerle pagar al cliente nuestros reintentos.
+      notifyLate: false,
+      notifyLateAttempt: false,
     },
     candidato,
     deps,
   );
 }
 
-/** Descarga, comprueba y sube. Cierra siempre con un CAS. */
+/**
+ * Descarga, comprueba y sube. Cierra siempre con un CAS.
+ *
+ * ── El episodio existe ANTES de que existan los bytes, y está bien ─────────
+ *
+ * Si la descarga o R2 fallan, el intento de pago sigue ahí y sigue visible. No
+ * es una tarea fantasma: es un incidente. El cliente afirmó que pagó, y que no
+ * consiguiéramos su archivo hace la tarea MÁS urgente, no menos — el mostrador
+ * tiene que poder verla para pedirle que lo reenvíe.
+ *
+ * Esconder el intento hasta tener el archivo convertiría un fallo de descarga
+ * en un pago invisible, que es exactamente lo contrario de lo que persigue esta
+ * fase. El panel ya distingue `pending` de `unavailable` con `capture_status`.
+ */
 async function capturar(
-  proof: ClaimedProof,
+  proof: RoutedClaim,
   candidato: Candidate,
   deps: PaymentProofIntakeDeps,
 ): Promise<IntakeOutcome> {
@@ -391,7 +484,15 @@ async function capturar(
   // el mismo (la key es determinística), así que no hay nada que arreglar.
   if (!guardado) return { result: 'lost_claim', proofId: proof.proofId };
 
-  return { result: 'captured', proofId: proof.proofId, matchMethod: 'stored' };
+  return {
+    result: 'captured',
+    proofId: proof.proofId,
+    matchMethod: proof.matchMethod,
+    attemptId: proof.attemptId,
+    routingException: proof.routingException,
+    notifyLate: proof.notifyLate,
+    notifyLateAttempt: proof.notifyLateAttempt,
+  };
 }
 
 /**
@@ -402,7 +503,7 @@ async function capturar(
  * otro ya terminó bien — sería convertir el éxito de otro en un 500 nuestro.
  */
 async function cerrarConFallo(
-  proof: ClaimedProof,
+  proof: RoutedClaim,
   errorCode: string,
   deps: PaymentProofIntakeDeps,
 ): Promise<IntakeOutcome> {

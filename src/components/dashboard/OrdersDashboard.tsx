@@ -12,6 +12,7 @@ import { OrderFilters, type FilterState } from './OrderFilters';
 import { OrderList } from './OrderList';
 import { OrderDetailPanel } from './OrderDetailPanel';
 import { UnassignedProofsTray } from './UnassignedProofsTray';
+import { ExceptionTray } from './ExceptionTray';
 
 const POLL_MS = 12_000;
 /** Cada cuánto refresca el reloj compartido (tiempo de espera / expiración de "Nuevo"). */
@@ -301,6 +302,10 @@ export function OrdersDashboard({ initial, serverNow }: { initial: OrdersListRes
 
       {/* Bandeja de comprobantes sin asignar (5D.6). Ciclo propio de 30 s: NO
           entra en el polling de 12 s de los pedidos. */}
+      {/* Las excepciones van PRIMERO: un pago que llegó fuera de plazo o
+          contra un pedido ya cobrado es más urgente que uno que solo
+          espera saber a qué pedido pertenece. */}
+      <ExceptionTray />
       <UnassignedProofsTray />
 
       <div className="mb-4">

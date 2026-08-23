@@ -161,10 +161,52 @@ export type AgentControlSource = (typeof AGENT_CONTROL_SOURCES)[number];
 export const PAYMENT_PROOF_MATCH_METHODS = [
   'reply_to_qr',
   'single_open_qr_order',
+  // ── Añadidos en 5D.9J (0021) ──
+  //
+  //   `current_qr_order`  había DOS O MÁS QR abiertos dentro de la ventana
+  //                       automática y se eligió aquel cuya confirmación se
+  //                       envió más recientemente. Valor propio y no reuso de
+  //                       `single_open_qr_order`, que afirma «no había
+  //                       alternativa»: aquí sí la había y el sistema eligió.
+  //   `attached`          no eligió nada: el pedido ya tenía un episodio de
+  //                       pago ABIERTO y este archivo se unió a él. Lo escribe
+  //                       la RPC bajo lock, nunca el resolver puro.
+  //   `duplicate`         no eligió nada: es byte a byte otro archivo que ya
+  //                       recibimos del mismo teléfono, y hereda su episodio.
+  //   `unresolved`        no se pudo determinar ningún pedido. El motivo vive
+  //                       en `routing_exception`.
+  'current_qr_order',
+  'attached',
+  'duplicate',
   'ambiguous',
   'manual',
+  'unresolved',
 ] as const;
 export type PaymentProofMatchMethod = (typeof PAYMENT_PROOF_MATCH_METHODS)[number];
+
+/**
+ * POR QUÉ un comprobante NO tiene episodio de pago (0020).
+ *
+ * Ojo con la pregunta exacta: NO es «no sabemos de quién es». Es «no abre ni se
+ * une a ningún intento». A menudo solo se da lo segundo — el cliente puede
+ * haber señalado su pedido con toda claridad y aun así no haber nada que abrir.
+ *
+ * El dominio no es una lista de casos: es LA LISTA DE FILTROS que descartan un
+ * pedido en `esCandidatoAutomatico`, más una contradicción. Por eso ninguno es
+ * un cajón de sastre y cada uno responde a un predicado comprobable.
+ */
+export const PAYMENT_PROOF_ROUTING_EXCEPTIONS = [
+  /** El sha dice un pedido y la respuesta explícita dice otro. */
+  'signal_conflict',
+  /** Había QR, pero fuera de la ventana automática (dentro de la de descubrimiento). */
+  'expired_target',
+  /** El pedido ya tiene un pago que aceptó una persona. Cerrado. */
+  'payment_already_accepted',
+  /** El pedido está cancelado o entregado: ya no espera pago. */
+  'closed_order',
+] as const;
+export type PaymentProofRoutingException =
+  (typeof PAYMENT_PROOF_ROUTING_EXCEPTIONS)[number];
 
 /** Clase de archivo recibida. Es nuestra clasificación, no el MIME. */
 export const PAYMENT_PROOF_CONTENT_TYPES = ['image', 'document'] as const;
@@ -241,13 +283,40 @@ export const PAYMENT_PROOF_CLASSIFICATIONS = [
 ] as const;
 export type PaymentProofClassification = (typeof PAYMENT_PROOF_CLASSIFICATIONS)[number];
 
-/** La ÚNICA autoridad sobre el pago. Solo la escribe el dashboard. */
+/**
+ * La autoridad sobre el pago. Solo la escribe el dashboard.
+ *
+ * ⚠ Desde 5D.9J la autoridad ACTIVA vive en `payment_attempts.review_status`.
+ * La columna homónima de `payment_proofs` queda como histórico congelado: no se
+ * reescribe, no se lee para decidir y **no genera tareas nuevas**. El dominio
+ * es el mismo porque el backfill copió los valores tal cual.
+ */
 export const PAYMENT_PROOF_REVIEW_STATUSES = [
   'pending_review',
   'accepted',
   'rejected',
 ] as const;
 export type PaymentProofReviewStatus = (typeof PAYMENT_PROOF_REVIEW_STATUSES)[number];
+
+// ── Intentos de pago (0020) ──
+
+/**
+ * Si el episodio nació DENTRO DE PLAZO.
+ *
+ * Se calcula con dos datos y nada más:
+ *
+ *     received_at − confirmation.sent_at > QR_AUTO_MATCH_WINDOW_MS  →  'late'
+ *
+ * En particular NO depende de que el pedido tenga intentos rechazados
+ * anteriores: un `rejected` responde «¿puede volver a intentarlo?» —sí— pero no
+ * responde «¿sigue dentro de plazo?». Rechazar un comprobante no reenvía el QR
+ * ni reinicia su reloj.
+ *
+ * NO es `match_method`: aquel dice CÓMO se supo de qué pedido es, esto dice SI
+ * llegó a tiempo. Un comprobante puede tener identidad perfecta y llegar tarde.
+ */
+export const PAYMENT_ATTEMPT_OPENED_AS = ['normal', 'late'] as const;
+export type PaymentAttemptOpenedAs = (typeof PAYMENT_ATTEMPT_OPENED_AS)[number];
 
 // ── Filas ──
 
@@ -420,6 +489,45 @@ export interface AgentControlEvent {
   created_at: string;
 }
 
+// ── Fila de intentos de pago (0020) ──
+
+/**
+ * UN episodio de pago: llegó dinero (o eso dice el cliente), alguien lo mira
+ * UNA vez y decide UNA vez.
+ *
+ *     orders            qué pidió el cliente
+ *       ↓ 1:N
+ *     payment_attempts  UN episodio de pago · UNA decisión humana
+ *       ↓ 1:N
+ *     payment_proofs    UN archivo recibido · evidencia, nunca se borra
+ *
+ * Existe porque la revisión NO es una propiedad del archivo. Cuando un cliente
+ * manda tres archivos del mismo pago —una foto, un PDF, una captura— antes
+ * había tres tareas y nada impedía aceptar una y rechazar otra.
+ *
+ * Un pedido puede tener VARIOS intentos a lo largo del tiempo: rechazado,
+ * rechazado, aceptado. Pero como mucho UNO **vivo** —abierto o aceptado— y eso
+ * lo garantiza `uq_payment_attempts_live`, no el código.
+ */
+export interface PaymentAttempt {
+  id: string;
+  order_id: string;
+  /**
+   * Dígitos normalizados. Se DUPLICA respecto a `orders` a propósito: es el
+   * teléfono desde el que llegó el pago, y podría dejar de coincidir con el del
+   * pedido si algún día se editara. Son dos hechos distintos.
+   */
+  customer_phone: string;
+  /** TIEMPO DE EVENTO del primer archivo del episodio. Nunca `now()`. */
+  opened_at: string;
+  opened_as: PaymentAttemptOpenedAs;
+  /** LA AUTORIDAD HUMANA, y desde 5D.9J la única activa. Nunca la IA. */
+  review_status: PaymentProofReviewStatus;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 // ── Fila de comprobantes de pago (0017) ──
 
 /**
@@ -508,6 +616,28 @@ export interface PaymentProof {
    */
   analysis_next_attempt_at: string | null;
   analysis_completed_at: string | null;
+
+  // ── Episodio de pago (0020) ──
+
+  /**
+   * A qué EPISODIO pertenece este archivo. `null` = a ninguno.
+   *
+   * Las tareas del mostrador se leen de `payment_attempts`, así que un
+   * comprobante sin episodio no genera tarea. Después de 0023 eso solo puede
+   * ocurrir con `routing_exception` puesto o sin pedido: un archivo adjudicado
+   * jamás queda mudo.
+   */
+  attempt_id: string | null;
+  /**
+   * Este archivo es BYTE A BYTE otro que ya recibimos del mismo teléfono.
+   *
+   * NO es una clave de deduplicación destructiva: la fila duplicada existe, se
+   * conserva y guarda su propio WAMID. Lo único que cambia es que no abre una
+   * segunda tarea ni consume otro pedido.
+   */
+  duplicate_of_id: string | null;
+  /** Por qué no hay episodio. Ver `PAYMENT_PROOF_ROUTING_EXCEPTIONS`. */
+  routing_exception: PaymentProofRoutingException | null;
 
   detected_amount: number | null;
   /**
