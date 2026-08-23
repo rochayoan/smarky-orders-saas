@@ -214,11 +214,18 @@ export interface AcceptResult extends WebhookResult {
  */
 export interface PaymentProofIntake {
   /**
-   * `result` es lo ÚNICO que el webhook mira, y solo para una cosa: decidir si
-   * mandar el acuse. Se declara así de estrecho a propósito — el desenlace
-   * completo (proofId, códigos de error) es asunto del intake, no de aquí.
+   * El webhook mira DOS cosas y nada más:
+   *
+   *   `result`   para decidir si manda el acuse (solo `captured`).
+   *   `proofId`  para saber si este entrante PERTENECE al flujo de comprobantes.
+   *
+   * Que exista un `proofId` significa que hay una fila en `payment_proofs` para
+   * este WAMID, y eso solo ocurre cuando la asociación encontró pedido. Es la
+   * señal correcta y no `result`: un `failed` también tiene fila —el archivo no
+   * se guardó, pero el mensaje ERA un comprobante—, y un `skipped` no la tiene
+   * nunca. Los códigos de error concretos siguen siendo asunto del intake.
    */
-  capture(message: ProvenanceMessage): Promise<{ result: string }>;
+  capture(message: ProvenanceMessage): Promise<{ result: string; proofId?: string }>;
 }
 
 /**
@@ -662,6 +669,16 @@ interface EnvelopeResult {
    * puede abrir turno ni siquiera como último recurso.
    */
   channelEvent: boolean;
+  /**
+   * El flujo de comprobantes RECONOCIÓ este entrante y se lo queda (5D.9F).
+   *
+   * Capturar un comprobante es un camino determinístico de negocio, y como
+   * cualquier otro, lo que atiende ya no vuelve a interpretarse. Sin esto el
+   * cliente recibía dos respuestas contradictorias al mismo mensaje: primero
+   * «Recibimos tu comprobante», y un minuto después el agente diciendo que no
+   * podemos recibir comprobantes.
+   */
+  proofConsumed: boolean;
 }
 
 /**
@@ -719,8 +736,24 @@ async function processEnvelopes(
     // Y corre con independencia TOTAL del estado de la IA: capturar el
     // comprobante de un cliente es negocio. Que el agente esté apagado, pausado
     // o fuera de la allowlist no puede hacer que se pierda la prueba de un pago.
+    let proofConsumed = false;
     if (message !== null && params.paymentProof) {
       const captura = await params.paymentProof.capture(message);
+
+      // ── ¿Este entrante es un comprobante? (5D.9F) ────────────────────────
+      //
+      // Lo decide la EXISTENCIA de la fila, no el éxito de la captura. Hay
+      // `proofId` en `captured`, `already_captured`, `failed` y `lost_claim`;
+      // no lo hay en `skipped`, que es justo el desenlace de una foto normal.
+      //
+      // Por eso un `failed` también consume: el archivo no se guardó, pero el
+      // mensaje ERA un comprobante de un pedido real, y mientras el evento se
+      // reintenta el agente no puede meterse a opinar sobre el pago.
+      //
+      // Y una foto cualquiera —del local, de un producto, de lo que sea— sale
+      // por `skipped:no_match` sin fila, no consume nada, y sigue llegando al
+      // agente exactamente igual que antes de esta fase.
+      proofConsumed = typeof captura.proofId === 'string' && captura.proofId !== '';
 
       // ── Acuse al cliente (5D.8) ─────────────────────────────────────────
       //
@@ -756,7 +789,13 @@ async function processEnvelopes(
     // resultado REAL del pipeline. Si el determinístico lo atendió, ya está
     // atendido; si declinó, la pregunta que queda es si el agente puede leerlo.
     let kind: EnvelopeKind;
-    if (!deterministicDeclined(body)) kind = 'deterministic';
+    // Un comprobante capturado ES trabajo determinístico atendido, igual que un
+    // `nfm_reply` o una ubicación. Clasificarlo así no es una etiqueta cómoda:
+    // es lo que ya excluye del turno a todo lo que un camino de negocio resolvió
+    // —`pickTurnAnchor` filtra por `kind !== 'deterministic'`—, y reutilizarlo
+    // evita añadir una segunda regla de exclusión que pudiera divergir.
+    if (proofConsumed) kind = 'deterministic';
+    else if (!deterministicDeclined(body)) kind = 'deterministic';
     else if (message !== null && isAgentEligibleContent(message)) kind = 'eligible';
     else kind = 'silent';
 
@@ -770,6 +809,7 @@ async function processEnvelopes(
       // que no supimos leer el objeto `reaction` sigue siendo una reacción, y
       // callar ante lo que no entendemos es la dirección segura.
       channelEvent: isReactionType(ctx.messageType),
+      proofConsumed,
     });
   }
 
@@ -1253,8 +1293,13 @@ async function runBusiness(
       // tiene que mirar puede estar en otro elemento: en `[foto, "¿qué
       // hamburguesa es esta?"]` el ancla es el texto y la imagen es el otro.
       // Solo entrantes reales del cliente; lo determinístico ya se atendió.
+      // Los comprobantes capturados quedan FUERA del burst, no solo del ancla
+      // (5D.9F). El ancla decide de qué mensaje es el turno; el burst es lo que
+      // el modelo LEE. En `[comprobante, "ya pagué"]` el ancla sería el texto, y
+      // dejar la imagen dentro devolvería el mismo fallo por otra puerta: el
+      // modelo mirando un comprobante y opinando sobre el pago.
       const burst = results
-        .filter((r) => r.message !== null)
+        .filter((r) => r.message !== null && !r.proofConsumed)
         .map((r) => r.message!) as readonly ProvenanceMessage[];
       turn = await runAgentTurnSafely(params.agentChannel, anchor.message, burst);
     }
