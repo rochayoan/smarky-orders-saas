@@ -10,6 +10,7 @@ import { sendMenuCtaMessage } from '@/lib/kapso/send-menu-cta';
 import { createSupabaseOutboundStore } from '@/lib/orders/notifications/service';
 import { createAgentChannel } from '@/lib/agent/service';
 import { quoteDynamicDeliveryForOrder } from '@/lib/delivery/quote-service';
+import { createPaymentProofAck, createPaymentProofIntake } from '@/lib/payment-proof/service';
 import { createSupabaseDueSelector, createSupabaseWebhookStore } from '@/lib/webhook/store';
 import { handleInboxTick } from '@/lib/webhook/inbox-worker';
 
@@ -49,6 +50,12 @@ export async function POST(request: Request): Promise<Response> {
       selector: createSupabaseDueSelector(supabase),
       // EXACTAMENTE las mismas dependencias que el webhook: el recovery no
       // ejecuta una versión reducida del negocio, ejecuta el negocio.
+      //
+      // La afirmación de arriba dejó de ser cierta durante 5D.5, que añadió
+      // `paymentProof` solo a la ruta del webhook. El resultado era el peor modo
+      // de fallo posible: el recovery procesaba todo lo demás, marcaba el evento
+      // `processed` y el comprobante del cliente desaparecía sin error, sin log
+      // y sin fila. Cualquier puerto nuevo va a LAS DOS rutas o a ninguna.
       processing: {
         // El reproceso trabaja desde el `payload` guardado, así que no hay
         // request del que sacar cuerpo ni cabeceras. La firma ya se verificó
@@ -65,6 +72,12 @@ export async function POST(request: Request): Promise<Response> {
         quoteDynamicDelivery: quoteDynamicDeliveryForOrder,
         outbound: createSupabaseOutboundStore(supabase),
         agentChannel: createAgentChannel(),
+        // Fase 6D.2F.5D.9A: las MISMAS factories que la ruta del webhook, no una
+        // variante. La reejecución es segura porque `source_message_id` es
+        // UNIQUE: si la captura ya ocurrió, el intake devuelve `already_captured`
+        // y ni se sube un segundo objeto ni se saluda dos veces.
+        paymentProof: createPaymentProofIntake(),
+        paymentProofAck: createPaymentProofAck(),
       },
     };
   } catch {
