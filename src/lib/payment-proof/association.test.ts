@@ -4,6 +4,7 @@ import {
   QR_MATCH_FUTURE_SKEW_MS,
   QR_MATCH_WINDOW_MS,
   resolveAssociation,
+  structuralCandidates,
   type AssociationInput,
   type OrderCandidate,
 } from './association';
@@ -471,5 +472,121 @@ describe('pureza', () => {
     const input = entrada({ orders: [pedido({ orderId: 'a' }), pedido({ orderId: 'b' })] });
 
     expect(resolveAssociation(input)).toEqual(resolveAssociation(input));
+  });
+});
+
+describe('5D.9I — `structuralCandidates`: la lista que ve la persona', () => {
+  // La asignación manual enseña candidatos, y esa lista tiene que ser LA MISMA
+  // que produjo el `ambiguous`. Si se calculara con reglas propias, el panel
+  // ofrecería pedidos que la captura nunca consideró.
+
+  const A = pedido({ orderId: 'order-a' });
+  const B = pedido({ orderId: 'order-b' });
+
+  it('devuelve exactamente los que el nivel 2 habría contado', () => {
+    const input = entrada({ orders: [A, B] });
+
+    expect(structuralCandidates(input).map((c) => c.orderId)).toEqual(['order-a', 'order-b']);
+    // Y el resolver, con los mismos datos, dice `ambiguous` con ese conteo.
+    expect(resolveAssociation(input)).toEqual({
+      match: 'ambiguous',
+      orderId: null,
+      candidateCount: 2,
+    });
+  });
+
+  it('D. otro teléfono queda fuera de la lista', () => {
+    const ajeno = pedido({ orderId: 'order-b', customerPhone: OTRO_TELEFONO });
+
+    expect(structuralCandidates(entrada({ orders: [A, ajeno] })).map((c) => c.orderId)).toEqual([
+      'order-a',
+    ]);
+  });
+
+  it('E. un pedido en efectivo queda fuera', () => {
+    const cash = pedido({ orderId: 'order-b', paymentMethod: 'cash' });
+
+    expect(structuralCandidates(entrada({ orders: [A, cash] })).map((c) => c.orderId)).toEqual([
+      'order-a',
+    ]);
+  });
+
+  it('F. cancelled y delivered quedan fuera', () => {
+    for (const status of CLOSED_ORDER_STATUSES) {
+      const cerrado = pedido({ orderId: 'order-b', status });
+
+      expect(
+        structuralCandidates(entrada({ orders: [A, cerrado] })).map((c) => c.orderId),
+        status,
+      ).toEqual(['order-a']);
+    }
+  });
+
+  it('G. un pedido que ya tiene un pago ACEPTADO queda fuera', () => {
+    const pagado = pedido({ orderId: 'order-b', hasAcceptedProof: true });
+
+    expect(structuralCandidates(entrada({ orders: [A, pagado] })).map((c) => c.orderId)).toEqual([
+      'order-a',
+    ]);
+  });
+
+  it('sin confirmación enviada no hay QR que pagar', () => {
+    const sinQr = pedido({ orderId: 'order-b', confirmationSentAt: null });
+
+    expect(structuralCandidates(entrada({ orders: [A, sinQr] })).map((c) => c.orderId)).toEqual([
+      'order-a',
+    ]);
+  });
+
+  it('S. la lista depende del reloj DEL COMPROBANTE, no de `now()`', () => {
+    // Un comprobante de anteayer conserva sus candidatos si se mide con SU
+    // `received_at`. Medido con el reloj de ahora, la ventana ya caducó y la
+    // bandeja se convertiría en una trampa sin salida.
+    const anteayer = new Date(AHORA.getTime() - 48 * 60 * 60 * 1000);
+    const pedidoViejo = pedido({
+      orderId: 'order-viejo',
+      confirmationSentAt: new Date(anteayer.getTime() - 60 * 60 * 1000),
+    });
+
+    // Con el reloj del evento: sigue siendo candidato.
+    expect(
+      structuralCandidates(entrada({ receivedAt: anteayer, orders: [pedidoViejo] })),
+    ).toHaveLength(1);
+
+    // Con el reloj de ahora: habría desaparecido.
+    expect(structuralCandidates(entrada({ receivedAt: AHORA, orders: [pedidoViejo] }))).toEqual([]);
+  });
+
+  it('la ventana es la MISMA constante, no una copia más ancha', () => {
+    // 5D.9I decidió explícitamente NO crear una ventana manual más amplia.
+    const justo = pedido({
+      orderId: 'order-borde',
+      confirmationSentAt: new Date(AHORA.getTime() - QR_MATCH_WINDOW_MS),
+    });
+    const pasado = pedido({
+      orderId: 'order-fuera',
+      confirmationSentAt: new Date(AHORA.getTime() - QR_MATCH_WINDOW_MS - 1),
+    });
+
+    expect(structuralCandidates(entrada({ orders: [justo] }))).toHaveLength(1);
+    expect(structuralCandidates(entrada({ orders: [pasado] }))).toEqual([]);
+  });
+
+  it('tolera el mismo skew futuro y ni un milisegundo más', () => {
+    const dentro = pedido({
+      orderId: 'order-skew',
+      confirmationSentAt: new Date(AHORA.getTime() + QR_MATCH_FUTURE_SKEW_MS),
+    });
+    const fuera = pedido({
+      orderId: 'order-skew-2',
+      confirmationSentAt: new Date(AHORA.getTime() + QR_MATCH_FUTURE_SKEW_MS + 1),
+    });
+
+    expect(structuralCandidates(entrada({ orders: [dentro] }))).toHaveLength(1);
+    expect(structuralCandidates(entrada({ orders: [fuera] }))).toEqual([]);
+  });
+
+  it('sin reloj de evento no hay lista', () => {
+    expect(structuralCandidates(entrada({ receivedAt: null, orders: [A, B] }))).toEqual([]);
   });
 });

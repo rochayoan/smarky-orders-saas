@@ -40,11 +40,24 @@ export function isReviewDecision(value: unknown): value is ReviewDecision {
 }
 
 /**
- * Los dos `match_method` que significan «este comprobante pertenece a un pedido
- * concreto». `ambiguous` queda fuera a propósito: es el tercero del dominio de
- * 0017 y el único que va con `order_id NULL`.
+ * Los `match_method` que significan «este comprobante pertenece a un pedido
+ * concreto». `ambiguous` queda fuera a propósito: es el único del dominio que va
+ * con `order_id NULL`.
+ *
+ * `manual` (0019) ENTRA, y omitirlo sería un fallo silencioso: la UI enseña los
+ * botones cuando `matchMethod !== 'ambiguous'`, así que un comprobante asignado
+ * a mano mostraría «Confirmar pago» y el CAS lo rechazaría con `unassigned` al
+ * pulsarlo. Botones que se ven y no funcionan — la clase de error que solo
+ * aparece cuando alguien lo usa de verdad.
+ *
+ * Que un humano eligiera el pedido no lo hace menos asignado que si lo hubiera
+ * deducido el sistema; al contrario, es la evidencia más fuerte de las tres.
  */
-export const ASSIGNED_MATCH_METHODS = ['reply_to_qr', 'single_open_qr_order'] as const;
+export const ASSIGNED_MATCH_METHODS = [
+  'reply_to_qr',
+  'single_open_qr_order',
+  'manual',
+] as const;
 
 /** Identificador de comprobante. Es un handle, JAMÁS una autorización. */
 export const PROOF_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -1,4 +1,4 @@
-import type { OrderStatus, PaymentMethod, PaymentProofMatchMethod } from '@/types/database';
+import type { OrderStatus, PaymentMethod } from '@/types/database';
 
 /**
  * ASOCIACIÓN DE UN COMPROBANTE CON UN PEDIDO — módulo PURO (Fase 6D.2F.5D.4).
@@ -51,8 +51,21 @@ import type { OrderStatus, PaymentMethod, PaymentProofMatchMethod } from '@/type
  * cancelado de hace tres días no es evidencia de nada.
  */
 
-/** `match_method` de 0017 más el caso en el que no se crea ninguna fila. */
-export type AssociationMatch = PaymentProofMatchMethod | 'no_match';
+/**
+ * Lo que este resolver puede concluir: los tres `match_method` AUTOMÁTICOS de
+ * 0017 más el caso en el que no se crea ninguna fila.
+ *
+ * NO se deriva de `PaymentProofMatchMethod`. Desde 0019 ese dominio incluye
+ * también `manual`, que nace de una decisión humana en el panel y que este
+ * módulo no puede producir jamás. Escribirlo como `PaymentProofMatchMethod |
+ * 'no_match'` haría que el tipo admitiera un valor imposible en cuanto alguien
+ * ampliara el dominio de la base — que es exactamente lo que acaba de pasar.
+ */
+export type AssociationMatch =
+  | 'reply_to_qr'
+  | 'single_open_qr_order'
+  | 'ambiguous'
+  | 'no_match';
 
 /**
  * VENTANA DEL NIVEL 2. Vive en TypeScript y NO como CHECK de la base.
@@ -233,6 +246,31 @@ function esCandidatoEstructural(order: OrderCandidate, input: AssociationInput):
 }
 
 /**
+ * Los pedidos que ESTRUCTURALMENTE podrían estar esperando este pago.
+ *
+ * Es el nivel 2 sin el veredicto: la misma política, expuesta como lista. Existe
+ * porque la asignación manual de 0019 necesita enseñarle candidatos a una
+ * persona, y esa lista tiene que ser LA MISMA que produjo el `ambiguous`. Si se
+ * calculara con reglas propias, el panel ofrecería pedidos que la captura nunca
+ * consideró, o escondería los que sí.
+ *
+ * ── El `receivedAt` que se pase aquí decide todo ────────────────────────────
+ *
+ * Para reconstruir los candidatos de un comprobante hay que pasar SU
+ * `received_at`, nunca `now()`. Con el reloj de ahora, un comprobante de
+ * anteayer se quedaría sin candidatos por caducidad de la ventana y la bandeja
+ * se volvería una trampa sin salida. Con el reloj del evento, la lista de un
+ * comprobante es estable: los mismos candidatos hoy y dentro de una semana.
+ *
+ * Lo que sí puede cambiar con el tiempo es que un candidato deje de serlo
+ * —cancelado, entregado, o con un pago ya aceptado—. Eso es correcto y es
+ * fail-closed: desaparece de la lista.
+ */
+export function structuralCandidates(input: AssociationInput): readonly OrderCandidate[] {
+  return input.orders.filter((o) => esCandidatoEstructural(o, input));
+}
+
+/**
  * Decide a qué pedido pertenece el comprobante.
  *
  * NUNCA elige entre varios. Con dos o más candidatos devuelve `ambiguous` con el
@@ -271,7 +309,7 @@ export function resolveAssociation(input: AssociationInput): AssociationResult {
   }
 
   // ── NIVEL 2 · ningún pedido lo reclamó: ¿cuáles podrían? ──────────────────
-  const candidatos = input.orders.filter((o) => esCandidatoEstructural(o, input));
+  const candidatos = structuralCandidates(input);
 
   if (candidatos.length === 0) {
     return { match: 'no_match', orderId: null, candidateCount: 0 };

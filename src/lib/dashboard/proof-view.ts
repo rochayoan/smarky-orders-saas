@@ -229,6 +229,9 @@ export const PROOF_MATCH_LABEL: Readonly<Record<PaymentProofMatchMethod, string>
   reply_to_qr: 'Vinculado por respuesta al QR',
   single_open_qr_order: 'Vinculado por pedido único abierto',
   ambiguous: 'Sin asignar',
+  // 0019. Se dice que fue una persona: quien mire este pedido mañana tiene que
+  // poder distinguir lo que dedujo el sistema de lo que decidió alguien.
+  manual: 'Asignado manualmente',
 });
 
 /**

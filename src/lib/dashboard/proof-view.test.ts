@@ -364,11 +364,14 @@ describe('proof-view — etiquetas de vínculo y revisión', () => {
     expect(PROOF_MATCH_LABEL.reply_to_qr).toBe('Vinculado por respuesta al QR');
     expect(PROOF_MATCH_LABEL.single_open_qr_order).toBe('Vinculado por pedido único abierto');
     expect(PROOF_MATCH_LABEL.ambiguous).toBe('Sin asignar');
+    // 5D.9I. Dice que fue una persona, no el sistema.
+    expect(PROOF_MATCH_LABEL.manual).toBe('Asignado manualmente');
   });
 
-  it('los tres estados de revisión existen y ninguno es un botón', () => {
-    // 5D.6 solo MUESTRA. Confirmar/Rechazar es 5D.8.
-    expect(Object.keys(PROOF_MATCH_LABEL)).toHaveLength(3);
+  it('el dominio entero tiene etiqueta y ninguna es un botón', () => {
+    // Cuatro desde 5D.9I. El número importa: si el dominio creciera sin
+    // etiqueta, `PROOF_MATCH_LABEL[m]` devolvería `undefined` en pantalla.
+    expect(Object.keys(PROOF_MATCH_LABEL)).toHaveLength(4);
     expect(toProofView(fila({ review_status: 'accepted', reviewed_at: AYER }), AHORA)).toMatchObject(
       { reviewStatus: 'accepted', reviewedAt: AYER },
     );

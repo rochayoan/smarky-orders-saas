@@ -9,6 +9,16 @@ import {
   type UnassignedProofView,
 } from './proof-view';
 import { ASSIGNED_MATCH_METHODS, type ProofReviewPort, type ReviewRow } from './proof-review';
+import {
+  isAssignable,
+  type AssignmentCandidate,
+  type ProofAssignmentPort,
+} from './proof-assignment';
+import {
+  createSupabasePaymentProofRepository,
+  structuralBounds,
+} from '@/lib/payment-proof/repository';
+import { structuralCandidates } from '@/lib/payment-proof/association';
 import type { ProofFileRow, ProofStreamResult } from './proofs-handler';
 
 /**
@@ -254,4 +264,185 @@ export async function openProofStream(storageKey: string): Promise<ProofStreamRe
   }
 
   return { ok: true, body: result.body, byteSize: result.byteSize };
+}
+
+/**
+ * Puerto de ASIGNACIÓN MANUAL (5D.9I). La segunda —y última— escritura del
+ * dashboard sobre `payment_proofs`, y la única que pasa por una RPC.
+ *
+ * Por qué RPC y no `.update()`: la pregunta «¿sigue siendo este pedido un
+ * candidato válido?» necesita mirar `orders`, `order_notifications` y
+ * `payment_proofs` a la vez, y PostgREST no puede meter eso en el WHERE de un
+ * UPDATE. Sin la transacción habría que leer primero y escribir después,
+ * dejando un hueco en el que el pedido puede ser cancelado o recibir un pago
+ * aceptado. `assign_payment_proof_to_order` de 0019 cierra ese hueco.
+ *
+ * El teléfono del comprobante se usa AQUÍ DENTRO para reconstruir los
+ * candidatos y no sale: `CandidateLoad` no lo transporta.
+ */
+export function createSupabaseProofAssignmentPort(
+  client: SupabaseClient = getSupabaseAdmin(),
+): ProofAssignmentPort {
+  return {
+    async loadCandidates(proofId) {
+      const { data, error } = await client
+        .from('payment_proofs')
+        .select('id,customer_phone,received_at,match_method,review_status,order_id')
+        .eq('id', proofId)
+        .maybeSingle();
+
+      if (error) throw new Error('proof_assign_lookup_failed');
+      if (data === null) return null;
+
+      const fila = data as unknown as {
+        customer_phone: string;
+        received_at: string;
+        match_method: string;
+        review_status: string;
+        order_id: string | null;
+      };
+
+      const receivedAt = new Date(fila.received_at);
+      const { lower, upper } = structuralBounds(receivedAt);
+
+      // Ya tiene pedido: no hay nada que elegir. Se devuelve el estado —con el
+      // número del pedido real, para poder explicar el conflicto— y ni siquiera
+      // se pagan las consultas de candidatos.
+      if (fila.order_id !== null) {
+        const { data: pedido } = await client
+          .from('orders')
+          .select('order_number')
+          .eq('id', fila.order_id)
+          .maybeSingle();
+
+        return {
+          current: {
+            matchMethod: fila.match_method,
+            reviewStatus: fila.review_status,
+            orderId: fila.order_id,
+            orderNumber: (pedido as { order_number: string } | null)?.order_number ?? null,
+          },
+          confirmationFrom: lower,
+          confirmationTo: upper,
+          candidates: [],
+        };
+      }
+
+      const current = {
+        matchMethod: fila.match_method,
+        reviewStatus: fila.review_status,
+        orderId: null,
+        orderNumber: null,
+      };
+      const vacio = {
+        current,
+        confirmationFrom: lower,
+        confirmationTo: upper,
+        candidates: [],
+      };
+
+      if (!isAssignable(current)) return vacio;
+
+      // ── Reconstrucción con EL RELOJ DEL COMPROBANTE ─────────────────────────
+      //
+      // `receivedAt` sale de la fila, nunca de `Date.now()`. Con el reloj de
+      // ahora, un comprobante de anteayer se quedaría sin candidatos por
+      // caducidad de la ventana y la bandeja sería una trampa sin salida.
+      //
+      // `contextMessageId: null` porque justamente no hubo respuesta al QR: por
+      // eso quedó ambiguo. Así la consulta A del repositorio ni se ejecuta.
+      const repo = createSupabasePaymentProofRepository(client);
+      const encontrados = await repo.findOrderCandidates({
+        customerPhone: fila.customer_phone,
+        contextMessageId: null,
+        receivedAt,
+      });
+
+      // El MISMO predicado que produjo el `ambiguous`. Aquí no se reescribe
+      // ninguna regla: si un pedido fue cancelado, entregado o ya tiene un pago
+      // aceptado, desaparece de la lista. Fail-closed.
+      const vivos = structuralCandidates({
+        customerPhone: fila.customer_phone,
+        contextMessageId: null,
+        receivedAt,
+        orders: encontrados,
+      });
+
+      if (vivos.length === 0) return vacio;
+
+      // Solo ahora se piden los datos de PRESENTACIÓN, y solo de los que
+      // sobrevivieron: número, total y nada más. Ni teléfono, ni WAMID de la
+      // notificación, ni columnas internas.
+      const { data: pedidos, error: errorPedidos } = await client
+        .from('orders')
+        .select('id,order_number,total_amount')
+        .in(
+          'id',
+          vivos.map((c) => c.orderId),
+        );
+
+      if (errorPedidos) throw new Error('proof_assign_orders_failed');
+
+      const porId = new Map(
+        ((pedidos ?? []) as unknown as Array<{
+          id: string;
+          order_number: string;
+          total_amount: number | string;
+        }>).map((p) => [p.id, p]),
+      );
+
+      const candidates: AssignmentCandidate[] = [];
+      for (const c of vivos) {
+        const p = porId.get(c.orderId);
+        // Sin fila de pedido no se puede enseñar nada reconocible. Antes que
+        // ofrecer un botón con un UUID, se omite.
+        if (p === undefined || c.confirmationSentAt === null) continue;
+        candidates.push({
+          orderId: c.orderId,
+          orderNumber: p.order_number,
+          totalAmount: Number(p.total_amount),
+          confirmationSentAt: c.confirmationSentAt.toISOString(),
+        });
+      }
+
+      // Más reciente primero: es el orden en que la persona los reconoce.
+      candidates.sort((a, b) => b.confirmationSentAt.localeCompare(a.confirmationSentAt));
+
+      return { current, confirmationFrom: lower, confirmationTo: upper, candidates };
+    },
+
+    async assign({ proofId, orderId, confirmationFrom, confirmationTo }) {
+      // Los límites los calcula el servidor a partir de `received_at`. NUNCA
+      // llegan del navegador: son la política de 24 h, y dejar que el cliente
+      // la propusiera sería dejarle ensanchar la ventana a su gusto.
+      const { data, error } = await client.rpc('assign_payment_proof_to_order', {
+        p_proof_id: proofId,
+        p_order_id: orderId,
+        p_confirmation_from: confirmationFrom.toISOString(),
+        p_confirmation_to: confirmationTo.toISOString(),
+      });
+
+      if (error) throw new Error('proof_assign_failed');
+
+      const r = (data ?? {}) as {
+        assigned?: boolean;
+        reason?: string;
+        order_number?: string | null;
+      };
+
+      if (r.assigned === true) return { assigned: true, orderNumber: r.order_number ?? '' };
+
+      const orderNumber = r.order_number ?? null;
+      switch (r.reason) {
+        case 'repeated':
+          return { assigned: false, reason: 'repeated', orderNumber };
+        case 'not_candidate':
+          return { assigned: false, reason: 'not_candidate' };
+        case 'not_found':
+          return { assigned: false, reason: 'not_found' };
+        default:
+          return { assigned: false, reason: 'conflict', orderNumber };
+      }
+    },
+  };
 }

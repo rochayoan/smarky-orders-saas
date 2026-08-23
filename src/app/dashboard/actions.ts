@@ -12,7 +12,17 @@ import {
 } from '@/lib/dashboard/auth';
 import { createOrdersRepository } from '@/lib/dashboard/orders-repository';
 import { createSupabaseOrdersDataSource } from '@/lib/dashboard/data-source';
-import { createSupabaseProofReviewPort } from '@/lib/dashboard/proofs-data-source';
+import {
+  createSupabaseProofAssignmentPort,
+  createSupabaseProofReviewPort,
+  UNASSIGNED_TRAY_LIMIT,
+} from '@/lib/dashboard/proofs-data-source';
+import {
+  assignProof,
+  ASSIGN_ID_PATTERN,
+  type AssignFailure,
+  type AssignmentCandidate,
+} from '@/lib/dashboard/proof-assignment';
 import {
   PROOF_ID_PATTERN,
   isReviewDecision,
@@ -148,5 +158,98 @@ export async function reviewPaymentProofAction(
     return { ok: false, reason: outcome.reason, current: outcome.current };
   } catch {
     return { ok: false, reason: 'error' };
+  }
+}
+
+export type AssignProofActionResult =
+  | { ok: true; orderNumber: string; repeated: boolean }
+  | { ok: false; reason: AssignFailure; currentOrderNumber?: string };
+
+/**
+ * Asignacion manual de un comprobante ambiguo (Fase 6D.2F.5D.9I).
+ *
+ * La SEGUNDA escritura del dashboard sobre `payment_proofs`, y la unica que
+ * pasa por una RPC. Responde «de que pedido es este comprobante», no «este pago
+ * es bueno»: al terminar, `review_status` sigue `pending_review` y hace falta la
+ * misma decision humana de 5D.8.
+ *
+ * NO manda WhatsApp. El cliente ya recibio el acuse cuando llego el
+ * comprobante, y el aviso de pago confirmado cuelga exclusivamente de
+ * `reviewPaymentProofAction`. Tampoco toca `orders.status`.
+ *
+ * El navegador PROPONE `orderId`; el servidor lo demuestra dos veces: contra la
+ * lista de candidatos recalculada aqui, y otra vez dentro de la transaccion de
+ * la RPC, que es la que de verdad manda.
+ */
+export async function assignPaymentProofAction(
+  proofId: string,
+  orderId: string,
+): Promise<AssignProofActionResult> {
+  if (!(await hasValidSession())) return { ok: false, reason: 'unauthorized' };
+  if (typeof proofId !== 'string' || !ASSIGN_ID_PATTERN.test(proofId)) {
+    return { ok: false, reason: 'not_found' };
+  }
+  if (typeof orderId !== 'string' || !ASSIGN_ID_PATTERN.test(orderId)) {
+    return { ok: false, reason: 'invalid_input' };
+  }
+
+  try {
+    const outcome = await assignProof(proofId, orderId, {
+      port: createSupabaseProofAssignmentPort(),
+    });
+
+    if (outcome.ok) {
+      revalidatePath('/dashboard');
+      return { ok: true, orderNumber: outcome.orderNumber, repeated: outcome.repeated };
+    }
+    return {
+      ok: false,
+      reason: outcome.reason,
+      ...(outcome.currentOrderNumber !== undefined
+        ? { currentOrderNumber: outcome.currentOrderNumber }
+        : {}),
+    };
+  } catch {
+    return { ok: false, reason: 'error' };
+  }
+}
+
+export type ProofCandidatesActionResult =
+  | { ok: true; candidates: Record<string, AssignmentCandidate[]> }
+  | { ok: false };
+
+/**
+ * Candidatos de los comprobantes sin asignar, para pintar la bandeja (5D.9I).
+ *
+ * Lectura, no mutacion. Va por Server Action y NO dentro del endpoint que
+ * refresca la bandeja cada 30 s: reconstruir candidatos son tres consultas por
+ * comprobante, y meterlas en el ciclo de polling encarecaria una vista que casi
+ * siempre esta vacia. Se piden una vez, cuando alguien ABRE la bandeja.
+ *
+ * Devuelve solo lo que la pantalla necesita —numero, total y hora del QR—.
+ * Nunca telefono, ni WAMID de la notificacion, ni columnas internas.
+ */
+export async function listProofCandidatesAction(
+  proofIds: string[],
+): Promise<ProofCandidatesActionResult> {
+  if (!(await hasValidSession())) return { ok: false };
+  if (!Array.isArray(proofIds)) return { ok: false };
+
+  // Cota dura: la bandeja muestra como mucho `UNASSIGNED_TRAY_LIMIT`, asi que
+  // una peticion con mas ids no viene de nuestra pantalla.
+  const ids = proofIds
+    .filter((id): id is string => typeof id === 'string' && ASSIGN_ID_PATTERN.test(id))
+    .slice(0, UNASSIGNED_TRAY_LIMIT);
+
+  try {
+    const port = createSupabaseProofAssignmentPort();
+    const candidates: Record<string, AssignmentCandidate[]> = {};
+    for (const id of ids) {
+      const load = await port.loadCandidates(id);
+      if (load !== null) candidates[id] = [...load.candidates];
+    }
+    return { ok: true, candidates };
+  } catch {
+    return { ok: false };
   }
 }

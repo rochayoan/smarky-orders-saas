@@ -86,6 +86,35 @@ describe('seguridad — el dashboard no altera notificaciones ni alertas', () =>
     // El texto es una constante, no algo que redacte un modelo.
     expect(notice).toContain("const PAYMENT_ACCEPTED_NOTICE_TEXT = 'Pago confirmado");
     expect(notice).not.toMatch(/openai|OPENAI|model/i);
+
+    // 5D.9I: la asignación manual NO abre un segundo saliente. El cliente ya
+    // recibió el acuse al mandar el comprobante; asignarlo a un pedido es una
+    // decisión interna y no le cambia nada a él.
+    const asignar = actions.slice(
+      actions.indexOf('export async function assignPaymentProofAction'),
+      actions.indexOf('export type ProofCandidatesActionResult'),
+    );
+    expect(asignar).not.toContain('Notice');
+    expect(asignar).not.toContain('notify');
+    expect(asignar).not.toMatch(/@\/lib\/kapso|sendText|sendMessage/);
+  });
+
+  it('5D.9I: el módulo de asignación no conoce ningún transporte de mensajes', () => {
+    // No basta con que la acción no llame a nadie: el módulo puro tampoco debe
+    // tener por dónde. Sin puerto de envío, no hay forma de añadirlo por
+    // descuido en una fase futura sin que este test lo diga.
+    // Se miran solo las LÍNEAS DE CÓDIGO: los comentarios de ese módulo
+    // explican precisamente que no se manda ningún WhatsApp, y buscarlos ahí
+    // haría fallar el test por decir la verdad.
+    const assignment = read('./proof-assignment.ts')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+
+    expect(assignment).not.toMatch(/@\/lib\/kapso|sendText|sendMessage|whatsapp/i);
+    expect(assignment).not.toContain('notify');
+    // Y tampoco toca el estado del pedido.
+    expect(assignment).not.toContain('preparing');
+    expect(assignment).not.toMatch(/orders\.status|updateStatus/);
   });
 
   it('5D.9H: el aviso no expone datos del pago ni del cliente', () => {

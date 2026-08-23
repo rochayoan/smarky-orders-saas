@@ -226,20 +226,46 @@ describe('5D.6 — bandeja de comprobantes sin asignar', () => {
     expect(tray).toContain('Ver');
   });
 
-  it('no sugiere pedidos, no infiere montos y no permite asignar', () => {
+  it('5D.9I: ya permite asignar, pero NO sugiere ni infiere nada', () => {
+    // Hasta 5D.9I la bandeja solo enseñaba, y este test congelaba eso. La fase
+    // levantó la restricción a propósito —un `ambiguous` no podía salir de la
+    // bandeja de ninguna manera—, así que aquí se acota lo que sí cambió.
     const tray = comp('UnassignedProofsTray');
 
-    // Sin JSX de asignación ni de montos. Se comprueba lo que se RENDERIZA —el
-    // contenido de las llaves— y no las palabras del fuente: un comentario que
-    // explique por qué no se asigna no puede hacer fallar esto.
-    const renderizado = [...tray.matchAll(/\{([^{}]*)\}/g)].map((m) => m[1]).join(' ');
+    // Puede asignar…
+    expect(tray).toContain('assignPaymentProofAction');
 
-    expect(renderizado).not.toContain('asignar');
-    expect(renderizado).not.toContain('sugerid');
-    expect(tray).not.toMatch(/>\s*Asignar\s*</);
-    expect(tray).not.toContain('formatMoney');
-    expect(tray).not.toContain('ORD-');
-    expect(tray).not.toContain('Bs');
+    // …pero la lista de pedidos la calcula el SERVIDOR. La bandeja no adivina
+    // candidatos ni deduce a cuál pertenece: pinta lo que le dan.
+    expect(tray).toContain('listProofCandidatesAction');
+    expect(tray).not.toContain('sugerid');
+    expect(tray).not.toMatch(/\.filter\(|\.sort\(\s*\(a, b\)\s*=>\s*a\.total/);
+
+    // El monto que se ve es `totalAmount` del pedido, dato de la base. NUNCA
+    // sale de leer el comprobante: eso era 5D.7, que sigue pausada.
+    expect(tray).toContain('formatMoney(candidate.totalAmount)');
+    expect(tray).not.toMatch(/detected_amount|detectedAmount|analysis_/);
+
+    // Y sigue sin enseñar el teléfono completo.
+    expect(tray).toContain('p.customerPhoneMasked');
+    expect(tray).not.toContain('customerPhone}');
+  });
+
+  it('5D.9I: asignar nunca ocurre con un solo clic', () => {
+    // Es irreversible en este MVP: no existe desasignar ni cambiar de pedido.
+    const tray = comp('UnassignedProofsTray');
+
+    // El botón de cada candidato solo ARMA la confirmación.
+    expect(tray).toMatch(/onPick=\{\(\)\s*=>\s*\n?\s*setPendiente\(/);
+    // Y la llamada real cuelga del botón de confirmar, no del de elegir.
+    expect(tray).toContain('onClick={() => void asignar(confirmando)}');
+    expect(tray).toContain('assignConfirmPrompt(confirmando.orderNumber)');
+  });
+
+  it('5D.9I: la bandeja no manda WhatsApp al asignar', () => {
+    const tray = comp('UnassignedProofsTray');
+
+    expect(tray).not.toMatch(/@\/lib\/kapso|sendText|notify/);
   });
 
   it('solo pide ambiguous sin pedido, y como mucho 20', async () => {

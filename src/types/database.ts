@@ -152,11 +152,17 @@ export type AgentControlSource = (typeof AGENT_CONTROL_SOURCES)[number];
  *   `ambiguous`             había dos o más. NO se elige ninguno y `order_id`
  *                           queda `null`: adjudicar al azar sería peor que no
  *                           adjudicar.
+ *   `manual`                una persona del panel adjudicó un `ambiguous` a uno
+ *                           de sus candidatos (0019). Valor propio y no reuso
+ *                           de `single_open_qr_order`: aquel significa «el
+ *                           sistema lo dedujo», y confundirlos borraría para
+ *                           siempre la diferencia con «alguien lo decidió».
  */
 export const PAYMENT_PROOF_MATCH_METHODS = [
   'reply_to_qr',
   'single_open_qr_order',
   'ambiguous',
+  'manual',
 ] as const;
 export type PaymentProofMatchMethod = (typeof PAYMENT_PROOF_MATCH_METHODS)[number];
 

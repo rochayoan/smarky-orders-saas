@@ -83,10 +83,15 @@ describe('5D.8 — el dominio de la decisión', () => {
   });
 
   it('`ambiguous` no está entre los métodos asignados', () => {
-    expect(ASSIGNED_MATCH_METHODS).toEqual(['reply_to_qr', 'single_open_qr_order']);
+    // `manual` entró en 5D.9I: un comprobante que una persona adjudicó a un
+    // pedido está tan asignado como uno que dedujo el sistema. `ambiguous`
+    // sigue fuera, que es lo que este test protege: es el único con
+    // `order_id NULL`.
+    expect(ASSIGNED_MATCH_METHODS).toEqual(['reply_to_qr', 'single_open_qr_order', 'manual']);
     expect(isAssignedProof(fila({ match_method: 'ambiguous', order_id: null }))).toBe(false);
     expect(isAssignedProof(fila({ match_method: 'reply_to_qr' }))).toBe(true);
     expect(isAssignedProof(fila({ match_method: 'single_open_qr_order' }))).toBe(true);
+    expect(isAssignedProof(fila({ match_method: 'manual' }))).toBe(true);
   });
 
   it('un pedido ausente basta para no considerarlo asignado', () => {
@@ -427,5 +432,69 @@ describe('5D.9H — el aviso al cliente sale con el CAS ganador, y solo entonces
     expect(r).toMatchObject({ ok: true, reviewStatus: 'accepted' });
     expect(r.ok && r.notification).toBeUndefined();
     expect(db.actual()?.review_status).toBe('accepted');
+  });
+});
+
+describe('5D.9I — R · un comprobante asignado a mano SÍ se puede revisar', () => {
+  // El hallazgo del audit de 5D.9I: `isProofReviewable` de la UI solo excluye
+  // `ambiguous`, así que un `manual` YA enseñaba los botones. Si el CAS no
+  // aceptara `manual`, «Confirmar pago» fallaría con `unassigned` al pulsarlo.
+  // Botones que se ven y no funcionan — el peor de los dos mundos.
+
+  it('R. Confirmar pago funciona sobre un `manual`', async () => {
+    const db = baseDeDatos(fila({ match_method: 'manual' }));
+
+    const r = await reviewPaymentProof({ proofId: PROOF_ID, decision: 'accepted' }, deps(db.port));
+
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'accepted', repeated: false });
+    expect(db.actual()?.review_status).toBe('accepted');
+  });
+
+  it('R-bis. Rechazar también funciona sobre un `manual`', async () => {
+    const db = baseDeDatos(fila({ match_method: 'manual' }));
+
+    const r = await reviewPaymentProof({ proofId: PROOF_ID, decision: 'rejected' }, deps(db.port));
+
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'rejected' });
+    expect(db.actual()?.review_status).toBe('rejected');
+  });
+
+  it('confirmar un `manual` avisa al cliente igual que cualquier otro', async () => {
+    const db = baseDeDatos(fila({ match_method: 'manual' }));
+    const n = notificador();
+
+    const r = await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: n.notifyAccepted },
+    );
+
+    expect(r).toMatchObject({ ok: true, notification: 'sent' });
+    expect(n.avisos).toEqual([TELEFONO]);
+  });
+
+  it('repetir la confirmación de un `manual` tampoco avisa dos veces', async () => {
+    const db = baseDeDatos(fila({ match_method: 'manual' }));
+    const n = notificador();
+
+    await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: n.notifyAccepted },
+    );
+    const segunda = await reviewPaymentProof(
+      { proofId: PROOF_ID, decision: 'accepted' },
+      { ...deps(db.port), notifyAccepted: n.notifyAccepted },
+    );
+
+    expect(segunda).toMatchObject({ ok: true, repeated: true });
+    expect(n.avisos).toHaveLength(1);
+  });
+
+  it('un `ambiguous` sigue siendo irrevisable: eso NO cambió', async () => {
+    const db = baseDeDatos(fila({ match_method: 'ambiguous', order_id: null }));
+
+    const r = await reviewPaymentProof({ proofId: PROOF_ID, decision: 'accepted' }, deps(db.port));
+
+    expect(r).toMatchObject({ ok: false, reason: 'unassigned' });
+    expect(db.actual()?.review_status).toBe('pending_review');
   });
 });
