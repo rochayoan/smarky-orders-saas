@@ -31,7 +31,10 @@ import {
   type AttemptNotification,
   type AttemptReviewFailure,
 } from '@/lib/dashboard/attempt-review';
-import { createPaymentProofAcceptedNotice } from '@/lib/payment-proof/service';
+import {
+  createPaymentProofAcceptedNotice,
+  createPaymentProofRejectedNotice,
+} from '@/lib/payment-proof/service';
 import type { PaymentProofReviewStatus } from '@/types/database';
 
 export interface LoginState {
@@ -123,8 +126,9 @@ export type ReviewAttemptActionResult =
  *
  * Como sus predecesoras: valida sesion en servidor, valida la entrada y delega.
  * NUNCA toca `order_notifications`. NUNCA toca `orders.status` — dinero y
- * operacion van separados. El unico WhatsApp que sale de aqui es el aviso de
- * pago confirmado, y solo cuando ESTE CAS gano por primera vez.
+ * operacion van separados. Los unicos WhatsApp que salen de aqui son los avisos
+ * de pago confirmado y de pago rechazado (5D.9K), y solo cuando ESTE CAS gano
+ * por primera vez: un doble clic sale por `repeated` y no manda nada.
  *
  * `attemptId` es un handle, no una credencial: la sesion se comprueba ANTES de
  * leerlo, y la autorizacion no depende en ningun momento de conocer el UUID.
@@ -150,6 +154,11 @@ export async function reviewPaymentAttemptAction(
         // nunca vuelve en la respuesta: aqui entra y aqui muere.
         notifyAccepted: (customerPhone) =>
           createPaymentProofAcceptedNotice().notify(customerPhone),
+        // Lo mismo para `rejected` (5D.9K). Las fabricas se construyen DENTRO
+        // de cada lambda y no antes: asi la decision que no toca no abre
+        // cliente de Supabase ni de Kapso.
+        notifyRejected: (customerPhone) =>
+          createPaymentProofRejectedNotice().notify(customerPhone),
       },
     );
 

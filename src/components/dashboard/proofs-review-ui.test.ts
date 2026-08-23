@@ -11,6 +11,7 @@ import {
 import {
   ATTEMPT_DECISIONS,
   ATTEMPT_REVIEW_CONFIRM_PROMPT,
+  ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE,
 } from '@/lib/dashboard/attempt-review';
 import { toOrderListItem } from '@/lib/dashboard/order-view';
 import { createOrdersRepository } from '@/lib/dashboard/orders-repository';
@@ -354,5 +355,54 @@ describe('5D.8 — el chip «Pago por revisar»', () => {
   it('el chip se dibuja con el texto acordado', () => {
     expect(comp('OrderList')).toContain('Pago por revisar');
     expect(comp('OrderList')).toContain('order.paymentReviewPending');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5D.9K · EL AVISO QUE NO SALIÓ SE CUENTA POR DECISIÓN
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Un texto genérico habría sido más corto y estaba mal: decirle «el pago quedó
+// confirmado» a quien acaba de RECHAZAR un pago es peor que no decirle nada.
+// Las dos frases terminan igual —«avísale tú al cliente»— porque en los dos
+// casos lo que queda pendiente es humano.
+
+describe('5D.9K — el mensaje de aviso fallido', () => {
+  it('hay un texto por decisión, y cada uno nombra lo que de verdad pasó', () => {
+    expect(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE.accepted).toContain('Pago confirmado');
+    expect(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE.rejected).toContain('Pago rechazado');
+    // Ninguno puede afirmar lo contrario de su decisión.
+    expect(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE.rejected).not.toContain('Pago confirmado');
+    expect(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE.accepted).not.toContain('Pago rechazado');
+  });
+
+  it('los dos dicen que la decisión SÍ quedó, y qué falta por hacer', () => {
+    for (const decision of ATTEMPT_DECISIONS) {
+      const texto = ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE[decision];
+      expect(texto, decision).toContain('no se pudo enviar el aviso por WhatsApp');
+      expect(texto, decision).toContain('Avísale tú al cliente');
+    }
+  });
+
+  it('el dominio está cubierto y congelado', () => {
+    expect(Object.keys(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE).sort()).toEqual(
+      [...ATTEMPT_DECISIONS].sort(),
+    );
+    expect(Object.isFrozen(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE)).toBe(true);
+  });
+
+  it('el panel elige el texto por lo que QUEDÓ, no por lo que se pidió', () => {
+    // `result.reviewStatus` es lo que la base devolvió; `decision` es solo lo
+    // que esta persona pulsó. Cuando difieren, manda la base.
+    const fuente = codigo('PaymentSection');
+
+    expect(fuente).toContain('ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE[result.reviewStatus]');
+    expect(fuente).not.toContain('ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE[decision]');
+  });
+
+  it('solo se enseña cuando el aviso falló, no cuando la decisión falló', () => {
+    const fuente = codigo('PaymentSection');
+
+    expect(fuente).toContain("result.notification === 'failed'");
   });
 });

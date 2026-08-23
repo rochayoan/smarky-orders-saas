@@ -16,6 +16,13 @@ import {
   type AcceptedNoticeSendPort,
 } from './accepted-notice';
 import {
+  PAYMENT_REJECTED_NOTICE_TEXT,
+  sendPaymentRejectedNotice,
+  type RejectedNoticeMemoryPort,
+  type RejectedNoticeOutcome,
+  type RejectedNoticeSendPort,
+} from './rejected-notice';
+import {
   PAYMENT_PROOF_ACK_TEXT,
   sendPaymentProofAck,
   type AckMemoryPort,
@@ -290,6 +297,72 @@ export function createPaymentProofAcceptedNotice(): PaymentProofAcceptedNoticePo
 
       // Ni teléfono, ni WAMID, ni texto, ni cuerpo de la respuesta de Kapso.
       log.info('payment_proof_accepted_notice', { result: outcome });
+
+      return outcome;
+    },
+  };
+}
+
+/**
+ * Aviso al cliente tras RECHAZAR el pago desde el panel (Fase 6D.2F.5D.9K).
+ *
+ * Gemelo del de arriba y con las mismas dos ausencias deliberadas: sin puerto
+ * de pausa —detrás hay una persona que pulsó «Rechazar»— y sin `phoneNumberId`,
+ * porque no venimos de un evento entrante y el transporte cae a
+ * `KAPSO_PHONE_NUMBER_ID`, el número del negocio.
+ *
+ * `action` propio en el historial: quien lea la conversación dentro de un mes
+ * tiene que poder distinguir «le confirmamos el pago» de «le pedimos que
+ * reenviara el comprobante». Son mensajes opuestos y el cliente actuó sobre uno
+ * de los dos.
+ */
+export interface PaymentProofRejectedNoticePort {
+  notify(customerPhone: string): Promise<RejectedNoticeOutcome>;
+}
+
+export function createPaymentProofRejectedNotice(): PaymentProofRejectedNoticePort {
+  const store = createAgentStore(getSupabaseAdmin());
+
+  const send: RejectedNoticeSendPort = {
+    async send({ customerPhone, text }) {
+      const res = await getKapsoClient().sendText(customerPhone, text);
+      return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, wamid: null };
+    },
+  };
+
+  const memory: RejectedNoticeMemoryPort = {
+    async record({ customerPhone, providerMessageId, sentAt }) {
+      const conversation = await store.upsertConversation({
+        customerPhone,
+        providerConversationId: null,
+        providerPhoneNumberId: null,
+      });
+
+      await store.insertMessage({
+        agentConversationId: conversation.id,
+        providerMessageId,
+        providerConversationId: null,
+        direction: 'outbound',
+        role: 'assistant',
+        actor: 'automation',
+        content: PAYMENT_REJECTED_NOTICE_TEXT,
+        contentType: 'text',
+        metadata: { action: 'payment_proof_rejected' },
+        messageTimestamp: sentAt,
+      });
+    },
+  };
+
+  return {
+    async notify(customerPhone) {
+      const outcome = await sendPaymentRejectedNotice(customerPhone, {
+        send,
+        memory,
+        clock: () => new Date(),
+      });
+
+      // Ni teléfono, ni WAMID, ni texto, ni cuerpo de la respuesta de Kapso.
+      log.info('payment_proof_rejected_notice', { result: outcome });
 
       return outcome;
     },

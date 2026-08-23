@@ -31,7 +31,22 @@ const ANTES = '2026-08-23T17:00:00.000Z';
 
 function puertos(rpc: AttemptDecideResult, notify?: 'sent' | 'failed' | 'throw') {
   const llamadas: Array<{ attemptId: string; decision: string; reviewedAt: string }> = [];
+  /** Quién recibió el aviso de ACEPTACIÓN. */
   const avisos: string[] = [];
+  /**
+   * Quién recibió el de RECHAZO (5D.9K). Registros SEPARADOS a propósito: un
+   * test que solo mirara «se avisó a alguien» no vería que salió el mensaje
+   * contrario, que es el peor fallo posible de esta pieza.
+   */
+  const rechazos: string[] = [];
+
+  const aviso = (registro: string[]) => async (phone: string) => {
+    registro.push(phone);
+    // Los puertos reales NUNCA lanzan; si uno lo hiciera, el fallo NO puede
+    // deshacer una decisión ya escrita, y este doble lo comprueba.
+    if (notify === 'throw') throw new Error('kapso caído');
+    return notify as 'sent' | 'failed';
+  };
 
   const deps: AttemptReviewDeps = {
     port: {
@@ -44,17 +59,12 @@ function puertos(rpc: AttemptDecideResult, notify?: 'sent' | 'failed' | 'throw')
     ...(notify === undefined
       ? {}
       : {
-          async notifyAccepted(phone: string) {
-            avisos.push(phone);
-            // El puerto real NUNCA lanza; si lanzara, el fallo NO puede deshacer
-            // un pago ya aceptado, y este doble lo comprueba.
-            if (notify === 'throw') throw new Error('kapso caído');
-            return notify;
-          },
+          notifyAccepted: aviso(avisos),
+          notifyRejected: aviso(rechazos),
         }),
   };
 
-  return { deps, llamadas, avisos };
+  return { deps, llamadas, avisos, rechazos };
 }
 
 describe('5D.9J — el dominio de la decisión', () => {
@@ -206,25 +216,125 @@ describe('5D.9J — el aviso al cliente sale con el CAS ganador, y solo entonces
     expect(r).not.toHaveProperty('notification', 'sent');
   });
 
-  it('C. rechazar no avisa a nadie', async () => {
-    // El mensaje automático de rechazo es 9J.4. Dejarlo fuera no afecta a la
-    // integridad: el estado cambia y la ranura del índice vivo se libera.
-    const { deps, avisos } = puertos(
+  it('C. rechazar avisa por SU puerto, nunca por el de aceptación (5D.9K)', async () => {
+    // Hasta 5D.9K rechazar era silencioso y este test afirmaba `avisos == []`.
+    // El cliente se quedaba esperando una confirmación que no iba a llegar, con
+    // un pedido vivo y un comprobante que nadie le iba a aceptar.
+    //
+    // Lo que NO cambió: el aviso sale solo si ESTE CAS ganó.
+    const { deps, avisos, rechazos } = puertos(
+      { outcome: 'won', customerPhone: TELEFONO, reviewedAt: AHORA },
+      'sent',
+    );
+
+    const r = await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'rejected' }, deps);
+
+    expect(rechazos).toEqual([TELEFONO]);
+    // Y el de aceptación NO se disparó: son excluyentes por construcción.
+    expect(avisos).toEqual([]);
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'rejected', notification: 'sent' });
+  });
+
+  it('C.2 · exactamente UNA vez: una decisión, un mensaje', async () => {
+    const { deps, rechazos } = puertos(
       { outcome: 'won', customerPhone: TELEFONO, reviewedAt: AHORA },
       'sent',
     );
 
     await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'rejected' }, deps);
 
+    expect(rechazos).toHaveLength(1);
+  });
+
+  it('C.3 · un `repeated` rechazado NO reenvía nada', async () => {
+    // Doble clic en «Rechazar». El estado final vuelve a ser `rejected`, pero
+    // este CAS no ganó: la señal para avisar es HABER GANADO, no el estado.
+    const { deps, avisos, rechazos } = puertos(
+      { outcome: 'repeated', reviewStatus: 'rejected', reviewedAt: ANTES },
+      'sent',
+    );
+
+    const r = await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'rejected' }, deps);
+
+    expect(rechazos).toEqual([]);
     expect(avisos).toEqual([]);
+    expect(r).toMatchObject({ ok: true, repeated: true });
+    expect(r).not.toHaveProperty('notification');
+  });
+
+  it('C.4 · conflict, not_found y already_settled no mandan nada', async () => {
+    const fallos: AttemptDecideResult[] = [
+      { outcome: 'conflict', reviewStatus: 'accepted' },
+      { outcome: 'not_found' },
+      { outcome: 'already_settled' },
+    ];
+
+    for (const rpc of fallos) {
+      const { deps, avisos, rechazos } = puertos(rpc, 'sent');
+
+      const r = await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'rejected' }, deps);
+
+      expect(rechazos, rpc.outcome).toEqual([]);
+      expect(avisos, rpc.outcome).toEqual([]);
+      expect(r.ok, rpc.outcome).toBe(false);
+    }
+  });
+
+  it('C.5 · si WhatsApp falla, el intento SIGUE rechazado', async () => {
+    // La decisión financiera y el mensaje son dos hechos distintos. Un envío
+    // caído no puede hacer que un rechazo parezca no haber ocurrido.
+    const { deps, rechazos } = puertos(
+      { outcome: 'won', customerPhone: TELEFONO, reviewedAt: AHORA },
+      'failed',
+    );
+
+    const r = await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'rejected' }, deps);
+
+    expect(rechazos).toEqual([TELEFONO]);
+    expect(r).toEqual({
+      ok: true,
+      reviewStatus: 'rejected',
+      reviewedAt: AHORA,
+      repeated: false,
+      notification: 'failed',
+    });
+  });
+
+  it('C.6 · si el puerto LANZA, tampoco se revierte: se degrada a `failed`', async () => {
+    // Los puertos reales devuelven `failed` en vez de lanzar. Si uno lanzara
+    // —un `await` mal puesto dentro de la fábrica—, la excepción subiría hasta
+    // la server action, que la traduciría a «no se pudo registrar la decisión».
+    // Sería mentir: la decisión YA está escrita.
+    const { deps } = puertos(
+      { outcome: 'won', customerPhone: TELEFONO, reviewedAt: AHORA },
+      'throw',
+    );
+
+    const r = await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'rejected' }, deps);
+
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'rejected', notification: 'failed' });
+  });
+
+  it('C.7 · sin `notifyRejected` cableado, rechazar sigue funcionando', async () => {
+    // Es el comportamiento anterior a 5D.9K: el puerto es opcional.
+    const { deps } = puertos({ outcome: 'won', customerPhone: TELEFONO, reviewedAt: AHORA });
+
+    const r = await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'rejected' }, deps);
+
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'rejected', notification: undefined });
   });
 
   it('D. en un conflicto solo avisa quien ganó el CAS', async () => {
-    const { deps, avisos } = puertos({ outcome: 'conflict', reviewStatus: 'rejected' }, 'sent');
+    const { deps, avisos, rechazos } = puertos(
+      { outcome: 'conflict', reviewStatus: 'rejected' },
+      'sent',
+    );
 
     await reviewPaymentAttempt({ attemptId: ATTEMPT, decision: 'accepted' }, deps);
 
     expect(avisos).toEqual([]);
+    // Ni el otro: perder el CAS no manda ningún mensaje, de ningún tipo.
+    expect(rechazos).toEqual([]);
   });
 
   it('G. si WhatsApp falla, el pago SIGUE aceptado', async () => {

@@ -168,10 +168,13 @@ function ReviewActions({
       const result = await reviewPaymentAttemptAction(attemptId, decision);
       if (result.ok) {
         setConfirming(null);
-        // El pago quedó confirmado igual: esto NO es un fallo de la decisión, es
-        // un aviso que no salió. Se dice para que alguien avise a mano.
+        // La decisión quedó escrita igual: esto NO es un fallo de la decisión,
+        // es un aviso que no salió. Se dice para que alguien avise a mano.
+        //
+        // El texto sale de `result.reviewStatus` —lo que de verdad quedó en la
+        // base— y no de `decision`, que es solo lo que esta persona pidió.
         if (result.notification === 'failed') {
-          setError(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE);
+          setError(ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE[result.reviewStatus]);
         }
         await onReviewed();
         return;

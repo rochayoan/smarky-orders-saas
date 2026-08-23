@@ -19,6 +19,9 @@ const crearPuerto = vi.fn(() => ({ decide }));
 const revalidatePath = vi.fn();
 /** Aviso al cliente (5D.9H). Registra a quién se avisó y cuántas veces. */
 const notify = vi.fn<(phone: string) => Promise<'sent' | 'failed'>>();
+/** El notificador de RECHAZO (5D.9K). Separado del de aceptación a propósito:
+ *  con un solo mock, mandar el mensaje contrario pasaría inadvertido. */
+const notifyRejected = vi.fn<(phone: string) => Promise<'sent' | 'failed'>>();
 const crearNotificador = vi.fn(() => ({ notify }));
 /** Asignación manual (5D.9I). */
 const loadCandidates = vi.fn();
@@ -48,6 +51,7 @@ vi.mock('@/lib/dashboard/proofs-data-source', async (original) => ({
 // y toca Supabase al construirse, así que se sustituye entero.
 vi.mock('@/lib/payment-proof/service', () => ({
   createPaymentProofAcceptedNotice: () => crearNotificador(),
+  createPaymentProofRejectedNotice: () => ({ notify: notifyRejected }),
   createPaymentProofIntake: () => ({ capture: async () => ({ result: 'skipped' }) }),
   createPaymentProofAck: () => ({ sendReceipt: async () => 'sent' }),
 }));
@@ -68,6 +72,7 @@ beforeEach(() => {
     reviewedAt: '2026-08-23T18:00:00.000Z',
   });
   notify.mockResolvedValue('sent');
+  notifyRejected.mockResolvedValue('sent');
   loadCandidates.mockResolvedValue({
     current: {
       matchMethod: 'ambiguous',
@@ -193,11 +198,59 @@ describe('5D.9H — el aviso al cliente desde la acción', () => {
     expect(notify).toHaveBeenCalledWith(TELEFONO);
   });
 
-  it('C. un rechazo no avisa a nadie', async () => {
+  it('C. un rechazo avisa por SU notificador, no por el de aceptación (5D.9K)', async () => {
     const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'rejected');
 
-    expect(r.ok).toBe(true);
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'rejected', notification: 'sent' });
+    expect(notifyRejected).toHaveBeenCalledTimes(1);
+    expect(notifyRejected).toHaveBeenCalledWith(TELEFONO);
+    // Lo que importa tanto como lo anterior: NO salió el de «pago confirmado».
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('C.2 · confirmar no dispara el notificador de rechazo', async () => {
+    await reviewPaymentAttemptAction(ATTEMPT_ID, 'accepted');
+
+    expect(notifyRejected).not.toHaveBeenCalled();
+  });
+
+  it('C.3 · un rechazo repetido no reenvía: el CAS no lo ganó', async () => {
+    decide.mockResolvedValue({
+      outcome: 'repeated',
+      reviewStatus: 'rejected',
+      reviewedAt: '2026-08-23T17:00:00.000Z',
+    });
+
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'rejected');
+
+    // La acción no transporta `repeated` al navegador; lo que el panel ve es
+    // que quedó `rejected` y que no hubo aviso que reportar.
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'rejected', notification: undefined });
+    expect(notifyRejected).not.toHaveBeenCalled();
+  });
+
+  it('C.4 · un rechazo en conflicto no manda nada', async () => {
+    decide.mockResolvedValue({ outcome: 'conflict', reviewStatus: 'accepted' });
+
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'rejected');
+
+    expect(r).toMatchObject({ ok: false, reason: 'conflict' });
+    expect(notifyRejected).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('C.5 · si WhatsApp falla, el rechazo se mantiene y se dice', async () => {
+    notifyRejected.mockResolvedValue('failed');
+
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'rejected');
+
+    expect(r).toMatchObject({ ok: true, reviewStatus: 'rejected', notification: 'failed' });
+  });
+
+  it('C.6 · el teléfono del rechazo tampoco vuelve al navegador', async () => {
+    const r = await reviewPaymentAttemptAction(ATTEMPT_ID, 'rejected');
+
+    expect(JSON.stringify(r)).not.toContain(TELEFONO);
   });
 
   it('F. sin sesión no se toca la base NI se avisa', async () => {

@@ -128,6 +128,16 @@ export interface AttemptReviewDeps {
    * NUNCA lanza: un fallo de WhatsApp no puede deshacer un pago confirmado.
    */
   notifyAccepted?(customerPhone: string): Promise<AttemptNotification>;
+  /**
+   * Lo mismo para `rejected` (5D.9K). Puerto SEPARADO, no un parámetro del de
+   * arriba: los dos textos dicen cosas opuestas, y una sola función con un
+   * `kind` habría dejado una línea entre «tu pago está confirmado» y «tu pago
+   * no se pudo confirmar».
+   *
+   * Opcional igual que aquél: sin él, rechazar sigue funcionando y nadie avisa
+   * — que es exactamente el comportamiento anterior a 5D.9K.
+   */
+  notifyRejected?(customerPhone: string): Promise<AttemptNotification>;
 }
 
 /**
@@ -150,12 +160,30 @@ export async function reviewPaymentAttempt(
 
   switch (r.outcome) {
     case 'won': {
-      // La señal para avisar es HABER GANADO, no que el estado final sea
-      // `accepted`. Una repetición también termina en `accepted` y sale por la
-      // rama de abajo sin llamar a nadie.
+      // ── LA SEÑAL PARA AVISAR ES HABER GANADO ──────────────────────────────
+      //
+      // No que el estado final sea el pedido. Una repetición también termina en
+      // `accepted` o en `rejected` y sale por la rama de abajo sin llamar a
+      // nadie: por eso un doble clic no manda un segundo WhatsApp, y por eso
+      // `conflict`, `not_found` y `already_settled` no mandan ninguno.
+      //
+      // Los dos avisos son excluyentes por construcción: `decision` es uno de
+      // dos valores y cada rama llama a su puerto. No hay estado en el que
+      // salgan los dos.
       let notification: AttemptNotification | undefined;
-      if (input.decision === 'accepted' && deps.notifyAccepted) {
-        notification = await deps.notifyAccepted(r.customerPhone);
+      const avisar =
+        input.decision === 'accepted' ? deps.notifyAccepted : deps.notifyRejected;
+      if (avisar) {
+        try {
+          notification = await avisar(r.customerPhone);
+        } catch {
+          // Los puertos reales NO lanzan; devuelven `failed`. Si uno lo hiciera
+          // —un `await` mal puesto dentro de la fábrica, por ejemplo— la
+          // excepción subiría hasta la server action, que la traduciría a
+          // «no se pudo registrar la decisión». Sería mentir: la decisión YA
+          // está escrita. Aquí se degrada a `failed`, que es la verdad.
+          notification = 'failed';
+        }
       }
       return {
         ok: true,
@@ -211,12 +239,21 @@ export const ATTEMPT_REVIEW_CONFIRM_LABEL: Readonly<Record<AttemptDecision, stri
 );
 
 /**
- * El pago SÍ quedó confirmado; lo que falló fue avisar al cliente. Decirlo
- * completo evita las dos lecturas equivocadas: que no se confirmó, y que el
- * cliente ya está enterado.
+ * La decisión SÍ quedó escrita; lo que falló fue avisar al cliente.
+ *
+ * Un texto por decisión, y no uno genérico: decirle a quien acaba de rechazar
+ * un pago que «el pago quedó confirmado» sería peor que no decir nada. Cada uno
+ * evita las dos lecturas equivocadas de su caso —que la decisión no se
+ * registró, y que el cliente ya está enterado— y las dos terminan con la única
+ * acción que queda pendiente, que es humana.
  */
-export const ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE =
-  'Pago confirmado, pero no se pudo enviar el aviso por WhatsApp.\nAvísale tú al cliente.';
+export const ATTEMPT_REVIEW_NOTICE_FAILED_MESSAGE: Readonly<Record<AttemptDecision, string>> =
+  Object.freeze({
+    accepted:
+      'Pago confirmado, pero no se pudo enviar el aviso por WhatsApp.\nAvísale tú al cliente.',
+    rejected:
+      'Pago rechazado, pero no se pudo enviar el aviso por WhatsApp.\nAvísale tú al cliente.',
+  });
 
 export const ATTEMPT_REVIEW_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
   conflict: 'Otra persona ya decidió este pago. Se recargó su estado.',

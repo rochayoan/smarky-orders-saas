@@ -143,7 +143,10 @@ describe('5D.9H — el actor', () => {
     const { readFileSync } = await import('node:fs');
     const { fileURLToPath } = await import('node:url');
     const service = readFileSync(fileURLToPath(new URL('./service.ts', import.meta.url)), 'utf8');
-    const bloque = service.slice(service.indexOf('createPaymentProofAcceptedNotice'));
+    // Acotado a ESTA fábrica: desde 5D.9K hay otra justo debajo, y un corte
+    // hasta el final del archivo haría que estas aserciones miraran su código.
+    const i = service.indexOf('export function createPaymentProofAcceptedNotice');
+    const bloque = service.slice(i, service.indexOf('\nexport ', i + 1));
 
     expect(bloque).toContain("actor: 'automation'");
     expect(bloque).toContain("metadata: { action: 'payment_proof_accepted' }");
