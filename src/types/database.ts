@@ -18,9 +18,33 @@ export type DeliveryType = (typeof DELIVERY_TYPES)[number];
  * Método de pago manual (Fase 6D.1). En base es nullable SIN default: los
  * pedidos históricos y los del WhatsApp Flow quedan `NULL` ("pago no
  * registrado"). Solo los pedidos creados desde /menu guardan 'cash' | 'qr'.
+ *
+ * ESTE ES EL TIPO DE **LECTURA**, y por eso sigue incluyendo 'cash' aunque
+ * desde 5D.9N ningún pedido nuevo pueda nacer así. Los pedidos de efectivo ya
+ * creados no desaparecen: el panel los muestra, el comprobante los asocia y las
+ * notificaciones los despachan igual que antes. Estrecharlo a `['qr']` rompería
+ * justamente esa lectura histórica. Para CREAR, ver `NEW_ORDER_PAYMENT_METHODS`.
  */
 export const PAYMENT_METHODS = ['cash', 'qr'] as const;
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+
+/**
+ * Métodos admitidos al CREAR un pedido (Fase 5D.9N). Solo QR.
+ *
+ * Es un tipo distinto y más estrecho a propósito: `PaymentMethod` describe lo
+ * que puede haber ESCRITO en la tabla —incluidos los 'cash' históricos— y este
+ * describe lo que se puede escribir A PARTIR DE AHORA. Confundirlos es lo que
+ * llevaría a estrechar el de lectura y perder los pedidos viejos.
+ *
+ * `NewOrderPaymentMethod` es asignable a `PaymentMethod`, así que todo lo que ya
+ * leía pedidos sigue compilando sin tocarse.
+ *
+ * La autoridad final NO es este tipo: es la base (0024 — `create_order_web_v3`
+ * rechaza cualquier valor distinto de 'qr', y el trigger `trg_orders_require_qr`
+ * lo impide para cualquier INSERT). Esto solo evita el viaje de red.
+ */
+export const NEW_ORDER_PAYMENT_METHODS = ['qr'] as const;
+export type NewOrderPaymentMethod = (typeof NEW_ORDER_PAYMENT_METHODS)[number];
 
 /**
  * Modo de tarificación del envío (Fase 6D.2B). En base es nullable SIN default y

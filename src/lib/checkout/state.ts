@@ -176,8 +176,10 @@ export function checkoutReducer(state: CheckoutState, action: CheckoutAction): C
           action.value === 'delivery' || action.value === 'pickup' ? action.value : null;
       }
       if (action.field === 'payment_method') {
-        fields.payment_method =
-          action.value === 'cash' || action.value === 'qr' ? action.value : null;
+        // 5D.9N: solo 'qr'. Cualquier otro valor —incluido 'cash'— deja el campo
+        // en `null`, que `validateCheckoutForm` rechaza. El reductor no puede
+        // producir un pedido en efectivo ni recibiendo la acción a mano.
+        fields.payment_method = action.value === 'qr' ? action.value : null;
       }
 
       // Editar limpia el error de ese campo: el usuario ya está corrigiendo.

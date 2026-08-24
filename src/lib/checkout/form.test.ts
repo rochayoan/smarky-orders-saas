@@ -12,7 +12,7 @@ function fields(overrides: Partial<CheckoutFormFields> = {}): CheckoutFormFields
   return {
     customer_name: 'Juan García',
     delivery_type: 'delivery',
-    payment_method: 'cash',
+    payment_method: 'qr',
     notes: 'Sin cebolla',
     ...overrides,
   };
@@ -50,7 +50,7 @@ describe('validateCheckoutForm — casos válidos', () => {
       expect(result.value).toEqual({
         customer_name: 'Juan García',
         delivery_type: 'delivery',
-        payment_method: 'cash',
+        payment_method: 'qr',
         notes: 'Sin cebolla',
         items: [{ code: 'la_fija', quantity: 1 }],
       });
@@ -228,10 +228,29 @@ describe('validateCheckoutForm — errores acumulados', () => {
   });
 });
 
-describe('validateCheckoutForm — método de pago (6D.1)', () => {
-  it('acepta cash y qr', () => {
-    expect(validateCheckoutForm(fields({ payment_method: 'cash' }), ITEMS).ok).toBe(true);
+describe('validateCheckoutForm — método de pago (6D.1 → 5D.9N: solo QR)', () => {
+  it('acepta qr', () => {
     expect(validateCheckoutForm(fields({ payment_method: 'qr' }), ITEMS).ok).toBe(true);
+  });
+
+  it('RECHAZA cash aunque el estado llegue con él', () => {
+    // El tipo ya no admite 'cash', así que un cliente compilado contra esta
+    // versión no puede escribirlo. El cast reproduce lo único que sí puede
+    // pasar: un estado que viene de fuera —una pestaña vieja, un `localStorage`
+    // rehidratado, un evento fabricado— y llega con el valor de antes.
+    const manipulado = {
+      ...fields({ payment_method: 'qr' }),
+      payment_method: 'cash' as unknown as 'qr',
+    };
+
+    const result = validateCheckoutForm(manipulado, ITEMS);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.payment_method).toBeTruthy();
+  });
+
+  it('el formulario nace con QR: no hay nada que elegir', () => {
+    expect(EMPTY_FORM_FIELDS.payment_method).toBe('qr');
   });
 
   it('sin método de pago devuelve error de payment_method', () => {

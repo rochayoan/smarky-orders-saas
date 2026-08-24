@@ -24,7 +24,7 @@ import type { CheckoutOrder } from './client';
 const SNAPSHOT: NormalizedCheckout = {
   customer_name: 'Juan García',
   delivery_type: 'delivery',
-  payment_method: 'cash',
+  payment_method: 'qr',
   notes: 'Sin cebolla',
   items: [{ code: 'la_fija', quantity: 1 }],
 };

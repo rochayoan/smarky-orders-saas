@@ -7,7 +7,7 @@ const TOKEN = 'token-opaco-de-prueba';
 const CHECKOUT: NormalizedCheckout = {
   customer_name: 'Juan García',
   delivery_type: 'delivery',
-  payment_method: 'cash',
+  payment_method: 'qr',
   notes: 'Sin cebolla',
   items: [
     { code: 'la_fija', quantity: 1 },
@@ -145,7 +145,7 @@ describe('submitOrder — body enviado', () => {
       'payment_method',
       'session_token',
     ]);
-    expect(body.payment_method).toBe('cash');
+    expect(body.payment_method).toBe('qr');
   });
 
   it('cada item lleva solo code y quantity', async () => {

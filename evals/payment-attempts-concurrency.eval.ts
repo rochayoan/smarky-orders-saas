@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import type { Pool } from 'pg';
-import { PGLOCAL_URL, crearPool, disponible, esquemaListo, prepararEsquema } from './pg-local';
+import { Client, type Pool } from 'pg';
+import { PGLOCAL_PORT, PGLOCAL_URL, crearPool, disponible, esLocal, prepararEsquema } from './pg-local';
 
 /**
  * CONCURRENCIA REAL DE LAS RPC DE PAGO — Postgres local (5D.9J §7).
@@ -188,14 +188,144 @@ async function intentosHuerfanos(): Promise<number> {
   return Number(rows[0].n);
 }
 
+/**
+ * Base PROPIA, y recreada en cada ejecución (5D.9N.H).
+ *
+ * Antes esto reutilizaba la base de `PGLOCAL_URL` cuando `esquemaListo` decía
+ * que ya estaba puesta —y esa función preguntaba por `payment_attempts`, un
+ * objeto de 0020—. Cualquier esquema en 0020 o posterior se declaraba listo y
+ * las migraciones no se aplicaban: con 0024 en el repositorio, el eval daba
+ * 33/33 en verde sobre una base sin `trg_orders_require_qr` y con una v3 que
+ * todavía aceptaba efectivo. El verde no describía nada.
+ *
+ * `with (force)` corta las conexiones que hubieran quedado vivas de una
+ * ejecución anterior, así que dos pasadas seguidas reconstruyen igual.
+ */
+const BASE = 'la_fija_concurrency';
+
+async function crearBase(): Promise<string> {
+  const admin = new Client({ connectionString: PGLOCAL_URL });
+  await admin.connect();
+  try {
+    await admin.query(`drop database if exists ${BASE} with (force)`);
+    await admin.query(`create database ${BASE}`);
+  } finally {
+    await admin.end();
+  }
+  const u = new URL(PGLOCAL_URL);
+  u.pathname = `/${BASE}`;
+  return u.toString();
+}
+
 beforeAll(async () => {
   if (!disponible) return;
-  pool = crearPool(PGLOCAL_URL);
-  if (!(await esquemaListo(PGLOCAL_URL))) await prepararEsquema(PGLOCAL_URL);
-}, 180_000);
+  const url = await crearBase();
+  // Incondicional y hasta el final de la cadena. `prepararEsquema` lanza si el
+  // cutoff no existe o no llega a aplicarse, así que no hay camino silencioso.
+  await prepararEsquema(url, '0024');
+  pool = crearPool(url);
+}, 240_000);
 
 afterAll(async () => {
   if (pool) await pool.end();
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// §0 · EL ARNÉS FALLA CERRADO
+//
+// Estos casos NO tocan la base y por eso NO van bajo `activo`: corren siempre.
+// Es deliberado — la comprobación que impide medir sobre un esquema equivocado
+// no puede depender de que alguien haya levantado el contenedor.
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('5D.9N.H · §0 — prepararEsquema no acepta un cutoff que no existe', () => {
+  const LOCAL = `postgres://postgres:postgres@127.0.0.1:${PGLOCAL_PORT}/la_fija_inexistente`;
+
+  it('un cutoff inexistente LANZA, y lanza antes de conectarse', async () => {
+    // Si conectara primero, el error sería de conexión y no de cutoff; y sobre
+    // una base viva habría dejado el esquema a medias.
+    await expect(prepararEsquema(LOCAL, '9999')).rejects.toThrow(/cutoff '9999'/);
+    await expect(prepararEsquema(LOCAL, '0O24')).rejects.toThrow(/cutoff '0O24'/);
+    await expect(prepararEsquema(LOCAL, '')).rejects.toThrow(/corresponde a 0 migraciones/);
+  });
+
+  it('el mensaje enumera los prefijos reales y NO filtra la URL', async () => {
+    const err = await prepararEsquema(LOCAL, '9999').catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('0024');
+    expect((err as Error).message).not.toContain('postgres:');
+    expect((err as Error).message).not.toContain('127.0.0.1');
+  });
+
+  it('RECHAZA un destino que no pasa la lista blanca, sin tocarlo', async () => {
+    for (const u of [
+      'postgres://u:p@db.abcdefgh.supabase.co:5432/postgres',
+      'postgres://postgres:postgres@127.0.0.1:54322/postgres', // el Postgres de otro proyecto
+      'postgres://postgres:postgres@localhost/postgres', // sin puerto
+    ]) {
+      await expect(prepararEsquema(u, '0024')).rejects.toThrow(/destino rechazado/);
+    }
+  });
+
+  it('la puerta de destino es la MISMA que `esLocal`, sin atajos', () => {
+    expect(esLocal(`postgres://postgres:postgres@127.0.0.1:${PGLOCAL_PORT}/x`)).toBe(true);
+    expect(esLocal('postgres://postgres:postgres@127.0.0.1:54322/x')).toBe(false);
+    expect(PGLOCAL_PORT).toBe('55432');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// §0b · LA BASE QUE SE VA A MEDIR ES LA QUE SE CREE
+// ══════════════════════════════════════════════════════════════════════════
+
+activo('5D.9N.H · §0b — la base del eval tiene la cadena COMPLETA', () => {
+  it('0024 está aplicada: trigger vivo y v3 rechazando efectivo', async () => {
+    const { rows: t } = await pool.query<{ n: number }>(
+      `select count(*)::int as n from pg_trigger
+        where tgrelid = 'public.orders'::regclass and tgname = 'trg_orders_require_qr'`,
+    );
+    expect(t[0].n).toBe(1);
+
+    const { rows: f } = await pool.query<{ def: string }>(
+      `select pg_get_functiondef(p.oid) as def from pg_proc p
+         join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public' and p.proname = 'create_order_web_v3'`,
+    );
+    expect(f[0].def).toContain("is distinct from 'qr'");
+    expect(f[0].def).not.toContain('cash or qr');
+  });
+
+  it('y se comporta como 0024: cash rechazado, qr aceptado', async () => {
+    // La estructura sola podría estar puesta y no aplicarse. Esto lo ejercita.
+    // Cada mitad va en su propia transacción deshecha: el rechazo aborta la
+    // suya, así que compartirla dejaría la segunda mitad midiendo un 25P02.
+    const enTransaccion = async (fn: (c: Client) => Promise<void>) => {
+      const c = (await pool.connect()) as unknown as Client & { release(): void };
+      try {
+        await c.query('begin');
+        await fn(c);
+      } finally {
+        await c.query('rollback');
+        c.release();
+      }
+    };
+
+    const INSERT = `insert into public.orders
+        (customer_phone, delivery_type, status, payment_method,
+         subtotal_amount, delivery_amount, total_amount)
+      values ($1, 'pickup', 'confirmed', $2, 50, 0, 50) returning id`;
+
+    await enTransaccion(async (c) => {
+      await expect(c.query(INSERT, [telefono(), 'cash'])).rejects.toThrow(
+        /payment_method must be qr for new orders/,
+      );
+    });
+
+    await enTransaccion(async (c) => {
+      const ok = await c.query(INSERT, [telefono(), 'qr']);
+      expect(ok.rows).toHaveLength(1);
+    });
+  });
 });
 
 // ── A · MISMO WAMID SIMULTÁNEO ─────────────────────────────────────────────

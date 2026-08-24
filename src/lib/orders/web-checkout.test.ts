@@ -29,7 +29,7 @@ function row(overrides: Partial<CreateOrderWebRow> = {}): CreateOrderWebRow {
     subtotal_amount: 40,
     delivery_amount: 0,
     total_amount: 40,
-    payment_method: 'cash',
+    payment_method: 'qr',
     created_at: '2026-07-20T14:30:00.000Z',
     created: true,
     ...overrides,
@@ -81,7 +81,7 @@ function validBody(overrides: Record<string, unknown> = {}): Record<string, unkn
     session_token: SESSION_TOKEN,
     customer_name: 'Juan García',
     delivery_type: 'delivery',
-    payment_method: 'cash',
+    payment_method: 'qr',
     notes: 'Sin cebolla',
     items: [
       { code: 'la_fija', quantity: 1 },
@@ -328,7 +328,7 @@ describe('handleCreateWebOrder', () => {
       const esperado = calculateCheckoutFingerprint({
         customer_name: 'Juan García',
         delivery_type: 'delivery',
-        payment_method: 'cash',
+        payment_method: 'qr',
         notes: 'Sin cebolla',
         items: [
           { code: 'la_fija', quantity: 1 },
@@ -397,7 +397,7 @@ describe('handleCreateWebOrder', () => {
         'p_notes',
         'p_payment_method',
       ]);
-      expect(deps.rpcCalls[0].p_payment_method).toBe('cash');
+      expect(deps.rpcCalls[0].p_payment_method).toBe('qr');
     });
   });
 

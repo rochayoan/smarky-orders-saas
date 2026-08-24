@@ -1,4 +1,4 @@
-import type { DeliveryType, PaymentMethod } from '@/types';
+import type { DeliveryType, NewOrderPaymentMethod } from '@/types';
 import {
   MAX_CART_LINES,
   MAX_CUSTOMER_NAME_LENGTH,
@@ -23,8 +23,16 @@ import {
 export interface CheckoutFormFields {
   customer_name: string;
   delivery_type: DeliveryType | null;
-  /** Método de pago (Fase 6D.1). `null` mientras el usuario no elige. */
-  payment_method: PaymentMethod | null;
+  /**
+   * Método de pago (6D.1 → 5D.9N). Desde 5D.9N solo existe QR y el formulario
+   * arranca ya con él, así que en la práctica nunca es `null`.
+   *
+   * El `| null` se conserva a propósito: `SET_FIELD` sigue pudiendo recibir un
+   * valor inesperado —un cliente viejo, un evento fabricado— y en ese caso lo
+   * correcto es dejar el campo inválido y que `validateCheckoutForm` lo diga,
+   * no aceptarlo en silencio.
+   */
+  payment_method: NewOrderPaymentMethod | null;
   notes: string;
 }
 
@@ -47,7 +55,7 @@ export interface CheckoutFormErrors {
 export interface NormalizedCheckout {
   customer_name: string;
   delivery_type: DeliveryType;
-  payment_method: PaymentMethod;
+  payment_method: NewOrderPaymentMethod;
   notes: string | null;
   items: CheckoutItem[];
 }
@@ -60,7 +68,9 @@ export type CheckoutFormResult =
 export const EMPTY_FORM_FIELDS: CheckoutFormFields = {
   customer_name: '',
   delivery_type: null,
-  payment_method: null,
+  // 5D.9N: QR es el único método, así que viene elegido de fábrica. No hay nada
+  // que preguntar y el usuario no puede dejarlo sin responder.
+  payment_method: 'qr',
   notes: '',
 };
 
@@ -75,8 +85,10 @@ function isValidDeliveryType(value: unknown): value is DeliveryType {
   return value === 'delivery' || value === 'pickup';
 }
 
-function isValidPaymentMethod(value: unknown): value is PaymentMethod {
-  return value === 'cash' || value === 'qr';
+function isValidPaymentMethod(value: unknown): value is NewOrderPaymentMethod {
+  // 5D.9N: 'cash' ya no vale para crear. Sigue existiendo la comprobación
+  // porque el estado puede llegar manipulado desde fuera del panel.
+  return value === 'qr';
 }
 
 /**
@@ -104,9 +116,12 @@ export function validateCheckoutForm(
     errors.delivery_type = 'Elige cómo quieres recibir tu pedido.';
   }
 
-  // ── Método de pago (6D.1) ─────────────────────────────────────────────────
+  // ── Método de pago (6D.1 → 5D.9N) ─────────────────────────────────────────
+  // Inalcanzable desde la interfaz —el campo nace en 'qr' y no hay control que
+  // lo cambie—, pero el formulario no es la autoridad de nada: si el estado
+  // llega con otra cosa, se rechaza aquí antes de gastar un viaje de red.
   if (!isValidPaymentMethod(fields.payment_method)) {
-    errors.payment_method = 'Elige cómo quieres pagar.';
+    errors.payment_method = 'El único método de pago disponible es QR.';
   }
 
   // ── Notas ────────────────────────────────────────────────────────────────
@@ -148,7 +163,7 @@ export function validateCheckoutForm(
       customer_name: customerName,
       // Ya validado arriba; el cast es seguro dentro de esta rama.
       delivery_type: fields.delivery_type as DeliveryType,
-      payment_method: fields.payment_method as PaymentMethod,
+      payment_method: fields.payment_method as NewOrderPaymentMethod,
       notes,
       items: normalizedItems,
     },

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DELIVERY_TYPES, PAYMENT_METHODS } from '@/types';
+import { DELIVERY_TYPES, NEW_ORDER_PAYMENT_METHODS } from '@/types';
 import {
   MAX_CART_LINES,
   MAX_CUSTOMER_NAME_LENGTH,
@@ -63,9 +63,20 @@ export const createWebOrderSchema = z.strictObject({
     error: 'El tipo de entrega debe ser delivery o pickup.',
   }),
 
-  /** Método de pago (Fase 6D.1). Obligatorio para pedidos web: 'cash' | 'qr'. */
-  payment_method: z.enum(PAYMENT_METHODS, {
-    error: 'El método de pago debe ser efectivo o QR.',
+  /**
+   * Método de pago (6D.1 → 5D.9N). Obligatorio y solo 'qr'.
+   *
+   * Se valida contra `NEW_ORDER_PAYMENT_METHODS`, no contra `PAYMENT_METHODS`:
+   * el segundo sigue admitiendo 'cash' porque describe lo que puede haber
+   * guardado de antes. Aquí se decide lo que se puede CREAR.
+   *
+   * Un cliente antiguo con la página en caché, o una petición fabricada a mano,
+   * llega con 'cash' y muere en este borde con 400 — sin tocar la base. Si
+   * llegara a pasar (otro endpoint, un descuido), la RPC y el trigger de 0024
+   * vuelven a rechazarlo.
+   */
+  payment_method: z.enum(NEW_ORDER_PAYMENT_METHODS, {
+    error: 'El único método de pago disponible es QR.',
   }),
 
   /** Opcional. Se recorta y las notas vacías se normalizan a `null`. */

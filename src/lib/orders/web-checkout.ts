@@ -3,7 +3,7 @@ import { log } from '@/lib/log';
 import type { DispatchResult } from '@/lib/orders/notifications/web-notify';
 import { calculateCheckoutFingerprint } from './fingerprint';
 import { createWebOrderSchema } from './web-schema';
-import type { DeliveryType, OrderStatus, PaymentMethod } from '@/types';
+import type { DeliveryType, NewOrderPaymentMethod, OrderStatus, PaymentMethod } from '@/types';
 
 /**
  * Orquestación del checkout web (Fase 5.2C) — sin dependencias server-only.
@@ -44,8 +44,15 @@ export interface CreateOrderWebParams {
   p_notes: string | null;
   p_items_json: Array<{ code: string; quantity: number }>;
   p_checkout_fingerprint: string;
-  /** Método de pago (6D.1). Obligatorio: 'cash' | 'qr'. */
-  p_payment_method: PaymentMethod;
+  /**
+   * Método de pago (6D.1 → 5D.9N). Obligatorio y solo 'qr'.
+   *
+   * El tipo estrecho es el que impide, en tiempo de compilación, que una vía
+   * futura mande 'cash' a la RPC. `CreateOrderWebRow.payment_method` de arriba
+   * sigue siendo `PaymentMethod` porque describe lo que la base DEVUELVE, y de
+   * ahí pueden salir pedidos históricos en efectivo.
+   */
+  p_payment_method: NewOrderPaymentMethod;
 }
 
 /**

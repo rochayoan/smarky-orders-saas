@@ -279,3 +279,56 @@ describe('6B.2A — sticky y sesión intactos', () => {
     expect(s).toContain('hasSession');
   });
 });
+
+describe('5D.9N — el checkout ya no ofrece efectivo', () => {
+  /*
+   * Alcance honesto de estos casos: comprueban el MARCADO, que es lo único que
+   * el entorno `node` de este archivo puede alcanzar (ver cabecera). El
+   * COMPORTAMIENTO —que el formulario nazca en 'qr', que el reductor no pueda
+   * fijar 'cash' y que el borde HTTP rechace una petición fabricada— se prueba
+   * ejecutándolo en form.test.ts, state.test.ts y web-schema.test.ts, y el
+   * rechazo en base, contra Postgres de verdad, en evals/qr-only.eval.ts.
+   */
+
+  it('no queda ni el botón de Efectivo ni su texto', () => {
+    const s = comp('CheckoutPanel');
+    expect(s).not.toContain('Efectivo');
+    expect(s).not.toContain('Pagas al recibir');
+    expect(s).not.toContain("'cash'");
+    // El componente del selector desaparece entero: dejarlo sin usar invitaría
+    // a volver a cablearlo.
+    expect(s).not.toContain('PaymentOption');
+  });
+
+  it('QR se muestra como un hecho, no como una opción entre varias', () => {
+    const s = comp('CheckoutPanel');
+    expect(s).toContain('Escanea y paga');
+    // Queda UN solo radiogroup en el panel, y es el de ENTREGA. Contarlos es
+    // más honesto que una negación con `[\s\S]*?`: ese comodín salta de un
+    // bloque a otro y haría pasar la prueba con el selector de pago intacto.
+    const grupos = s.match(/role="radiogroup"/g) ?? [];
+    expect(grupos).toHaveLength(1);
+    expect(s).toMatch(/role="radiogroup"[\s\S]{0,200}?aria-labelledby=\{deliveryId\}/);
+    // El bloque de pago se apoya en paymentId sin ser un control.
+    expect(s).toContain('aria-labelledby={paymentId}');
+  });
+
+  it('envío y recojo siguen siendo independientes del método de pago', () => {
+    const s = comp('CheckoutPanel');
+    expect(s).toContain('<DeliveryOption');
+    expect(s).toContain("onChange('delivery_type', 'delivery')");
+    expect(s).toContain("onChange('delivery_type', 'pickup')");
+    // Ninguna de las dos ramas de entrega mira el método de pago.
+    expect(s).not.toMatch(/delivery_type[^\n]*payment_method/);
+    expect(s).not.toMatch(/payment_method[^\n]*delivery_type/);
+  });
+
+  it('el error de payment_method sigue teniendo dónde mostrarse', () => {
+    // El campo ya no se puede equivocar desde la interfaz, pero
+    // `validateCheckoutForm` aún puede rechazarlo si el estado llega
+    // manipulado; el hueco donde se anuncia no puede desaparecer.
+    const s = comp('CheckoutPanel');
+    expect(s).toContain('errors.payment_method');
+    expect(s).toContain('role="alert"');
+  });
+});

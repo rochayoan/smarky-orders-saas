@@ -148,44 +148,89 @@ export function migraciones(): Array<{ nombre: string; sql: string }> {
 }
 
 /**
- * Deja la base con TODAS las migraciones aplicadas, incluida 0023.
+ * Deja la base con las migraciones aplicadas hasta `hasta`, INCLUSIVE.
  *
- * Se aplica el esquema entero y no solo 0020–0023: las nuevas dependen de
+ * Se aplica el esquema entero y no solo las últimas: las nuevas dependen de
  * `orders`, `order_notifications` y `payment_proofs`, y probarlas sobre un
  * esquema recortado a mano probaría un esquema que no existe en ningún sitio.
  *
+ * El default sigue a la migración más alta del repositorio (5D.9N: 0024). Que
+ * apunte a la última es lo que sostiene la premisa de los evals: lo que
+ * interrogan después es la definición que GANA, no la de un archivo concreto.
+ *
  * `hasta` permite parar antes —el catch-up de 0023 se ejercita aparte, sobre
- * una base que todavía tiene el puente.
+ * una base que todavía tiene el puente; y el caso de los pedidos cash
+ * históricos necesita sembrar en 0023 y aplicar 0024 encima.
+ *
+ * ── FALLA CERRADO ──────────────────────────────────────────────────────────
+ *
+ * Antes de 5D.9N.H, `hasta` era una sugerencia: el bucle recorría, cortaba y
+ * volvía sin decir nada. Pedir '0024' con la migración ausente, escribir '0O24'
+ * o apuntar a una carpeta incompleta terminaba igual —en silencio y en verde—
+ * y el eval interrogaba después un esquema que no era el que creía. Eso ya pasó
+ * una vez, así que ahora hay tres puertas y las tres lanzan:
+ *
+ *   1. destino que no es el contenedor local  → no se conecta siquiera;
+ *   2. cutoff que no existe, o que existe más de una vez → no se aplica nada;
+ *   3. cutoff que no llegó a aplicarse        → excepción al terminar.
+ *
+ * Ningún mensaje incluye la URL ni las credenciales: solo prefijos y nombres
+ * de archivo.
  */
-export async function prepararEsquema(url: string, hasta = '0023'): Promise<void> {
+export async function prepararEsquema(url: string, hasta = '0024'): Promise<void> {
+  // ── Puerta 1: el destino, ANTES de abrir la conexión ──────────────────────
+  //
+  // Aplicar 23 migraciones es escribir. La misma lista blanca de host y puerto
+  // que gobierna `disponible` gobierna también esto, para que ningún camino
+  // —una URL derivada, un parámetro pasado a mano— se salte la puerta.
+  if (!esLocal(url)) {
+    throw new Error(
+      'prepararEsquema: destino rechazado. Las migraciones solo se aplican sobre el ' +
+        `contenedor local de pruebas (host de la lista blanca y puerto ${PGLOCAL_PORT}).`,
+    );
+  }
+
+  // ── Puerta 2: el cutoff tiene que existir, y exactamente una vez ──────────
+  const todas = migraciones();
+  const objetivo = todas.filter((m) => m.nombre.slice(0, 4) === hasta);
+  if (objetivo.length !== 1) {
+    const prefijos = todas.map((m) => m.nombre.slice(0, 4)).join(', ');
+    throw new Error(
+      `prepararEsquema: el cutoff '${hasta}' corresponde a ${objetivo.length} migraciones ` +
+        'y tiene que corresponder exactamente a 1. Prefijos disponibles: ' +
+        `${prefijos === '' ? '(ninguno)' : prefijos}.`,
+    );
+  }
+  const cutoff = objetivo[0].nombre;
+
+  // ── Aplicar, anotando lo que REALMENTE corrió ─────────────────────────────
+  const aplicadas: string[] = [];
   const client = new Client({ connectionString: url });
   await client.connect();
   try {
     await client.query(BOOTSTRAP);
-    for (const { nombre, sql } of migraciones()) {
+    for (const { nombre, sql } of todas) {
       if (nombre.slice(0, 4) > hasta) break;
       try {
         await client.query(sql);
       } catch (e) {
         throw new Error(`migración ${nombre}: ${(e as Error).message}`);
       }
+      aplicadas.push(nombre);
     }
   } finally {
     await client.end();
   }
-}
 
-/** ¿Ya está el esquema puesto? Evita reaplicarlo en cada archivo de eval. */
-export async function esquemaListo(url: string): Promise<boolean> {
-  const client = new Client({ connectionString: url });
-  await client.connect();
-  try {
-    const { rows } = await client.query<{ existe: boolean }>(
-      `select to_regclass('public.payment_attempts') is not null as existe`,
+  // ── Puerta 3: ¿se llegó de verdad? ────────────────────────────────────────
+  //
+  // La lista sale de las migraciones que no lanzaron, no de la intención. Es lo
+  // que separa "pedí 0024" de "0024 corrió".
+  if (!aplicadas.includes(cutoff)) {
+    throw new Error(
+      `prepararEsquema: se pidió llegar hasta ${cutoff} y no se aplicó. Aplicadas: ` +
+        `${aplicadas.length === 0 ? '(ninguna)' : aplicadas.join(', ')}.`,
     );
-    return rows[0]?.existe === true;
-  } finally {
-    await client.end();
   }
 }
 

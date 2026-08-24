@@ -6,7 +6,7 @@ function body(overrides: Record<string, unknown> = {}): Record<string, unknown> 
     session_token: 'token-opaco-base64url',
     customer_name: 'Juan García',
     delivery_type: 'delivery',
-    payment_method: 'cash',
+    payment_method: 'qr',
     notes: 'Sin cebolla',
     items: [{ code: 'la_fija', quantity: 1 }],
     ...overrides,
@@ -249,19 +249,32 @@ describe('createWebOrderSchema', () => {
     });
   });
 
-  describe('payment_method (6D.1)', () => {
-    it('acepta cash y qr', () => {
-      const cash = createWebOrderSchema.safeParse(body({ payment_method: 'cash' }));
-      expect(cash.success).toBe(true);
-      if (cash.success) expect(cash.data.payment_method).toBe('cash');
+  describe('payment_method (6D.1 → 5D.9N: solo QR)', () => {
+    it('acepta qr', () => {
       const qr = createWebOrderSchema.safeParse(body({ payment_method: 'qr' }));
       expect(qr.success).toBe(true);
       if (qr.success) expect(qr.data.payment_method).toBe('qr');
     });
 
+    it('RECHAZA una petición fabricada con cash', () => {
+      // El caso que importa: el navegador ya no ofrece efectivo, pero el borde
+      // HTTP acepta cualquier cosa. Un cliente con la página vieja en caché, o
+      // un `curl` a mano, llega exactamente así y tiene que morir aquí.
+      const cash = createWebOrderSchema.safeParse(body({ payment_method: 'cash' }));
+      expect(cash.success).toBe(false);
+    });
+
+    it('rechaza null y el campo ausente: sigue siendo obligatorio', () => {
+      expect(createWebOrderSchema.safeParse(body({ payment_method: null })).success).toBe(false);
+      const sinCampo = body();
+      delete (sinCampo as Record<string, unknown>).payment_method;
+      expect(createWebOrderSchema.safeParse(sinCampo).success).toBe(false);
+    });
+
     it('rechaza un método inválido', () => {
       expect(createWebOrderSchema.safeParse(body({ payment_method: 'card' })).success).toBe(false);
       expect(createWebOrderSchema.safeParse(body({ payment_method: 'CASH' })).success).toBe(false);
+      expect(createWebOrderSchema.safeParse(body({ payment_method: 'QR' })).success).toBe(false);
     });
 
     it('rechaza un body SIN método de pago (obligatorio en web)', () => {
