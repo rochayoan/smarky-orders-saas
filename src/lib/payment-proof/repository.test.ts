@@ -214,6 +214,10 @@ const PEDIDO_EMBEBIDO = {
     delivery_type: 'delivery',
     delivery_amount: 10,
     total_amount: 95.5,
+    items: [
+      { product_name_snapshot: 'Silpancho', quantity: 1, subtotal: 42 },
+      { product_name_snapshot: 'Coca 2L', quantity: 2, subtotal: 20 },
+    ],
   },
 };
 
@@ -232,6 +236,10 @@ describe('5D.9L.2 — readOrderSummary acota su propio tiempo', () => {
       deliveryType: 'delivery',
       deliveryAmount: 10,
       totalAmount: 95.5,
+      items: [
+        { name: 'Silpancho', quantity: 1, subtotal: 42 },
+        { name: 'Coca 2L', quantity: 2, subtotal: 20 },
+      ],
     });
   });
 
@@ -286,5 +294,145 @@ describe('5D.9L.2 — readOrderSummary acota su propio tiempo', () => {
     // El embed va por la ÚNICA FK entre payment_proofs y orders.
     expect(f.registro.selects[0]).toContain('order:orders (');
     expect(f.registro.selects[0]).not.toContain('payment_attempts');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// EL DETALLE DE PRODUCTOS EN EL RESUMEN
+//
+// El aviso al mostrador salía sin productos porque la consulta no los pedía: el
+// embed traía cinco columnas escalares de `orders` y nada más. Aquí se fija la
+// consulta REAL y el saneado de lo que devuelva.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('readOrderSummary — líneas del pedido', () => {
+  it('pide order_items ANIDADO dentro del pedido, en una sola ida', () => {
+    const f = supabaseFalso({ data: PEDIDO_EMBEBIDO });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    void repo.readOrderSummary('proof-1');
+
+    expect(f.registro.selects).toHaveLength(1);
+    const select = f.registro.selects[0];
+
+    // El embed de items va DENTRO del paréntesis de `orders`: si saliera fuera,
+    // PostgREST lo buscaría colgando de payment_proofs y no existe esa relación.
+    expect(select).toContain('items:order_items ( product_name_snapshot, quantity, subtotal )');
+    expect(select.indexOf('items:order_items')).toBeGreaterThan(select.indexOf('order:orders ('));
+    expect(select.trimEnd().endsWith(') )')).toBe(true);
+
+    // Y sigue siendo UNA consulta a UNA tabla: el detalle no añade viajes al
+    // presupuesto de la notificación (5D.9L.2).
+    expect(f.registro.tablas).toEqual(['payment_proofs']);
+    expect(f.registro.escrituras).toEqual([]);
+  });
+
+  it('mapea cantidad, nombre snapshot y subtotal', async () => {
+    const f = supabaseFalso({ data: PEDIDO_EMBEBIDO });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    const r = await repo.readOrderSummary('proof-1');
+
+    expect(r?.items).toEqual([
+      { name: 'Silpancho', quantity: 1, subtotal: 42 },
+      { name: 'Coca 2L', quantity: 2, subtotal: 20 },
+    ]);
+  });
+
+  it('un pedido SIN líneas devuelve [] y no rompe el resumen', async () => {
+    for (const items of [[], null, undefined]) {
+      const f = supabaseFalso({
+        data: { order: { ...PEDIDO_EMBEBIDO.order, items } },
+      });
+      const repo = createSupabasePaymentProofRepository(f.client as never);
+
+      const r = await repo.readOrderSummary('proof-1');
+
+      expect(r?.items).toEqual([]);
+      // El resto del resumen intacto: es lo que hoy ya llega bien a Telegram.
+      expect(r?.orderNumber).toBe('ORD-000039');
+      expect(r?.totalAmount).toBe(95.5);
+    }
+  });
+
+  it('un subtotal NEGATIVO degrada a 0, no llega a Telegram como «Bs -50,00»', async () => {
+    const f = supabaseFalso({
+      data: {
+        order: {
+          ...PEDIDO_EMBEBIDO.order,
+          items: [{ product_name_snapshot: 'Silpancho', quantity: 1, subtotal: -50 }],
+        },
+      },
+    });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    const r = await repo.readOrderSummary('proof-1');
+
+    // La línea SOBREVIVE: saber que se pidió un silpancho vale aunque el
+    // importe venga ilegible. Lo que no puede salir es el número negativo.
+    expect(r?.items).toEqual([{ name: 'Silpancho', quantity: 1, subtotal: 0 }]);
+  });
+
+  it('NaN, Infinity, texto y negativos acaban todos en subtotal 0', async () => {
+    for (const subtotal of [NaN, Infinity, -Infinity, -0.01, -999999, 'abc', 'menos', null]) {
+      const f = supabaseFalso({
+        data: {
+          order: {
+            ...PEDIDO_EMBEBIDO.order,
+            items: [{ product_name_snapshot: 'A', quantity: 1, subtotal }],
+          },
+        },
+      });
+      const repo = createSupabasePaymentProofRepository(f.client as never);
+
+      const r = await repo.readOrderSummary('proof-1');
+
+      expect(r?.items, String(subtotal)).toEqual([{ name: 'A', quantity: 1, subtotal: 0 }]);
+    }
+  });
+
+  it('un subtotal 0 legítimo sigue siendo 0 y no se confunde con un fallo', async () => {
+    const f = supabaseFalso({
+      data: {
+        order: {
+          ...PEDIDO_EMBEBIDO.order,
+          items: [{ product_name_snapshot: 'Cortesía', quantity: 1, subtotal: 0 }],
+        },
+      },
+    });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    expect((await repo.readOrderSummary('proof-1'))?.items).toEqual([
+      { name: 'Cortesía', quantity: 1, subtotal: 0 },
+    ]);
+  });
+
+  it('descarta líneas sin forma en vez de tumbar el aviso', async () => {
+    const f = supabaseFalso({
+      data: {
+        order: {
+          ...PEDIDO_EMBEBIDO.order,
+          items: [
+            { product_name_snapshot: 'Silpancho', quantity: 2, subtotal: 84 },
+            null,
+            'no soy un objeto',
+            { product_name_snapshot: '', quantity: 1, subtotal: 10 },
+            { product_name_snapshot: '   ', quantity: 1, subtotal: 10 },
+            { product_name_snapshot: 'Sin cantidad', quantity: 0, subtotal: 10 },
+            { product_name_snapshot: 'Cantidad rara', quantity: 'dos', subtotal: 10 },
+            { product_name_snapshot: 'Sin subtotal', quantity: 1 },
+          ],
+        },
+      },
+    });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    const r = await repo.readOrderSummary('proof-1');
+
+    // Sobreviven la buena y la que solo carece de subtotal (que vale 0).
+    expect(r?.items).toEqual([
+      { name: 'Silpancho', quantity: 2, subtotal: 84 },
+      { name: 'Sin subtotal', quantity: 1, subtotal: 0 },
+    ]);
   });
 });

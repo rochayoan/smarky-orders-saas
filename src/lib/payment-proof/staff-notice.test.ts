@@ -28,6 +28,10 @@ import {
   type StaffProofNoticeInput,
   type StaffProofNoticePort,
   type StaffProofOrder,
+  type StaffProofOrderItem,
+  itemLines,
+  unaLinea,
+  STAFF_NOTICE_MAX_ITEM_LINES,
 } from './staff-notice';
 
 /**
@@ -68,6 +72,7 @@ function pedido(over: Partial<StaffProofOrder> = {}): StaffProofOrder {
     deliveryType: 'delivery',
     deliveryAmount: 10,
     totalAmount: 52,
+    items: [{ name: 'Silpancho', quantity: 1, subtotal: 42 }],
     ...over,
   };
 }
@@ -87,6 +92,8 @@ describe('5D.9L.2 — el mensaje del caso asociado', () => {
         'Pedido: ORD-000039',
         'Cliente: Yoan',
         'Modalidad: Delivery',
+        'Productos:',
+        '• 1 × Silpancho — Bs 42,00',
         'Envío: Bs 10,00',
         'Total: Bs 52,00',
         'Estado: Pendiente de revisión',
@@ -861,5 +868,258 @@ describe('5D.9L.2 — un fallo del aviso no puede tocar nada', () => {
     // Ni la clave del objeto en R2.
     expect(texto).not.toContain('/2026/');
     expect(texto).not.toContain('r2');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// EL DETALLE DE PRODUCTOS
+//
+// El aviso llevaba cliente, modalidad, total, estado, hora y enlace, pero no
+// decía QUÉ se había pedido: `readOrderSummary` nunca traía `order_items`. Con
+// el comprobante delante, saber que son «1 × Silpancho» es justo lo que permite
+// cotejarlo sin abrir el panel.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('detalle de productos en el aviso', () => {
+  it('UN producto: cantidad, nombre y subtotal', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ items: [{ name: 'Silpancho', quantity: 1, subtotal: 32 }] }),
+      AHORA,
+    );
+
+    expect(texto).toContain('Productos:');
+    expect(texto).toContain('• 1 × Silpancho — Bs 32,00');
+  });
+
+  it('VARIOS productos: una línea cada uno, y el orden no depende de la base', () => {
+    const items: StaffProofOrderItem[] = [
+      { name: 'Silpancho', quantity: 1, subtotal: 32 },
+      { name: 'Coca 2L', quantity: 2, subtotal: 20 },
+      { name: 'Api con pastel', quantity: 3, subtotal: 18 },
+    ];
+
+    const texto = buildStaffProofMessage(hechos(), pedido({ items }), AHORA);
+
+    expect(texto).toContain('• 3 × Api con pastel — Bs 18,00');
+    expect(texto).toContain('• 2 × Coca 2L — Bs 20,00');
+    expect(texto).toContain('• 1 × Silpancho — Bs 32,00');
+
+    // Mismo pedido en otro orden ⇒ EXACTAMENTE el mismo texto. Es lo que hace
+    // reproducible el aviso, porque PostgREST no garantiza orden en un embed.
+    const alReves = buildStaffProofMessage(
+      hechos(),
+      pedido({ items: [...items].reverse() }),
+      AHORA,
+    );
+    expect(alReves).toBe(texto);
+  });
+
+  it('el detalle va ANTES del dinero, como en un recibo', () => {
+    const texto = buildStaffProofMessage(hechos(), pedido(), AHORA);
+    expect(texto.indexOf('Productos:')).toBeGreaterThan(texto.indexOf('Modalidad:'));
+    expect(texto.indexOf('Productos:')).toBeLessThan(texto.indexOf('Total:'));
+  });
+
+  it('SIN productos el aviso no se rompe: sale entero, solo que sin el bloque', () => {
+    const texto = buildStaffProofMessage(hechos(), pedido({ items: [] }), AHORA);
+
+    expect(texto).not.toContain('Productos:');
+    expect(texto).not.toContain('•');
+    // Y todo lo demás sigue en su sitio.
+    expect(texto).toContain('Pedido: ORD-000039');
+    expect(texto).toContain('Cliente: Yoan');
+    expect(texto).toContain('Modalidad: Delivery');
+    expect(texto).toContain('Total: Bs 52,00');
+    expect(texto).toContain('Estado: Pendiente de revisión');
+    expect(texto).toContain('Hora: ');
+    expect(texto).toContain('💬 Abrir chat: https://wa.me/');
+  });
+
+  it('un nombre con saltos de línea no desalinea el mensaje', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ items: [{ name: 'Silpancho\ncon\ttodo', quantity: 1, subtotal: 32 }] }),
+      AHORA,
+    );
+
+    expect(texto).toContain('• 1 × Silpancho con todo — Bs 32,00');
+    // La línea del producto sigue siendo UNA línea.
+    const lineasProducto = texto.split('\n').filter((l) => l.startsWith('• '));
+    expect(lineasProducto).toHaveLength(1);
+  });
+
+  it('un nombre larguísimo se recorta y no se come el caption', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ items: [{ name: 'X'.repeat(500), quantity: 1, subtotal: 32 }] }),
+      AHORA,
+    );
+
+    expect(texto.length).toBeLessThanOrEqual(1024);
+    expect(texto).toContain('💬 Abrir chat: https://wa.me/');
+  });
+
+  it('un carrito de 20 líneas cabe: se topan las líneas y se dice cuántas faltan', () => {
+    // 20 es el máximo que admite create_order_web_v3, así que este es el peor
+    // caso REAL, no uno inventado.
+    const items: StaffProofOrderItem[] = Array.from({ length: 20 }, (_, i) => ({
+      name: `Producto de nombre bastante largo ${String(i).padStart(2, '0')}`,
+      quantity: 10,
+      subtotal: 1234.5,
+    }));
+
+    const texto = buildStaffProofMessage(hechos(), pedido({ items }), AHORA);
+    const lineasProducto = texto.split('\n').filter((l) => l.startsWith('• ') && l.includes('×'));
+
+    expect(lineasProducto).toHaveLength(STAFF_NOTICE_MAX_ITEM_LINES);
+    expect(texto).toContain('• … y 10 productos más');
+
+    // Lo que NO puede perderse por meter productos.
+    expect(texto.length).toBeLessThanOrEqual(1024);
+    expect(texto).toContain('Total: Bs 52,00');
+    expect(texto).toContain('Estado: Pendiente de revisión');
+    expect(texto).toContain('Hora: ');
+    expect(texto).toContain('💬 Abrir chat: https://wa.me/');
+    // Y sin marca de recorte: el tope actuó antes que `fitCaption`.
+    expect(texto).not.toContain('\n…');
+  });
+
+  it('«1 producto más» en singular', () => {
+    const items: StaffProofOrderItem[] = Array.from(
+      { length: STAFF_NOTICE_MAX_ITEM_LINES + 1 },
+      (_, i) => ({ name: `Plato ${String(i).padStart(2, '0')}`, quantity: 1, subtotal: 10 }),
+    );
+    const texto = buildStaffProofMessage(hechos(), pedido({ items }), AHORA);
+    expect(texto).toContain('• … y 1 producto más');
+  });
+
+  it('la rama de revisión manual NO lista productos', () => {
+    // Ahí no hay pedido asociado del que fiarse; inventar un detalle sería peor
+    // que no darlo.
+    const texto = buildStaffProofMessage(
+      hechos({ matchMethod: 'unresolved', routingException: 'signal_conflict', attemptId: null }),
+      pedido(),
+      AHORA,
+    );
+    expect(texto).toContain('⚠️ Comprobante para revisión manual');
+    expect(texto).not.toContain('Productos:');
+  });
+
+  it('itemLines por sí sola no devuelve nada cuando no hay líneas', () => {
+    expect(itemLines([])).toEqual([]);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CARACTERES QUE PUEDEN DESCUADRAR EL CAPTION
+//
+// `singleLine` limpiaba \r, \n y \t. Se le escapaban U+2028 y U+2029 —que
+// también cortan línea— y las marcas bidireccionales, que no ocupan sitio pero
+// invierten visualmente lo que va detrás. `unaLinea` cierra ese hueco antes de
+// delegar en `singleLine`.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('unaLinea — neutraliza controles sin tocar el idioma', () => {
+  const SALTOS = [
+    ['LF', '\u000A'], ['CR', '\u000D'], ['TAB', '\u0009'],
+    ['VT', '\u000B'], ['FF', '\u000C'], ['NUL', '\u0000'],
+    ['DEL', '\u007F'], ['C1 U+0085', '\u0085'], ['C1 U+009F', '\u009F'],
+    ['LS U+2028', '\u2028'], ['PS U+2029', '\u2029'],
+  ] as const;
+
+  it('ningún control deja el texto en más de una línea', () => {
+    for (const [etiqueta, ch] of SALTOS) {
+      const r = unaLinea(`A${ch}B`, 60);
+      expect(r.split(/\r|\n|\u2028|\u2029/), etiqueta).toHaveLength(1);
+      // Y las palabras no se funden: el control deja un espacio.
+      expect(r, etiqueta).toBe('A B');
+    }
+  });
+
+  const INVISIBLES = [
+    ['RLO U+202E', '\u202E'], ['LRO U+202D', '\u202D'], ['RLE U+202B', '\u202B'],
+    ['LRM U+200E', '\u200E'], ['RLM U+200F', '\u200F'],
+    ['RLI U+2067', '\u2067'], ['PDI U+2069', '\u2069'],
+    ['ZWSP U+200B', '\u200B'], ['BOM U+FEFF', '\uFEFF'],
+  ] as const;
+
+  it('las marcas bidireccionales e invisibles se eliminan', () => {
+    for (const [etiqueta, ch] of INVISIBLES) {
+      const r = unaLinea(`Silpancho${ch}completo`, 60);
+      expect(r, etiqueta).toBe('Silpanchocompleto');
+      expect(r.includes(ch), etiqueta).toBe(false);
+    }
+  });
+
+  it('el español y los emojis pasan intactos', () => {
+    expect(unaLinea('Ñoquis con piña y jalapeño — ¡picante!', 80)).toBe(
+      'Ñoquis con piña y jalapeño — ¡picante!',
+    );
+    expect(unaLinea('Café «Doble» 50% + té', 80)).toBe('Café «Doble» 50% + té');
+    // El ZWJ (U+200D) NO se toca: es lo que mantiene unida la secuencia.
+    expect(unaLinea('Familia 👨\u200D👩\u200D👧 grande', 80)).toBe('Familia 👨\u200D👩\u200D👧 grande');
+    expect(unaLinea('Pollo 🍗 y papas 🍟', 80)).toBe('Pollo 🍗 y papas 🍟');
+    // El selector de variación tampoco.
+    expect(unaLinea('Sol ☀\uFE0F', 80)).toBe('Sol ☀\uFE0F');
+  });
+
+  it('sigue recortando a la longitud pedida', () => {
+    expect(unaLinea('X'.repeat(100), 10)).toHaveLength(10);
+    expect(unaLinea('\u202E'.repeat(100) + 'Hola', 40)).toBe('Hola');
+  });
+});
+
+describe('el caption no se descuadra con nombres hostiles', () => {
+  const HOSTIL = 'Silpancho\u2028completo\u202Eoiralp\u0000\u200B x';
+
+  it('un nombre con controles deja UNA sola línea de producto', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ items: [{ name: HOSTIL, quantity: 1, subtotal: 32 }] }),
+      AHORA,
+    );
+
+    const lineasProducto = texto.split('\n').filter((l) => l.startsWith('• '));
+    expect(lineasProducto).toHaveLength(1);
+    // Ni un solo carácter peligroso sobrevive en el mensaje entero.
+    expect(texto).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/);
+    expect(texto).not.toMatch(/[\u2028\u2029\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/);
+  });
+
+  it('y Total, Estado, Hora y el enlace siguen en su sitio', () => {
+    const items = Array.from({ length: 20 }, (_, i) => ({
+      name: `\u202E\u2028Producto hostil ${String(i).padStart(2, '0')}\u0000`,
+      quantity: 10,
+      subtotal: 1234.5,
+    }));
+
+    const texto = buildStaffProofMessage(hechos(), pedido({ items }), AHORA);
+
+    expect(texto).toContain('Total: Bs 52,00');
+    expect(texto).toContain('Estado: Pendiente de revisión');
+    expect(texto).toContain('Hora: ');
+    expect(texto).toContain('💬 Abrir chat: https://wa.me/59171234567');
+    expect(texto.length).toBeLessThanOrEqual(1024);
+  });
+
+  it('el número de pedido también se sanea', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ orderNumber: 'ORD-\u2028000041\u202E' }),
+      AHORA,
+    );
+    expect(texto).toContain('Pedido: ORD- 000041');
+    expect(texto).not.toMatch(/[\u2028\u202E]/);
+  });
+
+  it('el nombre del cliente también se sanea', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ customerName: 'Ana\u2029Quispe\u200B' }),
+      AHORA,
+    );
+    expect(texto).toContain('Cliente: Ana Quispe');
+    expect(texto).not.toMatch(/[\u2029\u200B]/);
   });
 });

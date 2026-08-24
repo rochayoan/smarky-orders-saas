@@ -246,6 +246,19 @@ export interface PaymentProofRepository {
   ): Promise<ProofOrderSummary | null>;
 }
 
+/**
+ * Una línea del pedido, tal como quedó congelada al crearlo.
+ *
+ * Sale de los *snapshots* de `order_items`, no de `menu_items`: si el plato
+ * cambia de nombre o de precio después, el aviso sigue describiendo lo que el
+ * cliente compró.
+ */
+export interface ProofOrderItem {
+  name: string;
+  quantity: number;
+  subtotal: number;
+}
+
 /** Lo mínimo del pedido para redactar el aviso al mostrador. */
 export interface ProofOrderSummary {
   orderNumber: string;
@@ -253,6 +266,8 @@ export interface ProofOrderSummary {
   deliveryType: DeliveryType;
   deliveryAmount: number;
   totalAmount: number;
+  /** Vacío si el pedido no tiene líneas o si el embed no las trajo. */
+  items: ProofOrderItem[];
 }
 
 /**
@@ -264,6 +279,49 @@ export interface ProofOrderSummary {
  * ordenando por `received_at desc`, los que importan van delante.
  */
 const PRIOR_SAME_FILE_LIMIT = 10;
+
+/**
+ * Las líneas del pedido, saneadas.
+ *
+ * El embed puede llegar como array, como `null` o ausente —un pedido sin líneas
+ * es raro pero no imposible—, así que nada de esto se da por hecho: lo que no
+ * tenga forma se descarta en silencio y el aviso sale igual, solo que sin el
+ * bloque de productos. Perder el aviso por un item mal formado sería mucho peor
+ * que perder el detalle.
+ */
+function toProofItems(value: unknown): ProofOrderItem[] {
+  if (!Array.isArray(value)) return [];
+
+  const out: ProofOrderItem[] = [];
+  for (const crudo of value) {
+    if (typeof crudo !== 'object' || crudo === null) continue;
+    const it = crudo as {
+      product_name_snapshot?: unknown;
+      quantity?: unknown;
+      subtotal?: unknown;
+    };
+
+    const name = typeof it.product_name_snapshot === 'string' ? it.product_name_snapshot.trim() : '';
+    const quantity = Number(it.quantity ?? 0);
+    const subtotal = Number(it.subtotal ?? 0);
+
+    // Sin nombre o sin cantidad utilizable no hay línea que escribir.
+    if (name === '' || !Number.isFinite(quantity) || quantity <= 0) continue;
+
+    // El subtotal degrada a 0 en vez de descartar la línea: el mostrador
+    // necesita saber QUÉ pidió el cliente aunque el importe llegue ilegible, y
+    // el total del pedido —que sale de otra columna— sigue siendo correcto.
+    //
+    // Un negativo se trata igual que NaN o que texto basura. `order_items` lo
+    // impide con `check (subtotal >= 0)`, así que llegar aquí ya significaría
+    // que la fila no es de esa tabla; imprimir «Bs -50,00» sería propagar el
+    // desconcierto hasta Telegram.
+    const subtotalValido = Number.isFinite(subtotal) && subtotal >= 0;
+
+    out.push({ name, quantity, subtotal: subtotalValido ? subtotal : 0 });
+  }
+  return out;
+}
 
 /** PostgREST devuelve la relación embebida como objeto o como array de uno. */
 function firstOrder(orders: OrderRow | OrderRow[] | null): OrderRow | null {
@@ -662,10 +720,17 @@ export function createSupabasePaymentProofRepository(
     async readOrderSummary(proofId, options) {
       // Embed por la FK del comprobante: una sola ida, y el `order_id` que se
       // usa es el de la fila, no uno que traiga quien llama.
+      //
+      // `items:order_items` va ANIDADO dentro del embed del pedido: la cadena
+      // payment_proofs → orders → order_items se resuelve en la MISMA ida, así
+      // que el detalle de productos no añade ni una consulta más al presupuesto
+      // de la notificación (5D.9L.2). El alias y las columnas son los mismos
+      // que usa `ORDER_SELECT` en las notificaciones de WhatsApp.
       const consulta = supabase
         .from('payment_proofs')
         .select(
-          'order:orders ( order_number, customer_name, delivery_type, delivery_amount, total_amount )',
+          'order:orders ( order_number, customer_name, delivery_type, delivery_amount, total_amount, ' +
+            'items:order_items ( product_name_snapshot, quantity, subtotal ) )',
         )
         .eq('id', proofId);
 
@@ -687,14 +752,19 @@ export function createSupabasePaymentProofRepository(
       if (error) throw new Error(`payment_proof_repo:order_summary_failed:${error.code ?? ''}`);
       if (data === null) return null;
 
+      // Doble casteo por `unknown`: con el cliente sin genéricos, el parser de
+      // tipos de supabase-js no resuelve un select anidado y devuelve
+      // `GenericStringError`. Es un artefacto del tipado, no de la consulta —
+      // que se fija literalmente en el test del repositorio.
       const pedido = firstOrder(
-        (data as { order: unknown }).order as never,
+        (data as unknown as { order: unknown }).order as never,
       ) as unknown as {
         order_number: string;
         customer_name: string | null;
         delivery_type: DeliveryType;
         delivery_amount: number | null;
         total_amount: number | null;
+        items?: unknown;
       } | null;
 
       // Sin pedido asociado: es un caso NORMAL (excepción de routing, ambiguo,
@@ -707,6 +777,7 @@ export function createSupabasePaymentProofRepository(
         deliveryType: pedido.delivery_type,
         deliveryAmount: Number(pedido.delivery_amount ?? 0),
         totalAmount: Number(pedido.total_amount ?? 0),
+        items: toProofItems(pedido.items),
       };
     },
   };

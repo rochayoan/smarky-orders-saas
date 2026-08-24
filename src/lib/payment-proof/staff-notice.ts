@@ -73,6 +73,13 @@ export interface StaffProofFacts {
   notifyLateAttempt: boolean;
 }
 
+/** Una línea del pedido, con el nombre y el precio congelados al comprarlo. */
+export interface StaffProofOrderItem {
+  name: string;
+  quantity: number;
+  subtotal: number;
+}
+
 /** Resumen del pedido. `null` cuando no hay pedido o la lectura falló. */
 export interface StaffProofOrder {
   orderNumber: string;
@@ -80,6 +87,13 @@ export interface StaffProofOrder {
   deliveryType: DeliveryType;
   deliveryAmount: number;
   totalAmount: number;
+  /**
+   * Las líneas del pedido. OBLIGATORIO y posiblemente vacío, no opcional: quien
+   * lee el resumen siempre sabe si hay productos o no, y un campo que se puede
+   * omitir invita a olvidarlo en un origen nuevo y a que el aviso vuelva a salir
+   * mudo sin que nada falle.
+   */
+  items: readonly StaffProofOrderItem[];
 }
 
 /** El archivo que se acaba de guardar, con sus bytes YA en memoria. */
@@ -161,7 +175,7 @@ export function staffNoticeReason(facts: StaffProofFacts): string {
 
 /** Nombre del cliente, o el marcador neutro. La línea nunca desaparece. */
 function nombre(value: string | null): string {
-  const limpio = singleLine(value ?? '', 60);
+  const limpio = unaLinea(value ?? '', 60);
   return limpio === '' ? '—' : limpio;
 }
 
@@ -176,6 +190,120 @@ function nombre(value: string | null): string {
  * mensaje degrada al formato de revisión manual, que es el honesto — sabemos
  * que hay pago y no sabemos decir de qué pedido.
  */
+/**
+ * Cuántas líneas de producto entran en el aviso.
+ *
+ * El carrito admite hasta 20 líneas (`create_order_web_v3`), y 20 líneas de
+ * producto no caben en un caption de 1024 junto con el resto. `fitCaption` es la
+ * red de seguridad, pero recorta por el FINAL del detalle: sin este tope se
+ * llevaría por delante «Total», «Estado» y «Hora» para dejar sitio a los
+ * productos, que es justo la información que el mostrador no puede perder.
+ *
+ * Con 10 líneas el peor caso ronda los 900 caracteres y la red nunca se activa.
+ */
+export const STAFF_NOTICE_MAX_ITEM_LINES = 10;
+
+/** Tope del nombre de un producto dentro del aviso. */
+const ITEM_NAME_MAX_CHARS = 40;
+
+/**
+ * Controles que se sustituyen por UN ESPACIO.
+ *
+ * C0 (U+0000–U+001F) y C1 más DEL (U+007F–U+009F), y los separadores de línea y
+ * de párrafo de Unicode (U+2028, U+2029). Estos dos últimos son los que más
+ * importan aquí: `\r`, `\n` y `\t` ya los recogía `singleLine`, pero U+2028
+ * también corta línea en buena parte de los renderizadores —Telegram incluido—
+ * y se colaba entero, así que un nombre podía añadir una línea al caption y
+ * descuadrar el aviso.
+ *
+ * Van a espacio y no a nada para que dos palabras pegadas por un control no
+ * queden fundidas en una sola.
+ */
+const CONTROLES_A_ESPACIO = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
+
+/**
+ * Marcas invisibles que se ELIMINAN.
+ *
+ * Bidireccionales (U+200E, U+200F, U+202A–U+202E, U+2066–U+2069): U+202E es un
+ * «right-to-left override» y no ocupa sitio, pero invierte visualmente todo lo
+ * que va detrás. En una línea de producto eso permitiría que un nombre se
+ * leyera como otra cosa.
+ *
+ * Y dos anchos-cero sin uso legítimo aquí: U+200B (espacio de ancho cero) y
+ * U+FEFF (BOM), que sirven para colar caracteres que nadie ve.
+ *
+ * NO se tocan U+200C ni U+200D: el segundo es el «zero-width joiner» que une
+ * las secuencias de emoji (👨‍👩‍👧 es exactamente eso), y quitarlo partiría el
+ * emoji en varios. Tampoco se toca U+FE0F, que decide su presentación gráfica.
+ * Letras, acentos, ñ, signos y emojis pasan intactos.
+ */
+const INVISIBLES_A_NADA = /[\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+/**
+ * Una línea de texto, ya limpia de todo lo que pueda alterar el caption.
+ *
+ * Primero se neutralizan los controles y las marcas invisibles; después
+ * `singleLine` hace lo suyo —colapsar espacios, recortar y truncar—, así que la
+ * longitud máxima se sigue respetando exactamente igual que antes.
+ *
+ * El resultado es SIEMPRE una sola línea. No hace falta escapar Markdown: el
+ * transporte no manda `parse_mode` y para Telegram esto es literal.
+ */
+export function unaLinea(value: string, maxLength: number): string {
+  const sinControles = value
+    .replace(CONTROLES_A_ESPACIO, ' ')
+    .replace(INVISIBLES_A_NADA, '');
+  return singleLine(sinControles, maxLength);
+}
+
+/**
+ * Orden determinístico e independiente del que devuelva la base: por nombre,
+ * luego cantidad, luego subtotal. Mismo criterio que el resumen de WhatsApp
+ * (`notify-text.ts`), así que los dos mensajes del mismo pedido listan igual.
+ */
+function ordenarItems(items: readonly StaffProofOrderItem[]): StaffProofOrderItem[] {
+  return [...items].sort((a, b) => {
+    if (a.name < b.name) return -1;
+    if (a.name > b.name) return 1;
+    if (a.quantity !== b.quantity) return a.quantity - b.quantity;
+    return a.subtotal - b.subtotal;
+  });
+}
+
+/**
+ * El bloque «Productos:», o NADA si no hay líneas.
+ *
+ * Devolver `[]` y no un «Productos: (ninguno)» es deliberado: un pedido sin
+ * líneas legibles es un caso raro, y anunciarlo en el aviso no le sirve de nada
+ * a quien está mirando un comprobante. El resto del mensaje sale intacto.
+ *
+ * Los nombres pasan por `unaLinea`: son texto que escribió una persona y un
+ * salto de línea ahí desalinearía el mensaje entero. No hace falta escapar
+ * Markdown porque el transporte NO manda `parse_mode` — para Telegram esto es
+ * literal.
+ */
+export function itemLines(items: readonly StaffProofOrderItem[]): string[] {
+  if (items.length === 0) return [];
+
+  const ordenados = ordenarItems(items);
+  const visibles = ordenados.slice(0, STAFF_NOTICE_MAX_ITEM_LINES);
+  const ocultos = ordenados.length - visibles.length;
+
+  const lineas = [
+    'Productos:',
+    ...visibles.map(
+      (it) =>
+        `• ${it.quantity} × ${unaLinea(it.name, ITEM_NAME_MAX_CHARS)} — ${formatMoney(it.subtotal)}`,
+    ),
+  ];
+
+  if (ocultos > 0) {
+    lineas.push(`• … y ${ocultos} producto${ocultos === 1 ? '' : 's'} más`);
+  }
+
+  return lineas;
+}
+
 export function buildStaffProofMessage(
   facts: StaffProofFacts,
   order: StaffProofOrder | null,
@@ -189,9 +317,13 @@ export function buildStaffProofMessage(
       ? [
           '🧾 Comprobante recibido',
           '',
-          `Pedido: ${singleLine(order.orderNumber, 40)}`,
+          `Pedido: ${unaLinea(order.orderNumber, 40)}`,
           `Cliente: ${nombre(order.customerName)}`,
           `Modalidad: ${deliveryTypeLabel(order.deliveryType)}`,
+          // El detalle va ANTES del dinero, como en un recibo: primero qué se
+          // pidió, después cuánto suma. Si no hay líneas legibles, no aparece
+          // nada y el aviso sale igual de completo en todo lo demás.
+          ...itemLines(order.items),
           // El envío solo se nombra cuando lo hay. En un pedido para recoger,
           // «Envío: Bs 0,00» es ruido que hay que leer para descartar.
           ...(order.deliveryType === 'delivery'
@@ -205,7 +337,7 @@ export function buildStaffProofMessage(
           '⚠️ Comprobante para revisión manual',
           '',
           `Motivo: ${staffNoticeReason(facts)}`,
-          `Pedido: ${order !== null ? singleLine(order.orderNumber, 40) : 'Sin pedido asociado'}`,
+          `Pedido: ${order !== null ? unaLinea(order.orderNumber, 40) : 'Sin pedido asociado'}`,
           ...(order?.customerName ? [`Cliente: ${nombre(order.customerName)}`] : []),
           hora,
         ];
