@@ -164,15 +164,29 @@ describe('5D.9A — las dos rutas cablean los mismos puertos', () => {
   const worker = read('../../app/api/internal/webhook-events/worker/tick/route.ts');
 
   it('A. la ruta del webhook tiene paymentProof y su acuse', () => {
-    expect(webhook).toContain('paymentProof: createPaymentProofIntake()');
+    expect(webhook).toContain('paymentProof: createPaymentProofIntake(');
     expect(webhook).toContain('paymentProofAck: createPaymentProofAck()');
   });
 
   it('B. el worker de recovery también, y con las MISMAS factories', () => {
     // No una variante «de recuperación»: las mismas funciones, del mismo módulo.
-    expect(worker).toContain('paymentProof: createPaymentProofIntake()');
+    expect(worker).toContain('paymentProof: createPaymentProofIntake(');
     expect(worker).toContain('paymentProofAck: createPaymentProofAck()');
     expect(worker).toContain("from '@/lib/payment-proof/service'");
+  });
+
+  it('B bis. y con el MISMO argumento: las dos reservan presupuesto (5D.9L.2)', () => {
+    // La paridad de arriba dejó de poder comprobarse con «la llamada es
+    // idéntica» en cuanto la fábrica pasó a llevar argumentos. Se comprueba lo
+    // que de verdad importaba: que ninguna de las dos rutas se quede sin
+    // deadline, que es como el aviso al mostrador dejaría de medirse.
+    for (const [nombre, fuente] of [
+      ['webhook', webhook],
+      ['worker', worker],
+    ] as const) {
+      expect(fuente, nombre).toContain('startedAt: invocationStartedAt');
+      expect(fuente, nombre).toContain('maxDurationSeconds: maxDuration');
+    }
   });
 
   it('ningún puerto del webhook falta en el worker', () => {

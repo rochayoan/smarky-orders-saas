@@ -10,7 +10,7 @@ import { buildWebLocationRequestBodyText } from '@/lib/kapso/messages';
 import { createKapsoMessageHistory } from '@/lib/kapso/message-history';
 import { normalizePhone } from '@/lib/phone';
 import type { KapsoClient } from '@/lib/kapso/transport';
-import { NOTIFICATION_SEND_TIMEOUT_MS, TELEGRAM_NOTICE_TIMEOUT_MS } from './retry-policy';
+import { NOTIFICATION_SEND_TIMEOUT_MS } from './retry-policy';
 import { RECOVERY_STATUSES, type RecoveryStatus } from './recovery-state';
 import type { NotificationStateRow, NotificationStatesResult } from './retry-plan';
 import { reconcileNotification } from './reconcile-runner';
@@ -22,10 +22,6 @@ import {
   type AlertRunnerDeps,
 } from './alert-runner';
 import { createTelegramAlertSender } from '@/lib/alerts/telegram';
-import {
-  buildNewOrderTelegramText,
-  type NewOrderTelegramPort,
-} from './new-order-telegram';
 import type {
   OutboundReconciliationStore,
   ResolvedOrder,
@@ -395,71 +391,12 @@ function buildDeps(): { store: NotificationStore; sender: NotificationSender } {
 }
 
 /**
- * Notificador de PEDIDO NUEVO por Telegram (Fase 6D.2F.5D.9L) — server-only.
- *
- * `undefined` si faltan credenciales: en ese caso no se avisa a nadie, no se
- * hace fetch, y el envío del QR se comporta EXACTAMENTE como antes de 5D.9L.
- * Mismo criterio fail-closed que `buildAlertRunnerDeps`.
- *
- * ── Comparte transporte con las alertas técnicas, nada más ─────────────────
- *
- * Reutiliza `createTelegramAlertSender` porque es un `sendMessage` de texto y
- * ya está probado. Lo que NO reutiliza es la maquinaria de alertas: ni las
- * columnas `alert_*` de 0007, ni su backoff, ni su presupuesto de un envío por
- * tick. Aquello está indexado a incidencias y un aviso de pedido compitiendo
- * por ese cupo llegaría tarde o no llegaría.
- *
- * ── Nunca lanza ───────────────────────────────────────────────────────────
- *
- * `notify` traga cualquier desenlace del transporte. Cuando se ejecuta, el QR
- * ya salió y la confirmación ya está cerrada en la base: no hay nada que este
- * mensaje pueda arreglar fallando.
- *
- * ── Y nunca tarda más de lo presupuestado (5D.9L.1) ───────────────────────
- *
- * `timeoutMs` es EXPLÍCITO. Con el default de 10 s del transporte, este aviso
- * se comía la holgura que el worker reserva para cerrar su tick y podía
- * empujar la invocación más allá de `maxDuration`. El valor sale de
- * `TELEGRAM_NOTICE_TIMEOUT_MS`, el mismo que suma el presupuesto.
- */
-export function createNewOrderTelegramNotifier(): NewOrderTelegramPort | undefined {
-  let env: ReturnType<typeof getServerEnv>;
-  try {
-    env = getServerEnv();
-  } catch {
-    // Entorno incompleto: no es motivo para tocar el envío del QR.
-    return undefined;
-  }
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return undefined;
-
-  const sender = createTelegramAlertSender({
-    botToken: env.TELEGRAM_BOT_TOKEN,
-    chatId: env.TELEGRAM_CHAT_ID,
-    timeoutMs: TELEGRAM_NOTICE_TIMEOUT_MS,
-  });
-
-  return {
-    async notify(order) {
-      const outcome = await sender.send(buildNewOrderTelegramText(order, Date.now()));
-
-      // Solo el número de pedido y el desenlace clasificado. NUNCA el teléfono
-      // (ni enmascarado hace falta aquí), ni el texto, ni el chat_id, ni el
-      // token: el transporte tampoco los devuelve.
-      log.info('orders.new_order_telegram', {
-        order_number: order.order_number,
-        result: outcome.kind,
-      });
-    },
-  };
-}
-
-/**
  * Inicializa y despacha (server-only). Uso previsto (fases siguientes): checkout
  * `created:true` y reintento interno explícito. No se usará con `created:false`.
  */
 export function initializeAndDispatchWebOrderWhatsApp(orderId: string): Promise<DispatchResult> {
   const { store, sender } = buildDeps();
-  return initializeAndDispatch(store, sender, orderId, createNewOrderTelegramNotifier());
+  return initializeAndDispatch(store, sender, orderId);
 }
 
 /**
@@ -468,7 +405,7 @@ export function initializeAndDispatchWebOrderWhatsApp(orderId: string): Promise<
  */
 export function dispatchExistingWebOrderWhatsApp(orderId: string): Promise<DispatchResult> {
   const { store, sender } = buildDeps();
-  return dispatchExisting(store, sender, orderId, createNewOrderTelegramNotifier());
+  return dispatchExisting(store, sender, orderId);
 }
 
 /** Lee el estado de recuperación de un pedido (server-only). */
@@ -1003,13 +940,7 @@ export function buildWorkerDeps(): WorkerDeps {
     recoverStale: (orderId, type) => recoverStaleNotification(supabase, orderId, type),
     reconcileNotification: (orderId, type) => reconcileNotification(orderId, type, reconcileDeps),
     async sendNotification(orderId, type) {
-      const r = await dispatchSingleNotification(
-        store,
-        sender,
-        orderId,
-        type,
-        createNewOrderTelegramNotifier(),
-      );
+      const r = await dispatchSingleNotification(store, sender, orderId, type);
       return { outcome: r.outcome, sendAttempted: r.sendAttempted };
     },
     now: () => Date.now(),

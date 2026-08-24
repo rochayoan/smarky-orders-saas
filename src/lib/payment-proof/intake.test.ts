@@ -18,6 +18,12 @@ import type {
   RouteAndClaimResult,
 } from './repository';
 import type { OrderCandidate, PriorSameFile } from './association';
+import {
+  createInvocationDeadline,
+  PAYMENT_PROOF_MAX_DURATION_SECONDS,
+  STAFF_NOTICE_COST_MS,
+} from './notice-budget';
+import type { StaffProofNoticeInput, StaffProofNoticePort } from './staff-notice';
 
 /**
  * INTAKE DE COMPROBANTES — la máquina de estados (Fase 6D.2F.5D.5).
@@ -37,6 +43,8 @@ const OPERATIVO = new Date('2026-08-21T18:00:05.000Z');
 const PROOF_ID = '11111111-2222-4333-8444-555555555555';
 const CREADO = '2026-08-21T18:00:05.000Z';
 const ATTEMPT_ID = '99999999-8888-4777-8666-555555555555';
+/** Arranque de la invocación (5D.9L.2). Solo lo mira el aviso al mostrador. */
+const T_INVOCACION = 1_800_000_000_000;
 
 const REFS = {
   kapsoMediaUrl: 'https://app.kapso.ai/media/x',
@@ -113,6 +121,7 @@ interface Dobles {
   guardados: { attempt: number }[];
   fallos: { attempt: number; errorCode: string }[];
   candidatosPedidos: { receivedAt: Date | null }[];
+  resumenes: number;
 }
 
 function dobles(options: {
@@ -127,6 +136,10 @@ function dobles(options: {
   descarga?: { ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string };
   subida?: { ok: false; error: string };
   operationalNow?: Date;
+  /** 5D.9L.2: puerto espía del aviso al mostrador. Sin él, no hay aviso. */
+  staffNotice?: StaffProofNoticePort;
+  /** 5D.9L.2: ms que la invocación lleva gastados cuando empieza la captura. */
+  gastado?: number;
 } = {}): Dobles {
   const estado: Dobles = {
     insertadas: [],
@@ -136,6 +149,7 @@ function dobles(options: {
     guardados: [],
     fallos: [],
     candidatosPedidos: [],
+    resumenes: 0,
     deps: null as unknown as PaymentProofIntakeDeps,
   };
 
@@ -185,6 +199,12 @@ function dobles(options: {
       estado.fallos.push({ attempt: input.attempt, errorCode: input.errorCode });
       return options.failedOk ?? true;
     },
+    async readOrderSummary() {
+      // Este doble NO lo usa el intake: el resumen lo lee la fábrica de
+      // `service.ts`, ya fuera del orquestador. Aquí solo satisface el puerto.
+      estado.resumenes += 1;
+      return null;
+    },
   };
 
   estado.deps = {
@@ -213,6 +233,14 @@ function dobles(options: {
       },
     },
     clock: () => options.operationalNow ?? OPERATIVO,
+    // 5D.9L.2: deadline de la invocación. Por defecto recién empezada, así que
+    // el presupuesto no interfiere con los tests que no van de presupuesto.
+    deadline: createInvocationDeadline(
+      T_INVOCACION,
+      PAYMENT_PROOF_MAX_DURATION_SECONDS,
+      () => T_INVOCACION + (options.gastado ?? 0),
+    ),
+    staffNotice: options.staffNotice,
   };
 
   return estado;
@@ -885,5 +913,416 @@ describe('R2 mal configurado NO puede tumbar el resto del sistema', () => {
     );
     expect(espia).toHaveBeenCalledTimes(1);
     expect(d.insertadas).toHaveLength(0);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 5D.9L.2 · EL AVISO AL MOSTRADOR, EJECUTANDO EL INTAKE
+//
+// Nada de leer el archivo: se corre `capturePaymentProof` con los dobles de
+// siempre y se mira si el puerto espía recibió o no la llamada. Es la única
+// forma de comprobar que el aviso cuelga del desenlace y no de la forma del
+// código.
+// ══════════════════════════════════════════════════════════════════════════
+
+/** Puerto espía: registra cada aviso y, si se le pide, revienta. */
+function espia(options: { throws?: boolean } = {}) {
+  const avisos: StaffProofNoticeInput[] = [];
+  const port: StaffProofNoticePort = {
+    async notify(input) {
+      avisos.push(input);
+      if (options.throws) throw new Error('telegram 500 x-api-key=SECRETO');
+    },
+  };
+  return { port, avisos };
+}
+
+const PDF = { ok: true as const, bytes: new Uint8Array([9, 9, 9]), mimeType: 'application/pdf' };
+const GIF = { ok: true as const, bytes: new Uint8Array([7, 7, 7]), mimeType: 'image/gif' };
+
+describe('5D.9L.2 — cuándo avisa de verdad', () => {
+  it('imagen asociada: avisa UNA vez, con los hechos escritos', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    expect(r.result).toBe('captured');
+    expect(s.avisos).toHaveLength(1);
+    expect(s.avisos[0].facts).toMatchObject({
+      proofId: PROOF_ID,
+      customerPhone: TELEFONO,
+      attemptId: ATTEMPT_ID,
+      routingException: null,
+      notifyLate: false,
+      notifyLateAttempt: false,
+    });
+    expect(s.avisos[0].file).toEqual({ bytes: new Uint8Array([1, 2, 3]), mimeType: 'image/jpeg' });
+  });
+
+  it('PDF asociado: el aviso lleva el MIME real, no el declarado', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, descarga: PDF });
+
+    await capturePaymentProof(comoDocumento('application/pdf', 'comprobante.pdf'), d.deps);
+
+    expect(s.avisos).toHaveLength(1);
+    expect(s.avisos[0].file?.mimeType).toBe('application/pdf');
+  });
+
+  it('GIF: también avisa, y el medio lo decide el aviso, no el intake', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, descarga: GIF });
+
+    await capturePaymentProof(comoDocumento('image/gif', 'x.gif'), d.deps);
+
+    expect(s.avisos).toHaveLength(1);
+    expect(s.avisos[0].file?.mimeType).toBe('image/gif');
+  });
+
+  it('sin puerto cableado el intake se comporta igual que antes de 5D.9L.2', async () => {
+    const d = dobles();
+    const r = await capturePaymentProof(mensaje(), d.deps);
+    expect(r.result).toBe('captured');
+  });
+});
+
+describe('5D.9L.2 — los casos que van a revisión manual sí avisan', () => {
+  /** Fuerza el veredicto que la RPC devuelve, que es la autoridad. */
+  function conVeredicto(over: {
+    attemptId?: string | null;
+    matchMethod?: string;
+    routingException?: string | null;
+    notifyLate?: boolean;
+    notifyLateAttempt?: boolean;
+  }) {
+    return {
+      ok: true as const,
+      proof: {
+        proofId: PROOF_ID,
+        createdAt: CREADO,
+        attempt: 1,
+        maxAttempts: 3,
+        mediaMimeType: 'image/jpeg',
+        mediaByteSize: 3,
+        attemptId: over.attemptId === undefined ? null : over.attemptId,
+        matchMethod: (over.matchMethod ?? 'unresolved') as never,
+        routingException: (over.routingException ?? null) as never,
+        attemptCreated: false,
+        notifyLate: over.notifyLate ?? false,
+        notifyLateAttempt: over.notifyLateAttempt ?? false,
+      },
+    };
+  }
+
+  for (const excepcion of [
+    'signal_conflict',
+    'expired_target',
+    'payment_already_accepted',
+    'closed_order',
+  ] as const) {
+    it(`${excepcion}: avisa con el archivo adjunto`, async () => {
+      const s = espia();
+      const d = dobles({
+        staffNotice: s.port,
+        insert: conVeredicto({ routingException: excepcion }),
+      });
+
+      const r = await capturePaymentProof(mensaje(), d.deps);
+
+      expect(r.result).toBe('captured');
+      expect(s.avisos).toHaveLength(1);
+      expect(s.avisos[0].facts.routingException).toBe(excepcion);
+      expect(s.avisos[0].facts.attemptId).toBeNull();
+      expect(s.avisos[0].file).not.toBeNull();
+    });
+  }
+
+  it('comprobante sin pedido: avisa igual', async () => {
+    const s = espia();
+    const d = dobles({
+      staffNotice: s.port,
+      insert: conVeredicto({ matchMethod: 'ambiguous', routingException: null }),
+    });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    expect(s.avisos).toHaveLength(1);
+    expect(s.avisos[0].facts.matchMethod).toBe('ambiguous');
+  });
+
+  it('tardío con episodio (notifyLateAttempt): avisa', async () => {
+    const s = espia();
+    const d = dobles({
+      staffNotice: s.port,
+      insert: conVeredicto({ attemptId: ATTEMPT_ID, matchMethod: 'reply_to_qr', notifyLateAttempt: true }),
+    });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    expect(s.avisos).toHaveLength(1);
+    expect(s.avisos[0].facts.notifyLateAttempt).toBe(true);
+  });
+
+  it('tardío sin episodio (notifyLate): avisa', async () => {
+    const s = espia();
+    const d = dobles({
+      staffNotice: s.port,
+      insert: conVeredicto({ routingException: 'expired_target', notifyLate: true }),
+    });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    expect(s.avisos[0].facts.notifyLate).toBe(true);
+  });
+});
+
+describe('5D.9L.2 — los casos que NO avisan', () => {
+  it('reentrega del mismo WAMID sobre una fila ya guardada: cero avisos', async () => {
+    const s = espia();
+    const d = dobles({
+      staffNotice: s.port,
+      insert: { ok: false, conflict: true },
+      existente: filaExistente({ captureStatus: 'stored' }),
+    });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    expect(r.result).toBe('already_captured');
+    expect(s.avisos).toHaveLength(0);
+    expect(d.descargas).toBe(0);
+  });
+
+  it('SHA duplicado: la fila es nueva, pero el archivo ya se anunció', async () => {
+    const s = espia();
+    const d = dobles({
+      staffNotice: s.port,
+      insert: {
+        ok: true,
+        proof: {
+          proofId: PROOF_ID,
+          createdAt: CREADO,
+          attempt: 1,
+          maxAttempts: 3,
+          mediaMimeType: 'image/jpeg',
+          mediaByteSize: 3,
+          attemptId: ATTEMPT_ID,
+          matchMethod: 'duplicate' as never,
+          routingException: null,
+          attemptCreated: false,
+          notifyLate: false,
+          notifyLateAttempt: false,
+        },
+      },
+    });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    // La EVIDENCIA sí se captura: lo único que se calla es el aviso.
+    expect(r.result).toBe('captured');
+    expect(d.subidas).toBe(1);
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('claim perdido en el cierre (lost_claim): cero avisos', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, storedOk: false });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    expect(r.result).toBe('lost_claim');
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('la descarga falla y la captura queda `failed`: cero avisos', async () => {
+    const s = espia();
+    const d = dobles({
+      staffNotice: s.port,
+      descarga: { ok: false, error: 'unsupported_mime' },
+    });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    expect(r.result).toBe('failed');
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('la subida a R2 falla y el evento se reintenta: cero avisos', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, subida: { ok: false, error: 'unavailable' } });
+
+    // `unavailable` es reintentable: el intake LANZA para que el inbox durable
+    // reentregue. Ni siquiera en esa ruta se avisa.
+    await expect(capturePaymentProof(mensaje(), d.deps)).rejects.toThrow(
+      PaymentProofRetryableError,
+    );
+
+    expect(d.subidas).toBe(1);
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('captura en curso por otro proceso: cero avisos', async () => {
+    const s = espia();
+    const d = dobles({
+      staffNotice: s.port,
+      insert: { ok: false, conflict: true },
+      existente: filaExistente({ captureStatus: 'capturing' }),
+    });
+
+    await expect(capturePaymentProof(mensaje(), d.deps)).rejects.toThrow(
+      PaymentProofInProgressError,
+    );
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('un mensaje sin archivo ni siquiera llega al aviso', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port });
+
+    const r = await capturePaymentProof(mensaje({ image: null, contentType: 'text' }), d.deps);
+
+    expect(r.result).toBe('skipped');
+    expect(s.avisos).toHaveLength(0);
+  });
+});
+
+describe('5D.9L.2 — el aviso no puede tocar la captura', () => {
+  it('un puerto que LANZA deja el desenlace en `captured`', async () => {
+    const s = espia({ throws: true });
+    const d = dobles({ staffNotice: s.port });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    expect(r.result).toBe('captured');
+    expect(s.avisos).toHaveLength(1);
+    // Y el mensaje técnico del throw no se filtra al resultado.
+    expect(JSON.stringify(r)).not.toContain('SECRETO');
+  });
+
+  it('va DESPUÉS del cierre: si el CAS no se gana, no hay aviso', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, storedOk: false });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    expect(d.guardados).toHaveLength(1);
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('NO vuelve a descargar el archivo: reutiliza los bytes ya subidos', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    // UNA descarga (la de la captura) y UNA subida. El aviso no añade ninguna.
+    expect(d.descargas).toBe(1);
+    expect(d.subidas).toBe(1);
+    // Y son EXACTAMENTE los mismos bytes que se subieron.
+    expect(s.avisos[0].file?.bytes).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it('el intake no escribe nada por causa del aviso', async () => {
+    const s = espia({ throws: true });
+    const d = dobles({ staffNotice: s.port });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    // Un solo cierre, ningún `markFailed`, ningún reclamo extra.
+    expect(d.guardados).toHaveLength(1);
+    expect(d.fallos).toHaveLength(0);
+    expect(d.reclamos).toHaveLength(0);
+    // Y el intake NO lee el resumen del pedido: eso vive en la fábrica.
+    expect(d.resumenes).toBe(0);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 5D.9L.2 · EL DEADLINE DE LA INVOCACIÓN
+//
+// La captura de un comprobante puede gastarse los 60 s ella sola: hasta tres
+// candidatos de descarga (8 s cada uno), dos intentos de PUT (15 s cada uno) y,
+// si el objeto ya existía, un GET de verificación con otros dos. Nada de eso lo
+// trajo esta fase, pero el aviso se engancha DESPUÉS de todo ello.
+//
+// Lo que se prueba aquí es la consecuencia: cuando ya no queda margen, el aviso
+// añade CERO milisegundos — y aun así la captura termina exactamente igual.
+// ══════════════════════════════════════════════════════════════════════════
+
+/** Lo que hay que haber gastado para que ya no quede margen para el aviso. */
+const SIN_MARGEN = PAYMENT_PROOF_MAX_DURATION_SECONDS * 1000 - STAFF_NOTICE_COST_MS;
+
+describe('5D.9L.2 — sin presupuesto, el aviso no cuesta nada', () => {
+  it('con la invocación recién empezada sí avisa', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, gastado: 0 });
+
+    expect(await capturePaymentProof(mensaje(), d.deps)).toMatchObject({ result: 'captured' });
+    expect(s.avisos).toHaveLength(1);
+  });
+
+  it('con la invocación gastada NO se llama al puerto', async () => {
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, gastado: SIN_MARGEN });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('y la captura termina IGUAL: el deadline no cambia ningún desenlace', async () => {
+    // Se comparan las dos ejecuciones entre sí en vez de contra una constante
+    // escrita a mano: lo que hay que afirmar es que son indistinguibles, y una
+    // constante afirmaría además cuál es el desenlace, que es otra cosa.
+    const conTiempo = dobles({ staffNotice: espia().port, gastado: 0 });
+    const s = espia();
+    const sinTiempo = dobles({ staffNotice: s.port, gastado: SIN_MARGEN });
+
+    const esperado = await capturePaymentProof(mensaje(), conTiempo.deps);
+    const obtenido = await capturePaymentProof(mensaje(), sinTiempo.deps);
+
+    expect(obtenido).toEqual(esperado);
+    expect(obtenido).toMatchObject({ result: 'captured', proofId: PROOF_ID });
+
+    // Misma escritura y mismos bytes subidos: lo único que desaparece es el
+    // empujón al mostrador.
+    expect(sinTiempo.guardados).toEqual(conTiempo.guardados);
+    expect(sinTiempo.fallos).toHaveLength(0);
+    expect(sinTiempo.descargas).toBe(1);
+    expect(sinTiempo.subidas).toBe(1);
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('el peor caso REAL de captura deja el aviso fuera', async () => {
+    // Descarga (3 × 8 s) + PUT (2 × 15 s) + GET de verificación (2 × 15 s).
+    const s = espia();
+    const d = dobles({ staffNotice: s.port, gastado: 24_000 + 30_000 + 30_000 });
+
+    expect(await capturePaymentProof(mensaje(), d.deps)).toMatchObject({ result: 'captured' });
+    expect(s.avisos).toHaveLength(0);
+  });
+
+  it('el deadline que llega al aviso es el de la invocación, no uno por mensaje', async () => {
+    // Dos capturas dentro del MISMO tick comparten deadline. Si cada mensaje
+    // estrenara el suyo, el cuarto comprobante de un tick largo creería tener
+    // 60 s por delante justo cuando ya no queda ninguno.
+    const s = espia();
+    const d = dobles({ staffNotice: s.port });
+
+    await capturePaymentProof(mensaje(), d.deps);
+    await capturePaymentProof(mensaje({ providerMessageId: 'wamid.OTRO' }), d.deps);
+
+    expect(s.avisos).toHaveLength(2);
+    expect(s.avisos[0].deadline).toBe(s.avisos[1].deadline);
+    expect(s.avisos[0].deadline.at).toBe(T_INVOCACION + 60_000);
+  });
+
+  it('el intake NO usa el deadline para decidir nada de la captura', async () => {
+    // Con la invocación vencida del todo, la máquina de estados sigue igual: el
+    // deadline gobierna trabajo OPCIONAL, no la persistencia del comprobante.
+    const d = dobles({ gastado: 120_000 });
+
+    expect(await capturePaymentProof(mensaje(), d.deps)).toMatchObject({ result: 'captured' });
+    expect(d.guardados).toHaveLength(1);
   });
 });

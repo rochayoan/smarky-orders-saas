@@ -50,6 +50,14 @@ export const maxDuration = 60;
  * antes de que estuviera escrita.
  */
 export async function POST(request: Request): Promise<Response> {
+  // 5D.9L.2: lo PRIMERO de la invocación, antes incluso de leer el cuerpo. Es el
+  // origen del deadline de los 60 s, y medirlo más tarde lo haría optimista
+  // justo en el caso que hay que proteger — el del cuerpo grande y lento.
+  //
+  // Se toma aparte de `startedAt`, que mide otra cosa (la latencia del ACK) y
+  // alimenta un log existente que no debe cambiar de significado.
+  const invocationStartedAt = Date.now();
+
   const env = getServerEnv();
 
   // El body crudo es necesario para validar el HMAC de la firma.
@@ -82,7 +90,16 @@ export async function POST(request: Request): Promise<Response> {
       // Fase 6D.2F.2B: historial del cliente + human takeover.
       agentChannel: createAgentChannel(),
       // Negocio, no conversación: se conecta siempre, sin mirar el estado de la IA.
-      paymentProof: createPaymentProofIntake(),
+      //
+      // 5D.9L.2: `startedAt` es el de ESTA invocación, tomado unas líneas más
+      // arriba dentro del handler. Con él, el aviso al mostrador sabe cuánto
+      // queda de los 60 s y se calla en vez de empujar la invocación cuando la
+      // captura ya se los ha gastado. Nunca a nivel de módulo: ahí se congelaría
+      // en el arranque de la lambda.
+      paymentProof: createPaymentProofIntake({
+        startedAt: invocationStartedAt,
+        maxDurationSeconds: maxDuration,
+      }),
       // Fase 6D.2F.5D.8: acuse de recepción. Best-effort — respeta el takeover
       // humano, pero jamás puede impedir ni revertir la captura.
       paymentProofAck: createPaymentProofAck(),

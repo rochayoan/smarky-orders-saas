@@ -24,6 +24,12 @@ export const maxDuration = 60;
  * worker del inbox.
  */
 export async function POST(request: Request): Promise<Response> {
+  // 5D.9L.2: origen del deadline de los 60 s. El replay recorre una ventana
+  // entera de `webhook_events` en una sola invocación, así que es la ruta donde
+  // el presupuesto se agota antes — y donde más importa que el aviso al
+  // mostrador se calle en lugar de alargar la invocación.
+  const invocationStartedAt = Date.now();
+
   let internalToken: string | undefined;
   try {
     internalToken = getServerEnv().VERCEL_INTERNAL_TOKEN;
@@ -34,7 +40,10 @@ export async function POST(request: Request): Promise<Response> {
 
   try {
     const supabase = getSupabaseAdmin();
-    const intake = createPaymentProofIntake();
+    const intake = createPaymentProofIntake({
+      startedAt: invocationStartedAt,
+      maxDurationSeconds: maxDuration,
+    });
 
     const resultado = await handlePaymentProofReplay(request, {
       internalToken,

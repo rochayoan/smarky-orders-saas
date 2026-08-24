@@ -115,33 +115,8 @@ export const CHECKOUT_ROUTE_MAX_DURATION_SECONDS = 60;
  */
 export const NOTIFICATION_SEND_TIMEOUT_MS = 20_000;
 
-/**
- * Timeout del aviso de PEDIDO NUEVO por Telegram (5D.9L). ÚNICA fuente de
- * verdad: `createNewOrderTelegramNotifier` lo pasa como `timeoutMs` y el
- * presupuesto de abajo lo suma. Si alguien lo cambia, ambos se mueven juntos.
- *
- * 3 s y no los 10 s por defecto del transporte porque este aviso corre DENTRO
- * de la invocación que acaba de enviar el QR, y esa invocación ya tiene dueño:
- * el cliente esperando su confirmación. Un aviso al mostrador no puede
- * comprarse tiempo a costa de la siguiente notificación del pedido.
- */
-export const TELEGRAM_NOTICE_TIMEOUT_MS = 3_000;
-
 /** Un delivery envía confirmación y, después, la solicitud de ubicación. */
 export const MAX_NETWORK_SENDS_PER_DELIVERY_DISPATCH = 2;
-
-/**
- * Coste real de UN envío de `confirmation`: el POST a Kapso MÁS el aviso de
- * Telegram que un pedido `qr` dispara a continuación, dentro de la misma
- * invocación (`web-notify.processConfirmation`).
- *
- * Existe porque el coste de una confirmación dejó de ser el del POST en 5D.9L,
- * y quien reserve tiempo para ella debe reservar el del par completo. Las demás
- * notificaciones (`order_received`, `location_request`) NO avisan a Telegram y
- * conservan `NOTIFICATION_SEND_TIMEOUT_MS`.
- */
-export const CONFIRMATION_SEND_COST_MS =
-  NOTIFICATION_SEND_TIMEOUT_MS + TELEGRAM_NOTICE_TIMEOUT_MS;
 
 /**
  * Margen reservado para Supabase (claims, marcas) y arranque de la función
@@ -169,10 +144,14 @@ export const MAX_NETWORK_SENDS_PER_WORKER_RUN = 1;
 /**
  * ¿Caben `sendCount` envíos de `timeoutMs` dentro del presupuesto?
  *
- * `noticeMs` es el tiempo de los avisos a Telegram que esos envíos disparan
- * dentro de la MISMA invocación. Va aparte de `sendCount * timeoutMs` porque no
- * escala con los envíos: un dispatch de delivery hace dos POST a Kapso pero
- * como mucho UN aviso, el de la confirmación.
+ * `noticeMs` es el tiempo de cualquier trabajo que esos envíos disparen dentro
+ * de la MISMA invocación. Va aparte de `sendCount * timeoutMs` porque no escala
+ * con los envíos: un flujo puede hacer dos POST y como mucho un aviso.
+ *
+ * Desde 5D.9L.2 las notificaciones de pedido NO avisan a Telegram —el aviso al
+ * mostrador se mudó a la captura del comprobante—, así que en este módulo vale
+ * 0. El término se conserva porque volver a descubrir que hacía falta costó un
+ * hallazgo de auditoría.
  */
 export function fitsInInvocationBudget(
   sendCount: number,

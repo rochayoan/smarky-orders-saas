@@ -2,6 +2,7 @@ import 'server-only';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { normalizePhone } from '@/lib/phone';
 import type {
+  DeliveryType,
   OrderStatus,
   PaymentMethod,
   PaymentProofMatchMethod,
@@ -223,6 +224,35 @@ export interface PaymentProofRepository {
   markStored(input: MarkStoredInput): Promise<boolean>;
   /** CAS de fallo. `false` = claim perdido; NO se pisa al ganador. */
   markFailed(input: { proofId: string; attempt: number; errorCode: string }): Promise<boolean>;
+  /**
+   * Resumen del pedido de un comprobante, para el aviso al mostrador (5D.9L.2).
+   *
+   * Se busca por `proofId` y NO por un `orderId` que traiga quien llama: la
+   * columna `order_id` de la fila es la autoridad, y la RPC pudo degradar el
+   * veredicto que el resolver propuso. `null` cuando el comprobante no tiene
+   * pedido, que es un caso normal y no un fallo.
+   *
+   * Solo LEE. Este camino no escribe nunca en `payment_proofs` ni en
+   * `payment_attempts`.
+   *
+   * `signal` ACOTA la consulta (5D.9L.2) y no es opcional por comodidad: quien
+   * la llama desde el aviso al mostrador tiene que pasarlo. Sin señal la
+   * consulta no tiene techo — ni de red ni de reintentos del cliente — y
+   * colgaría de la invocación un tramo sin cota.
+   */
+  readOrderSummary(
+    proofId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ProofOrderSummary | null>;
+}
+
+/** Lo mínimo del pedido para redactar el aviso al mostrador. */
+export interface ProofOrderSummary {
+  orderNumber: string;
+  customerName: string | null;
+  deliveryType: DeliveryType;
+  deliveryAmount: number;
+  totalAmount: number;
 }
 
 /**
@@ -627,6 +657,57 @@ export function createSupabasePaymentProofRepository(
 
       if (error) throw new Error(`payment_proof_repo:mark_failed_failed:${error.code ?? ''}`);
       return (data ?? []).length === 1;
+    },
+
+    async readOrderSummary(proofId, options) {
+      // Embed por la FK del comprobante: una sola ida, y el `order_id` que se
+      // usa es el de la fila, no uno que traiga quien llama.
+      const consulta = supabase
+        .from('payment_proofs')
+        .select(
+          'order:orders ( order_number, customer_name, delivery_type, delivery_amount, total_amount )',
+        )
+        .eq('id', proofId);
+
+      // ── El techo de tiempo (5D.9L.2) ───────────────────────────────────────
+      //
+      // `abortSignal` y no un `Promise.race`: la carrera devolvería antes, pero
+      // la petición seguiría viva por debajo, y con ella los reintentos del
+      // cliente y su backoff. Lo que hay que cortar es el trabajo, no la espera.
+      //
+      // Y hay trabajo que cortar. postgrest-js reintenta los GET hasta tres
+      // veces ante 503/520 y ante errores de red, con backoff exponencial
+      // (1 s + 2 s + 4 s). Sin señal, esta consulta no tiene cota superior.
+      // Con ella, el propio bucle de reintentos la respeta: el `sleep` la
+      // escucha y un `AbortError` se propaga sin reintentar.
+      const conTecho = options?.signal === undefined ? consulta : consulta.abortSignal(options.signal);
+
+      const { data, error } = await conTecho.maybeSingle();
+
+      if (error) throw new Error(`payment_proof_repo:order_summary_failed:${error.code ?? ''}`);
+      if (data === null) return null;
+
+      const pedido = firstOrder(
+        (data as { order: unknown }).order as never,
+      ) as unknown as {
+        order_number: string;
+        customer_name: string | null;
+        delivery_type: DeliveryType;
+        delivery_amount: number | null;
+        total_amount: number | null;
+      } | null;
+
+      // Sin pedido asociado: es un caso NORMAL (excepción de routing, ambiguo,
+      // sin resolver), no un fallo. Quien llama lo cuenta como tal.
+      if (pedido === null) return null;
+
+      return {
+        orderNumber: String(pedido.order_number ?? ''),
+        customerName: pedido.customer_name ?? null,
+        deliveryType: pedido.delivery_type,
+        deliveryAmount: Number(pedido.delivery_amount ?? 0),
+        totalAmount: Number(pedido.total_amount ?? 0),
+      };
     },
   };
 }

@@ -37,6 +37,12 @@ export const maxDuration = 60;
  * worker de notificaciones. La ruta solo cablea dependencias.
  */
 export async function POST(request: Request): Promise<Response> {
+  // 5D.9L.2: origen del deadline de los 60 s, tomado al empezar ESTA invocación.
+  // Aquí importa más que en el webhook: un tick procesa varias filas seguidas y
+  // todas comparten el mismo presupuesto, así que el aviso de la cuarta captura
+  // tiene que medirse contra el arranque del tick, no contra el suyo propio.
+  const invocationStartedAt = Date.now();
+
   let internalToken: string | undefined;
   try {
     internalToken = getServerEnv().VERCEL_INTERNAL_TOKEN;
@@ -80,7 +86,10 @@ export async function POST(request: Request): Promise<Response> {
         // variante. La reejecución es segura porque `source_message_id` es
         // UNIQUE: si la captura ya ocurrió, el intake devuelve `already_captured`
         // y ni se sube un segundo objeto ni se saluda dos veces.
-        paymentProof: createPaymentProofIntake(),
+        paymentProof: createPaymentProofIntake({
+          startedAt: invocationStartedAt,
+          maxDurationSeconds: maxDuration,
+        }),
         paymentProofAck: createPaymentProofAck(),
       // Fase 6D.2F.5D.9J: aviso de pago fuera de plazo. SUSTITUYE al acuse
       // cuando la RPC decide que a este archivo le toca avisar.

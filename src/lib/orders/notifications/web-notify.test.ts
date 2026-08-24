@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   dispatchExisting,
   dispatchSingleNotification,
@@ -10,10 +12,6 @@ import {
   type NotificationType,
   type SendResult,
 } from './web-notify';
-import type {
-  NewOrderTelegramInput,
-  NewOrderTelegramPort,
-} from './new-order-telegram';
 
 const ORDER_ID = '22222222-2222-4222-8222-222222222222';
 const PHONE = '59170000000';
@@ -913,214 +911,63 @@ describe('dispatchSingleNotification dinámico (worker tras la cotización)', ()
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 5D.9L.1 · EL AVISO DE TELEGRAM, EJECUTANDO EL ORQUESTADOR
+// 5D.9L.2 · ENVIAR EL QR NO AVISA A NADIE
 //
-// Estas pruebas NO leen el archivo: corren el flujo real con el store y el
-// sender falsos, y miran si el puerto espía recibió o no la llamada. Es la
-// única forma de comprobar que el aviso cuelga del desenlace y no de la forma
-// del código.
+// En 5D.9L esta ruta mandaba un Telegram al cerrar la confirmación. Se retiró:
+// decía que habíamos PEDIDO el pago, no que alguien hubiera pagado. El aviso al
+// mostrador vive ahora en la captura del comprobante.
+//
+// Esto se prueba EJECUTANDO el orquestador y mirando su superficie: si el
+// orquestador volviera a aceptar un puerto de avisos, o volviera a importar
+// Telegram, estos tests fallarían.
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** Puerto espía: registra cada aviso y, si se le pide, revienta. */
-function spyPort(options: { throws?: boolean } = {}) {
-  const avisos: NewOrderTelegramInput[] = [];
-  const port: NewOrderTelegramPort = {
-    async notify(o) {
-      avisos.push(o);
-      if (options.throws) throw new Error(SECRET_MESSAGE);
-    },
-  };
-  return { port, avisos };
-}
+describe('5D.9L.2 — la ruta del QR no manda ningún Telegram', () => {
+  const fuente = readFileSync(fileURLToPath(new URL('./web-notify.ts', import.meta.url)), 'utf8');
 
-/** Pedido que SÍ genera aviso: pago por QR. Pickup para no arrastrar ubicación. */
-function qrOrder(overrides: Partial<LoadedOrder> = {}): LoadedOrder {
-  return order({
-    delivery_type: 'pickup',
-    status: 'confirmed',
-    payment_method: 'qr',
-    ...overrides,
-  });
-}
-
-describe('5D.9L.1 — cuándo avisa de verdad el orquestador', () => {
-  it('camino feliz: el QR sale, la fila se cierra y avisa EXACTAMENTE una vez', async () => {
-    const h = harness({ loaded: qrOrder() });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r).toEqual({ notificationType: 'confirmation', outcome: 'sent', sendAttempted: true });
-    expect(s.avisos).toHaveLength(1);
-    expect(s.avisos[0].order_number).toBe('ORD-000042');
-    expect(s.avisos[0].payment_method).toBe('qr');
-    // Y el aviso va DESPUÉS del cierre, no entre el envío y la marca.
-    expect(h.log.indexOf('markConfirmationSent')).toBeGreaterThan(h.log.indexOf('sendImage'));
-  });
-
-  it('el cierre devuelve false (`unknown`): NO avisa', async () => {
-    const h = harness({ loaded: qrOrder(), markConfirmationSent: false });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r.outcome).toBe('unknown');
-    expect(r.sendAttempted).toBe(true);
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('el cierre LANZA (también `unknown`): NO avisa', async () => {
-    const h = harness({ loaded: qrOrder(), markConfirmationSentThrows: true });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r.outcome).toBe('unknown');
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('claim denegado con la fila ya `sent` (`already_sent`): NO avisa ni envía', async () => {
+  it('un pedido `qr` se confirma sin tocar Telegram', async () => {
     const h = harness({
-      loaded: qrOrder(),
-      claims: { confirmation: { claimed: false, status: 'sent' } },
+      loaded: order({ delivery_type: 'pickup', status: 'confirmed', payment_method: 'qr' }),
     });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r.outcome).toBe('already_sent');
-    expect(r.sendAttempted).toBe(false);
-    expect(h.log).not.toContain('sendImage');
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('claim denegado por otro motivo (`in_flight`): NO avisa', async () => {
-    const h = harness({
-      loaded: qrOrder(),
-      claims: { confirmation: { claimed: false, status: 'sending' } },
-    });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r.outcome).toBe('in_flight');
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('el envío del QR falla: NO avisa (no hay nada que anunciar)', async () => {
-    const h = harness({ loaded: qrOrder(), sendImage: { ok: false, error: 'timeout' } });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r.sendAttempted).toBe(true);
-    expect(r.outcome).not.toBe('sent');
-    expect(h.log).toContain('markFailed');
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('el envío del QR LANZA: NO avisa', async () => {
-    const h = harness({ loaded: qrOrder(), sendImageThrows: true });
-    const s = spyPort();
-
-    await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('pago en efectivo: la confirmación sale, pero NO hay aviso', async () => {
-    const h = harness({ loaded: qrOrder({ payment_method: 'cash' }) });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r.outcome).toBe('sent');
-    expect(h.log).toContain('sendText');
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('pedido histórico sin método de pago: tampoco avisa', async () => {
-    const h = harness({ loaded: qrOrder({ payment_method: null }) });
-    const s = spyPort();
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r.outcome).toBe('sent');
-    expect(s.avisos).toHaveLength(0);
-  });
-
-  it('sin puerto cableado el flujo es idéntico al previo a 5D.9L', async () => {
-    const h = harness({ loaded: qrOrder() });
 
     const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation');
 
     expect(r).toEqual({ notificationType: 'confirmation', outcome: 'sent', sendAttempted: true });
-  });
-});
-
-describe('5D.9L.1 — un fallo del aviso no toca el resultado del QR', () => {
-  it('el notificador LANZA y la confirmación sigue siendo `sent`', async () => {
-    const h = harness({ loaded: qrOrder() });
-    const s = spyPort({ throws: true });
-
-    const r = await dispatchSingleNotification(h.store, h.sender, ORDER_ID, 'confirmation', s.port);
-
-    expect(r).toEqual({ notificationType: 'confirmation', outcome: 'sent', sendAttempted: true });
-    expect(s.avisos).toHaveLength(1);
+    // La bitácora del arnés registra TODO lo que el orquestador invoca. Si
+    // hubiera un aviso, tendría que haber pasado por alguna de estas piezas.
+    expect(h.log).toEqual(['loadOrder', 'claim:confirmation', 'sendImage', 'markConfirmationSent']);
   });
 
-  it('el notificador LANZA en el checkout y el DispatchResult no se entera', async () => {
-    const h = harness({ loaded: qrOrder() });
-    const s = spyPort({ throws: true });
+  it('el checkout de un `qr` tampoco', async () => {
+    const h = harness({
+      loaded: order({ delivery_type: 'pickup', status: 'confirmed', payment_method: 'qr' }),
+    });
 
-    const r = await initializeAndDispatch(h.store, h.sender, ORDER_ID, s.port);
+    const r = await initializeAndDispatch(h.store, h.sender, ORDER_ID);
 
     expect(r.confirmation).toBe('sent');
-    expect(r.locationRequest).toBe('not_applicable');
-    // Y el mensaje técnico del throw no se filtra a ningún campo del resultado.
-    expect(JSON.stringify(r)).not.toContain('SECRETO');
-  });
-});
-
-describe('5D.9L.1 — repetir el despacho no duplica el aviso', () => {
-  it('el segundo intento encuentra la fila cerrada y no vuelve a avisar', async () => {
-    const s = spyPort();
-
-    // 1.ª vuelta: claim concedido, QR enviado, fila cerrada → avisa.
-    const primera = harness({ loaded: qrOrder() });
-    const r1 = await dispatchSingleNotification(
-      primera.store, primera.sender, ORDER_ID, 'confirmation', s.port,
-    );
-
-    // 2.ª vuelta: la fila ya está `sent`, así que el claim se deniega. Es lo que
-    // devuelve claim_order_notification (0013) sobre una notificación cerrada.
-    const segunda = harness({
-      loaded: qrOrder(),
-      claims: { confirmation: { claimed: false, status: 'sent' } },
-    });
-    const r2 = await dispatchSingleNotification(
-      segunda.store, segunda.sender, ORDER_ID, 'confirmation', s.port,
-    );
-
-    expect(r1.outcome).toBe('sent');
-    expect(r2.outcome).toBe('already_sent');
-    expect(segunda.log).not.toContain('sendImage');
-    expect(s.avisos).toHaveLength(1);
+    expect(h.log.some((l) => l.toLowerCase().includes('telegram'))).toBe(false);
   });
 
-  it('el checkout y el reintento sobre el mismo pedido avisan una sola vez', async () => {
-    const s = spyPort();
+  it('el orquestador no conoce Telegram: ni import, ni puerto, ni parámetro', () => {
+    expect(fuente).not.toContain('new-order-telegram');
+    expect(fuente).not.toContain('notifyNewOrderSafely');
+    expect(fuente).not.toContain('NewOrderTelegram');
+    expect(fuente.toLowerCase()).not.toContain('telegram-format');
+  });
 
-    const checkout = harness({ loaded: qrOrder() });
-    await initializeAndDispatch(checkout.store, checkout.sender, ORDER_ID, s.port);
-
-    const reintento = harness({
-      loaded: qrOrder(),
-      claims: { confirmation: { claimed: false, status: 'sent' } },
-    });
-    const r = await dispatchExisting(reintento.store, reintento.sender, ORDER_ID, s.port);
-
-    expect(r.confirmation).toBe('already_sent');
-    expect(s.avisos).toHaveLength(1);
+  it('ninguna de las seis funciones acepta ya un puerto de avisos', () => {
+    for (const fn of [
+      'async function processConfirmation',
+      'async function dispatchDynamic',
+      'async function dispatch(',
+      'export async function dispatchSingleNotification',
+      'export async function initializeAndDispatch',
+      'export function dispatchExisting',
+    ]) {
+      const i = fuente.indexOf(fn);
+      expect(i, fn).toBeGreaterThan(-1);
+      expect(fuente.slice(i, i + 600), fn).not.toContain('newOrderTelegram');
+    }
   });
 });

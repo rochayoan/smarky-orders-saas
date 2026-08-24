@@ -9,10 +9,8 @@ import {
   MAX_NETWORK_SENDS_PER_DELIVERY_DISPATCH,
   MAX_NETWORK_SENDS_PER_WORKER_RUN,
   NOTIFICATION_SEND_TIMEOUT_MS,
-  CONFIRMATION_SEND_COST_MS,
   INVOCATION_SAFETY_MARGIN_MS,
   RESERVED_NON_NETWORK_MS,
-  TELEGRAM_NOTICE_TIMEOUT_MS,
   invocationHeadroomMs,
   worstCaseInvocationMs,
 } from './retry-policy';
@@ -152,98 +150,57 @@ describe('presupuesto de tiempo por invocación', () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 5D.9L.1 · EL PRESUPUESTO CON EL AVISO DE TELEGRAM DENTRO
+// 5D.9L.2 · EL PRESUPUESTO, SIN AVISO COLGANDO DE LAS NOTIFICACIONES
 //
-// El aviso de 5D.9L corre DENTRO de la invocación que acaba de enviar el QR.
-// Con el default de 10 s del transporte, el peor caso del worker se iba a ~65 s
-// contra un maxDuration de 60. Estas pruebas fijan los números para que el
-// próximo que mueva un timeout vea aquí la consecuencia.
+// 5D.9L colgaba un Telegram de cada confirmación y eso empujaba el peor caso del
+// worker por encima de `maxDuration`. El aviso se mudó a la captura del
+// comprobante, así que estas rutas vuelven a costar lo que costaban — y el
+// término `noticeMs` se conserva, porque fue lo que permitió verlo.
 // ═══════════════════════════════════════════════════════════════════════════
 
-describe('5D.9L.1 — presupuesto con Telegram', () => {
+describe('5D.9L.2 — presupuesto de las notificaciones', () => {
   const MAX_DURATION_MS = CHECKOUT_ROUTE_MAX_DURATION_SECONDS * 1000;
   /** El worker se autoimpone este deadline dentro de la invocación (service.ts). */
   const WORKER_DEADLINE_MS = 55_000;
 
-  it('el aviso tiene un timeout propio y explícito de 3 s', () => {
-    expect(TELEGRAM_NOTICE_TIMEOUT_MS).toBe(3_000);
-  });
-
-  it('una confirmación cuesta el POST MÁS el aviso, no solo el POST', () => {
-    expect(CONFIRMATION_SEND_COST_MS).toBe(NOTIFICATION_SEND_TIMEOUT_MS + TELEGRAM_NOTICE_TIMEOUT_MS);
-    expect(CONFIRMATION_SEND_COST_MS).toBe(23_000);
-  });
-
-  it('los timeouts de Kapso y la reserva no se tocaron', () => {
+  it('una confirmación vuelve a costar solo su POST', () => {
     expect(NOTIFICATION_SEND_TIMEOUT_MS).toBe(20_000);
     expect(RESERVED_NON_NETWORK_MS).toBe(10_000);
   });
 
   it('PEOR CASO worker: el envío arranca lo más tarde posible y aún cabe', () => {
-    // El gate autoriza el envío mientras remaining() >= CONFIRMATION_SEND_COST_MS,
-    // así que el último instante en que puede arrancar es:
-    const arranqueMasTardio = WORKER_DEADLINE_MS - CONFIRMATION_SEND_COST_MS; // 32 s
-    expect(arranqueMasTardio).toBe(32_000);
+    // El gate autoriza el envío mientras remaining() >= NOTIFICATION_SEND_TIMEOUT_MS.
+    const arranqueMasTardio = WORKER_DEADLINE_MS - NOTIFICATION_SEND_TIMEOUT_MS; // 35 s
+    const fin = arranqueMasTardio + NOTIFICATION_SEND_TIMEOUT_MS;
 
-    // Y termina POST + aviso después:
-    const fin = arranqueMasTardio + NOTIFICATION_SEND_TIMEOUT_MS + TELEGRAM_NOTICE_TIMEOUT_MS;
     expect(fin).toBe(55_000);
-
     expect(invocationHeadroomMs(fin)).toBe(5_000);
     expect(invocationHeadroomMs(fin)).toBeGreaterThanOrEqual(INVOCATION_SAFETY_MARGIN_MS);
   });
 
-  it('REGRESIÓN: con el default de 10 s del transporte, ese peor caso se pasaba', () => {
-    const costeViejo = NOTIFICATION_SEND_TIMEOUT_MS + 10_000; // lo que había antes de 5D.9L.1
-    const fin = (WORKER_DEADLINE_MS - costeViejo) + costeViejo + 10_000;
-    expect(fin).toBeGreaterThan(MAX_DURATION_MS);
-  });
-
-  it('PEOR CASO delivery legacy: dos POST y UN aviso caben con holgura', () => {
-    // confirmation (20 s) + aviso (3 s) + location_request (20 s) + reserva (10 s)
+  it('PEOR CASO delivery legacy: dos POST y nada más', () => {
     const peor = worstCaseInvocationMs(
       MAX_NETWORK_SENDS_PER_DELIVERY_DISPATCH,
       NOTIFICATION_SEND_TIMEOUT_MS,
-      TELEGRAM_NOTICE_TIMEOUT_MS,
     );
-    expect(peor).toBe(53_000);
-    expect(invocationHeadroomMs(peor)).toBe(7_000);
+    expect(peor).toBe(50_000);
+    expect(invocationHeadroomMs(peor)).toBe(10_000);
     expect(invocationHeadroomMs(peor)).toBeGreaterThanOrEqual(INVOCATION_SAFETY_MARGIN_MS);
-
-    expect(
-      fitsInInvocationBudget(
-        MAX_NETWORK_SENDS_PER_DELIVERY_DISPATCH,
-        NOTIFICATION_SEND_TIMEOUT_MS,
-        CHECKOUT_ROUTE_MAX_DURATION_SECONDS,
-        RESERVED_NON_NETWORK_MS,
-        TELEGRAM_NOTICE_TIMEOUT_MS,
-      ),
-    ).toBe(true);
+    expect(fitsInInvocationBudget(2, NOTIFICATION_SEND_TIMEOUT_MS)).toBe(true);
   });
 
-  it('el aviso NO escala con los envíos: dos POST, un solo aviso', () => {
-    // Si el aviso se sumara por envío, el mismo dispatch daría 56 s y solo 4 de
-    // margen. El modelo lo cuenta aparte precisamente por eso.
-    expect(worstCaseInvocationMs(2, 20_000, TELEGRAM_NOTICE_TIMEOUT_MS)).toBe(53_000);
-    expect(worstCaseInvocationMs(2, 20_000, TELEGRAM_NOTICE_TIMEOUT_MS * 2)).toBe(56_000);
-  });
-
-  it('con el aviso de 10 s, el dispatch legacy quedaba SIN margen alguno', () => {
-    // Cabía —justo—, y ese era el problema: 60 s exactos contra un maxDuration
-    // de 60 s. `fitsInInvocationBudget` decía que sí; no quedaba ni un segundo
-    // para que la función cerrara.
+  it('el término `noticeMs` sigue midiendo lo que debe', () => {
+    // No lo usa ninguna ruta de notificaciones, pero sí lo usará cualquier
+    // trabajo que vuelva a colgar de un envío. Un aviso de 10 s dejaba el
+    // dispatch legacy a holgura CERO: ese fue el hallazgo, y aquí queda fijado.
     const conAvisoLargo = worstCaseInvocationMs(2, NOTIFICATION_SEND_TIMEOUT_MS, 10_000);
     expect(conAvisoLargo).toBe(MAX_DURATION_MS);
     expect(invocationHeadroomMs(conAvisoLargo)).toBe(0);
     expect(invocationHeadroomMs(conAvisoLargo)).toBeLessThan(INVOCATION_SAFETY_MARGIN_MS);
-
-    // Con 3 s hay 7 s de holgura: es la diferencia que introduce 5D.9L.1.
-    const conAvisoCorto = worstCaseInvocationMs(2, NOTIFICATION_SEND_TIMEOUT_MS, TELEGRAM_NOTICE_TIMEOUT_MS);
-    expect(invocationHeadroomMs(conAvisoCorto)).toBe(7_000);
   });
 
-  it('sin aviso, el presupuesto es exactamente el de antes de 5D.9L', () => {
-    expect(worstCaseInvocationMs(2, NOTIFICATION_SEND_TIMEOUT_MS)).toBe(50_000);
-    expect(fitsInInvocationBudget(2, NOTIFICATION_SEND_TIMEOUT_MS)).toBe(true);
+  it('el aviso NO escala con los envíos, cuando lo hay', () => {
+    expect(worstCaseInvocationMs(2, 20_000, 3_000)).toBe(53_000);
+    expect(worstCaseInvocationMs(2, 20_000, 6_000)).toBe(56_000);
   });
 });

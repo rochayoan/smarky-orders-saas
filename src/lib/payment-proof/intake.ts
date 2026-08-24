@@ -8,6 +8,8 @@ import {
   PaymentProofRetryableError,
 } from './errors';
 import type { PaymentProofRepository, RoutedClaim } from './repository';
+import type { InvocationDeadline } from './notice-budget';
+import { notifyStaffProofSafely, type StaffProofNoticePort } from './staff-notice';
 
 /**
  * INTAKE DE COMPROBANTES (Fase 6D.2F.5D.5).
@@ -150,6 +152,31 @@ export interface PaymentProofIntakeDeps {
   download: PaymentProofDownloadPort;
   /** Reloj OPERATIVO. Solo para el lease; jamás para la asociación. */
   clock: () => Date;
+  /**
+   * TERCER reloj, y no se mezcla con los otros dos (5D.9L.2).
+   *
+   *   TIEMPO DE EVENTO   decide la asociación.
+   *   TIEMPO OPERATIVO   decide si un claim sigue vivo.
+   *   DEADLINE           decide si queda invocación para trabajo OPCIONAL.
+   *
+   * Solo lo consume el aviso al mostrador. Ninguna decisión de captura,
+   * routing o persistencia lo mira: un deadline vencido no cancela una subida
+   * ni cambia un `IntakeOutcome`, solo silencia el empujón a Telegram.
+   *
+   * Es OBLIGATORIO aunque `staffNotice` sea opcional. La razón es que el
+   * olvido que hay que impedir no es «no hay puerto», que se ve enseguida,
+   * sino «hay puerto y nadie lo mide», que solo se nota cuando la invocación
+   * muere en producción.
+   */
+  deadline: InvocationDeadline;
+  /**
+   * Aviso al mostrador por Telegram (5D.9L.2). OPCIONAL: sin él, todo este
+   * módulo se comporta EXACTAMENTE como antes de esa fase.
+   *
+   * No puede alterar ningún `IntakeOutcome`: lo garantiza
+   * `notifyStaffProofSafely`, que devuelve `void` y traga cualquier desenlace.
+   */
+  staffNotice?: StaffProofNoticePort;
 }
 
 /** Vista unificada del adjunto, venga como imagen o como documento. */
@@ -319,11 +346,11 @@ export async function capturePaymentProof(
   });
 
   if (reclamado.ok) {
-    return capturar(reclamado.proof, candidato, deps);
+    return capturar(reclamado.proof, candidato, deps, message.customerPhone);
   }
 
   // ── Ya había fila: es una reentrega ───────────────────────────────────────
-  return reclamarYCapturar(wamid, candidato, deps, operationalNow);
+  return reclamarYCapturar(wamid, candidato, deps, operationalNow, message.customerPhone);
 }
 
 /**
@@ -337,6 +364,8 @@ async function reclamarYCapturar(
   candidato: Candidate,
   deps: PaymentProofIntakeDeps,
   operationalNow: Date,
+  /** Ya normalizado. Solo lo usa el aviso al mostrador (5D.9L.2). */
+  customerPhone: string,
 ): Promise<IntakeOutcome> {
   const fila = await deps.repository.readProof(wamid);
   // La fila existía hace un instante (el UNIQUE saltó) y ya no está. Alguien la
@@ -421,6 +450,7 @@ async function reclamarYCapturar(
     },
     candidato,
     deps,
+    customerPhone,
   );
 }
 
@@ -442,6 +472,14 @@ async function capturar(
   proof: RoutedClaim,
   candidato: Candidate,
   deps: PaymentProofIntakeDeps,
+  /**
+   * Teléfono YA normalizado del cliente (5D.9L.2).
+   *
+   * Viaja como parámetro y no dentro de `RoutedClaim` porque no es un hecho que
+   * la RPC decida: es el mismo con el que se buscó, y quien captura ya lo tiene.
+   * Solo lo consume el aviso al mostrador, para el enlace `wa.me`.
+   */
+  customerPhone: string,
 ): Promise<IntakeOutcome> {
   const descarga = await deps.download.download({
     attachment: { transient: candidato.transient, facts: { mimeType: candidato.facts.mimeType } },
@@ -483,6 +521,43 @@ async function capturar(
   // CAS perdido: otro escritor nos relevó y ya cerró. El objeto que subimos es
   // el mismo (la key es determinística), así que no hay nada que arreglar.
   if (!guardado) return { result: 'lost_claim', proofId: proof.proofId };
+
+  // ── 5D.9L.2 · EL AVISO AL MOSTRADOR ──────────────────────────────────────
+  //
+  // ÚNICO enganche, y solo tras ganar el CAS de `markStored`. Ese instante es
+  // el único que significa las dos cosas a la vez:
+  //
+  //     los bytes están en R2         (el PUT devolvió ok)
+  //     y la fila lo dice             (capture_status = 'stored')
+  //
+  // Y ocurre COMO MUCHO UNA VEZ por fila: ganar el CAS deja la fila `stored`, y
+  // cualquier reentrega del mismo `source_message_id` sale antes por
+  // `already_captured` sin llegar hasta aquí. Ni `lost_claim`, ni `failed`, ni
+  // una captura en curso pasan por esta línea.
+  //
+  // LOS BYTES SON LOS DE `descarga`, NO UNA SEGUNDA LECTURA DE R2. Son los
+  // mismos que acaban de subirse: ya validados contra `media_byte_size`, ya con
+  // su MIME real comprobado, y ya en memoria. Volver a pedirlos costaría otro
+  // GET de hasta 8 MB y 15 s dentro de la misma invocación, para obtener
+  // exactamente lo que está aquí.
+  //
+  // `notifyStaffProofSafely` no puede lanzar, y ahora tampoco puede tardar más
+  // de lo que le sobre a la invocación: `deps.deadline` es su techo, y con la
+  // invocación agotada el aviso cuesta CERO milisegundos. El desenlace de la
+  // captura ya está decidido y no depende de nada de esto.
+  await notifyStaffProofSafely(deps.staffNotice, {
+    deadline: deps.deadline,
+    facts: {
+      proofId: proof.proofId,
+      customerPhone,
+      matchMethod: proof.matchMethod,
+      routingException: proof.routingException,
+      attemptId: proof.attemptId,
+      notifyLate: proof.notifyLate,
+      notifyLateAttempt: proof.notifyLateAttempt,
+    },
+    file: { bytes: descarga.bytes, mimeType: descarga.mimeType },
+  });
 
   return {
     result: 'captured',

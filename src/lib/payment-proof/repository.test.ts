@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { mergeCandidates, structuralBounds } from './repository';
+import {
+  createSupabasePaymentProofRepository,
+  mergeCandidates,
+  structuralBounds,
+} from './repository';
 import {
   QR_MATCH_FUTURE_SKEW_MS,
   QR_DISCOVERY_WINDOW_MS,
@@ -140,5 +144,147 @@ describe('mergeCandidates — como mucho uno por orderId', () => {
   it('sin conjuntos, ninguno', () => {
     expect(mergeCandidates()).toEqual([]);
     expect(mergeCandidates([], [])).toEqual([]);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 5D.9L.2 · readOrderSummary CON TECHO DE TIEMPO
+//
+// La consulta del resumen es lo único que el aviso al mostrador le pide a la
+// base. Sin señal no tiene cota superior —y no por `fetch`: postgrest-js
+// reintenta los GET hasta tres veces con backoff (1 s + 2 s + 4 s) ante 503,
+// 520 y errores de red—, así que colgaría de la invocación un tramo sin medir.
+//
+// Cliente de mentira, sin red: lo que se comprueba es que la señal LLEGA al
+// constructor de la consulta y que un abort se propaga como fallo.
+// ══════════════════════════════════════════════════════════════════════════
+
+/** Constructor de consultas falso, con bitácora de lo que se le encadenó. */
+function supabaseFalso(resultado: { data?: unknown; error?: { code: string } } | Error) {
+  const registro = {
+    tablas: [] as string[],
+    selects: [] as string[],
+    filtros: [] as Array<{ columna: string; valor: unknown }>,
+    senales: [] as Array<AbortSignal | undefined>,
+    escrituras: [] as string[],
+  };
+
+  const builder = {
+    select(columnas: string) {
+      registro.selects.push(columnas);
+      return builder;
+    },
+    eq(columna: string, valor: unknown) {
+      registro.filtros.push({ columna, valor });
+      return builder;
+    },
+    abortSignal(signal: AbortSignal) {
+      registro.senales.push(signal);
+      return builder;
+    },
+    async maybeSingle() {
+      if (resultado instanceof Error) throw resultado;
+      return { data: resultado.data ?? null, error: resultado.error ?? null };
+    },
+    // Si algún día este camino intentara escribir, se vería aquí.
+    update() {
+      registro.escrituras.push('update');
+      return builder;
+    },
+    insert() {
+      registro.escrituras.push('insert');
+      return builder;
+    },
+  };
+
+  const client = {
+    from(tabla: string) {
+      registro.tablas.push(tabla);
+      return builder;
+    },
+  };
+
+  return { client, registro };
+}
+
+const PEDIDO_EMBEBIDO = {
+  order: {
+    order_number: 'ORD-000039',
+    customer_name: 'Juan García',
+    delivery_type: 'delivery',
+    delivery_amount: 10,
+    total_amount: 95.5,
+  },
+};
+
+describe('5D.9L.2 — readOrderSummary acota su propio tiempo', () => {
+  it('encadena la señal que se le pasa', async () => {
+    const f = supabaseFalso({ data: PEDIDO_EMBEBIDO });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+    const controller = new AbortController();
+
+    const r = await repo.readOrderSummary('proof-1', { signal: controller.signal });
+
+    expect(f.registro.senales).toEqual([controller.signal]);
+    expect(r).toEqual({
+      orderNumber: 'ORD-000039',
+      customerName: 'Juan García',
+      deliveryType: 'delivery',
+      deliveryAmount: 10,
+      totalAmount: 95.5,
+    });
+  });
+
+  it('sin señal la consulta sigue funcionando, pero queda sin techo', () => {
+    // Se deja explícito porque es justamente el modo que el aviso NO usa.
+    const f = supabaseFalso({ data: PEDIDO_EMBEBIDO });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    return repo.readOrderSummary('proof-1').then(() => {
+      expect(f.registro.senales).toEqual([]);
+    });
+  });
+
+  it('un abort se propaga como fallo, no como «no hay pedido»', async () => {
+    // La distinción importa: `null` significa «este comprobante no tiene
+    // pedido», que es un caso normal. Un corte por tiempo no es eso, y
+    // confundirlos escondería un problema de la base dentro de la operativa.
+    const abort = new DOMException('The user aborted a request.', 'AbortError');
+    const f = supabaseFalso(abort);
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    await expect(
+      repo.readOrderSummary('proof-1', { signal: new AbortController().signal }),
+    ).rejects.toBe(abort);
+  });
+
+  it('un error de PostgREST también lanza, sin filtrar el detalle', async () => {
+    const f = supabaseFalso({ error: { code: '57014' } });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    await expect(repo.readOrderSummary('proof-1')).rejects.toThrow(
+      'payment_proof_repo:order_summary_failed:57014',
+    );
+  });
+
+  it('un comprobante sin pedido devuelve null, y eso NO es un fallo', async () => {
+    const f = supabaseFalso({ data: { order: null } });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    expect(await repo.readOrderSummary('proof-1')).toBeNull();
+  });
+
+  it('solo LEE: una tabla, un select, un filtro por id y ninguna escritura', async () => {
+    const f = supabaseFalso({ data: PEDIDO_EMBEBIDO });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    await repo.readOrderSummary('proof-1', { signal: new AbortController().signal });
+
+    expect(f.registro.tablas).toEqual(['payment_proofs']);
+    expect(f.registro.filtros).toEqual([{ columna: 'id', valor: 'proof-1' }]);
+    expect(f.registro.escrituras).toEqual([]);
+    // El embed va por la ÚNICA FK entre payment_proofs y orders.
+    expect(f.registro.selects[0]).toContain('order:orders (');
+    expect(f.registro.selects[0]).not.toContain('payment_attempts');
   });
 });

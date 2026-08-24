@@ -7,7 +7,6 @@ import { OUT_OF_COVERAGE_TEXT } from '@/lib/kapso/messages';
 import { createTelegramAlertSender } from '@/lib/alerts/telegram';
 import {
   createKapsoNotificationSender,
-  createNewOrderTelegramNotifier,
   createSupabaseNotificationStore,
 } from '@/lib/orders/notifications/service';
 import { dispatchSingleNotification } from '@/lib/orders/notifications/web-notify';
@@ -151,16 +150,7 @@ export function createQuoteOrchestratorDeps(
     async dispatchConfirmation(orderId: string): Promise<void> {
       // Envío directo inmediato; la durabilidad la cubre select_due (0011), que
       // descubre la confirmación dinámica una vez el pedido queda 'quoted'.
-      // 5D.9L: esta confirmación es la del delivery dinámico y, en un pedido
-      // `qr`, ES el QR. Pasa el notificador para que ese pedido tampoco se
-      // quede sin aviso de Telegram.
-      await dispatchSingleNotification(
-        store,
-        sender,
-        orderId,
-        'confirmation',
-        createNewOrderTelegramNotifier(),
-      );
+      await dispatchSingleNotification(store, sender, orderId, 'confirmation');
     },
 
     alert: buildAlert(),

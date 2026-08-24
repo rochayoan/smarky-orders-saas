@@ -1,5 +1,4 @@
 import {
-  CONFIRMATION_SEND_COST_MS,
   MAX_NETWORK_SENDS_PER_WORKER_RUN,
   NOTIFICATION_SEND_TIMEOUT_MS,
   RESERVED_NON_NETWORK_MS,
@@ -34,18 +33,6 @@ export const MAX_HISTORY_READS_PER_WORKER_RUN = 2;
 /** Coste temporal estimado de cada operación de red, para el presupuesto. */
 const SEND_COST_MS = NOTIFICATION_SEND_TIMEOUT_MS;
 const HISTORY_COST_MS = DEFAULT_HISTORY_TIMEOUT_MS;
-
-/**
- * Coste de un envío SEGÚN EL TIPO (5D.9L.1).
- *
- * Una `confirmation` de un pedido `qr` arrastra el aviso a Telegram dentro de
- * la misma invocación, así que reservar solo el POST dejaba al tick empezando
- * un envío con tiempo justo para el POST y ninguno para lo que viene después.
- * Los otros dos tipos no avisan y conservan su coste de siempre.
- */
-function sendCostMs(type: NotificationType): number {
-  return type === 'confirmation' ? CONFIRMATION_SEND_COST_MS : SEND_COST_MS;
-}
 /** Reserva mínima para cerrar el tick con holgura. */
 const RESERVE_MS = RESERVED_NON_NETWORK_MS;
 
@@ -307,9 +294,8 @@ export async function runWorkerTick(
 
   const remaining = () => (deps.deadline != null ? deps.deadline - deps.now() : Number.POSITIVE_INFINITY);
   // Puerta por operación: presupuesto restante Y tiempo suficiente para su coste.
-  // El coste depende del TIPO: una confirmación puede disparar Telegram (5D.9L).
-  const gates = (type: NotificationType): Gates => ({
-    canSend: budget.send > 0 && remaining() >= sendCostMs(type),
+  const gates = (): Gates => ({
+    canSend: budget.send > 0 && remaining() >= SEND_COST_MS,
     canHistory: budget.history > 0 && remaining() >= HISTORY_COST_MS,
   });
 
@@ -342,7 +328,7 @@ export async function runWorkerTick(
     /** Procesa una fila aislando su fallo; actualiza presupuesto y contadores. */
     const runRow = async (type: NotificationType, row: NotificationStateRow) => {
       try {
-        const r = await processNotification(deps, log, orderId, type, row, gates(type), deps.now());
+        const r = await processNotification(deps, log, orderId, type, row, gates(), deps.now());
         applyResult(results, budget, r);
         historyReads += r.historyReads;
         networkSendAttempts += r.sends;

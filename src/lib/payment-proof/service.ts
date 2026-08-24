@@ -39,6 +39,20 @@ import {
   type PaymentProofNoticeKind,
 } from './late-notice';
 import { createSupabasePaymentProofRepository } from './repository';
+import { createTelegramMediaSender, TELEGRAM_MEDIA_TIMEOUT_MS } from '@/lib/alerts/telegram';
+import {
+  createInvocationDeadline,
+  orderSummaryTimeoutMs,
+  readWithinBudget,
+  type InvocationDeadline,
+} from './notice-budget';
+import {
+  buildStaffProofMessage,
+  deliverStaffNotice,
+  staffNoticeKind,
+  type StaffProofNoticePort,
+  type StaffProofOrder,
+} from './staff-notice';
 import { downloadPaymentProofMedia } from './media';
 import {
   capturePaymentProof,
@@ -104,10 +118,123 @@ function downloadPort(): PaymentProofDownloadPort {
   };
 }
 
-export function createPaymentProofIntake(): PaymentProofIntakePort {
+
+/**
+ * Notificador del MOSTRADOR por Telegram (Fase 6D.2F.5D.9L.2) — server-only.
+ *
+ * `undefined` si faltan credenciales: en ese caso no se avisa a nadie, no se
+ * hace fetch, y la captura se comporta EXACTAMENTE como antes de esta fase.
+ *
+ * ── Comparte transporte con las alertas técnicas, nada más ─────────────────
+ *
+ * Y por ahora también el destino: `TELEGRAM_CHAT_ID` es el mismo hasta que el
+ * grupo del personal esté creado. Lo que NO comparte es la maquinaria de
+ * alertas: ni las columnas `alert_*` de 0007, ni su backoff, ni su presupuesto
+ * de un envío por tick. Un comprobante compitiendo por ese cupo llegaría tarde.
+ *
+ * ── La cadena de fallbacks, y por qué termina donde termina ────────────────
+ *
+ *   sin bytes                → texto, diciendo que el archivo no se adjuntó
+ *   sendPhoto → permanent    → sendDocument   (Telegram rechazó ESE formato)
+ *   sendDocument → permanent → texto
+ *   timeout / transient / invalid → NADA MÁS
+ *
+ * La última regla es la que importa. Un timeout no significa que Telegram no
+ * recibiera el archivo: significa que no sabemos si lo recibió. Mandar un
+ * segundo mensaje «por si acaso» convertiría una incertidumbre en un duplicado
+ * seguro, y este aviso existe justamente para que el mostrador confíe en que
+ * cada mensaje es un comprobante distinto.
+ */
+export function createStaffProofNotice(): StaffProofNoticePort | undefined {
+  let env: ReturnType<typeof getServerEnv>;
+  try {
+    env = getServerEnv();
+  } catch {
+    // Entorno incompleto: no es motivo para tocar la captura.
+    return undefined;
+  }
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return undefined;
+
+  const sender = createTelegramMediaSender({
+    botToken: env.TELEGRAM_BOT_TOKEN,
+    chatId: env.TELEGRAM_CHAT_ID,
+    timeoutMs: TELEGRAM_MEDIA_TIMEOUT_MS,
+  });
+
+  return {
+    async notify({ facts, file, deadline }) {
+      // ── Resumen del pedido, ACOTADO (5D.9L.2) ────────────────────────────
+      //
+      // Best-effort de verdad, y ahora también con techo. Si Supabase falla, si
+      // tarda de más o si el comprobante no tiene pedido, el aviso SALE IGUAL
+      // con el formato de revisión manual — que además es lo honesto: hay un
+      // pago y no sabemos decir de qué pedido.
+      //
+      // Los tres desenlaces se distinguen en el log porque significan cosas
+      // distintas para quien diagnostica: `skipped` es una decisión nuestra
+      // sobre el presupuesto, `failed` es la base contestando mal o tarde.
+      const resumen = await readWithinBudget<StaffProofOrder>(
+        orderSummaryTimeoutMs(deadline),
+        (signal) =>
+          createSupabasePaymentProofRepository(getSupabaseAdmin()).readOrderSummary(facts.proofId, {
+            signal,
+          }),
+      );
+
+      const texto = buildStaffProofMessage(facts, resumen.value, Date.now());
+
+      // La cadena de degradación vive en el módulo puro y está probada allí:
+      // aquí solo se le da un transporte real y el mismo deadline, que ella
+      // revalida antes de cada POST.
+      const entrega = await deliverStaffNotice(sender, texto, file, facts.proofId, deadline);
+
+      // Observabilidad sin nada que pueda filtrar: ni teléfono, ni chat_id, ni
+      // token, ni storage key, ni el texto, ni los bytes. El `proof_id` es
+      // nuestro y no identifica a nadie por sí solo.
+      log.info('payment_proof_staff_notice', {
+        proof_id: facts.proofId,
+        kind: staffNoticeKind(facts),
+        order_summary: resumen.status,
+        via: entrega.via,
+        attempts: entrega.attempts,
+        result: entrega.outcome.kind,
+      });
+    },
+  };
+}
+
+/**
+ * Opciones del cableado del intake (Fase 6D.2F.5D.9L.2).
+ *
+ * `startedAt` lo pasa la RUTA, no este archivo, y siempre desde dentro de su
+ * handler. Esa es la garantía de que el deadline es por invocación: un valor
+ * fijado al cargar el módulo se congelaría en el arranque de la lambda, y en la
+ * segunda invocación el aviso se vería vencido desde el primer milisegundo — se
+ * apagaría solo, en silencio y para siempre.
+ *
+ * El default existe para que un llamador que no reserva presupuesto siga
+ * funcionando; se evalúa AQUÍ, en la llamada a la fábrica, que las tres rutas
+ * hacen dentro de su `POST`.
+ */
+export interface PaymentProofIntakeOptions {
+  /** `Date.now()` tomado al empezar la invocación. */
+  startedAt?: number;
+  /** `maxDuration` de la ruta, en segundos. */
+  maxDurationSeconds?: number;
+  /** Solo pruebas: deadline ya construido. */
+  deadline?: InvocationDeadline;
+}
+
+export function createPaymentProofIntake(
+  options: PaymentProofIntakeOptions = {},
+): PaymentProofIntakePort {
   const repository = createSupabasePaymentProofRepository(getSupabaseAdmin());
   const storage = storagePort();
   const download = downloadPort();
+  const staffNotice = createStaffProofNotice();
+  const deadline =
+    options.deadline ??
+    createInvocationDeadline(options.startedAt ?? Date.now(), options.maxDurationSeconds);
 
   return {
     async capture(message) {
@@ -118,6 +245,14 @@ export function createPaymentProofIntake(): PaymentProofIntakePort {
         // Reloj OPERATIVO: solo decide si un claim sigue vivo. La asociación usa
         // el instante del proveedor y no pasa por aquí.
         clock: () => new Date(),
+        // 5D.9L.2: techo de la invocación. Solo lo mira el aviso; la captura no
+        // lo consulta nunca y un deadline vencido no cancela nada de lo de
+        // arriba. Es el MISMO para todos los mensajes de esta invocación, que es
+        // justamente lo que hace que un tick con varias filas no se pase.
+        deadline,
+        // 5D.9L.2: aviso al mostrador tras guardar el archivo. Best-effort por
+        // contrato — no puede alterar el desenlace de arriba.
+        staffNotice,
       });
 
       // Observabilidad sin nada que pueda filtrar: ni teléfono, ni WAMID, ni

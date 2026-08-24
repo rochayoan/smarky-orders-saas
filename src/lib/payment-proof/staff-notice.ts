@@ -1,0 +1,492 @@
+import { deliveryTypeLabel, formatMoney } from '@/lib/dashboard/format';
+import {
+  formatBoliviaTime,
+  singleLine,
+  whatsappChatLink,
+} from '@/lib/notifications/telegram-format';
+import { TELEGRAM_CAPTION_MAX_CHARS } from '@/lib/alerts/telegram';
+import type { TelegramMediaInput, TelegramOutcome } from '@/lib/alerts/telegram';
+import {
+  hasNoticeBudget,
+  noticeSendTimeoutMs,
+  type InvocationDeadline,
+} from './notice-budget';
+import type {
+  DeliveryType,
+  PaymentProofMatchMethod,
+  PaymentProofRoutingException,
+} from '@/types/database';
+
+/**
+ * AVISO AL MOSTRADOR DE UN COMPROBANTE RECIBIDO (Fase 6D.2F.5D.9L.2) — PURO.
+ *
+ * ── Qué reemplaza, y por qué ────────────────────────────────────────────────
+ *
+ * En 5D.9L el aviso salía al mandar el QR. Era el momento equivocado: decía que
+ * habíamos pedido el pago, no que alguien hubiera pagado. El mostrador no puede
+ * hacer nada con lo primero y sí con lo segundo — mirar el comprobante.
+ *
+ * ── Cuándo se manda ─────────────────────────────────────────────────────────
+ *
+ * SOLO cuando `markStored` acaba de ganar su CAS: los bytes están en R2 y la
+ * fila lo dice. Ese instante ocurre COMO MUCHO UNA VEZ por fila de
+ * `payment_proofs`, porque ganar el CAS deja la fila en `stored` y cualquier
+ * reentrega del mismo `source_message_id` sale antes por `already_captured`.
+ * De ahí sale la idempotencia, sin columna nueva y sin migración.
+ *
+ * ── Y el duplicado exacto no avisa ─────────────────────────────────────────
+ *
+ * «Un aviso por fila» no basta: el mismo archivo reenviado trae OTRO WAMID y
+ * abre OTRA fila, así que sería un segundo aviso legítimo por el mismo pago. Lo
+ * corta `match_method='duplicate'`, que el resolver ya persiste comparando el
+ * `media_sha256`. La evidencia sí se guarda —las dos filas existen y las dos se
+ * ven en el panel—; lo único que se calla es el aviso.
+ *
+ * ── Este módulo no puede romper nada ───────────────────────────────────────
+ *
+ * Construye cadenas y decide booleanos. No conoce Supabase, ni R2, ni Kapso, ni
+ * el transporte. Quien llama envuelve el envío para que ni un throw ni un
+ * timeout alteren el desenlace de la captura.
+ */
+
+// ── QUÉ SABEMOS DEL ARCHIVO CUANDO SE DECIDE ────────────────────────────────
+
+/**
+ * Los hechos del intake, tal y como quedaron escritos. Nada se recalcula.
+ *
+ * NO lleva `orderId`, y no le hace falta: `payment_proofs_attempt_needs_order`
+ * (0020) garantiza en la base que `attempt_id is null or order_id is not null`,
+ * así que «hay episodio» ya implica «hay pedido». El número del pedido, cuando
+ * se quiere imprimir, sale de la lectura del resumen — que es la autoridad y
+ * puede diferir de lo que el resolver propuso si la RPC degradó el veredicto.
+ */
+export interface StaffProofFacts {
+  proofId: string;
+  /** Ya normalizado a dígitos. */
+  customerPhone: string;
+  matchMethod: PaymentProofMatchMethod;
+  routingException: PaymentProofRoutingException | null;
+  attemptId: string | null;
+  /** Pago fuera de plazo SIN episodio (`expired_target`). */
+  notifyLate: boolean;
+  /** Pago fuera de plazo CON episodio (respuesta exacta al QR pasadas 4 h). */
+  notifyLateAttempt: boolean;
+}
+
+/** Resumen del pedido. `null` cuando no hay pedido o la lectura falló. */
+export interface StaffProofOrder {
+  orderNumber: string;
+  customerName: string | null;
+  deliveryType: DeliveryType;
+  deliveryAmount: number;
+  totalAmount: number;
+}
+
+/** El archivo que se acaba de guardar, con sus bytes YA en memoria. */
+export interface StaffProofFile {
+  bytes: Uint8Array;
+  /** El MIME REAL con el que se aceptó la descarga, no el declarado. */
+  mimeType: string;
+}
+
+// ── A QUIÉN SE AVISA ────────────────────────────────────────────────────────
+
+/**
+ * ¿Este comprobante genera aviso?
+ *
+ * Se comprueba aparte de la redacción para que la regla sea legible y testeable
+ * por sí sola. Un `duplicate` es el ÚNICO desenlace capturado que se calla: ya
+ * se avisó del archivo original, byte a byte el mismo.
+ */
+export function shouldNotifyStaff(facts: Pick<StaffProofFacts, 'matchMethod'>): boolean {
+  return facts.matchMethod !== 'duplicate';
+}
+
+export type StaffNoticeKind = 'associated' | 'manual_review';
+
+/**
+ * ¿Aviso normal o de revisión manual?
+ *
+ * Normal exige las cuatro cosas a la vez: hay episodio, no hay excepción, no es
+ * tardío por ninguna de las dos vías, y hay pedido. Cualquier otra combinación
+ * es una tarea que alguien tiene que mirar, y llamarla «recibido» sin más la
+ * escondería en la bandeja de lo rutinario.
+ */
+export function staffNoticeKind(facts: StaffProofFacts): StaffNoticeKind {
+  if (facts.routingException !== null) return 'manual_review';
+  if (facts.notifyLate || facts.notifyLateAttempt) return 'manual_review';
+  // Y con esto ya hay pedido: lo garantiza `payment_proofs_attempt_needs_order`.
+  if (facts.attemptId === null) return 'manual_review';
+  return 'associated';
+}
+
+/**
+ * MOTIVOS, cerrados y en español.
+ *
+ * Un mapa y no una plantilla generada: el motivo es lo primero que lee quien
+ * atiende, y tiene que decir siempre lo mismo para el mismo hecho. Nada de esto
+ * lo redacta un modelo — el dominio sale entero de la constraint de 0020.
+ */
+export const STAFF_NOTICE_REASONS: Readonly<Record<PaymentProofRoutingException, string>> =
+  Object.freeze({
+    signal_conflict: 'Señales contradictorias sobre a qué pedido pertenece',
+    expired_target: 'El plazo de pago del pedido ya había vencido',
+    payment_already_accepted: 'El pedido ya tiene un pago aceptado',
+    closed_order: 'El pedido ya está cerrado (cancelado o entregado)',
+  });
+
+/** Motivos que no vienen de una excepción de routing sino de la adjudicación. */
+const REASON_AMBIGUOUS = 'Varios pedidos posibles: no se pudo elegir';
+const REASON_UNRESOLVED = 'No se pudo determinar el pedido';
+const REASON_LATE_ATTEMPT = 'El pago llegó fuera del plazo previsto';
+const REASON_UNKNOWN = 'Requiere revisión';
+
+/**
+ * Por qué este comprobante necesita una persona.
+ *
+ * El orden NO es cosmético: una excepción de routing es un hecho de la base
+ * —está en la fila, con su CHECK— y gana a cualquier inferencia sobre
+ * `match_method`. Lo tardío va después porque una excepción ya explica el caso
+ * con más precisión que «llegó tarde».
+ */
+export function staffNoticeReason(facts: StaffProofFacts): string {
+  if (facts.routingException !== null) return STAFF_NOTICE_REASONS[facts.routingException];
+  if (facts.notifyLate || facts.notifyLateAttempt) return REASON_LATE_ATTEMPT;
+  if (facts.matchMethod === 'ambiguous') return REASON_AMBIGUOUS;
+  if (facts.matchMethod === 'unresolved') return REASON_UNRESOLVED;
+  return REASON_UNKNOWN;
+}
+
+// ── EL TEXTO ────────────────────────────────────────────────────────────────
+
+/** Nombre del cliente, o el marcador neutro. La línea nunca desaparece. */
+function nombre(value: string | null): string {
+  const limpio = singleLine(value ?? '', 60);
+  return limpio === '' ? '—' : limpio;
+}
+
+/**
+ * Redacta el aviso. NUNCA lanza.
+ *
+ * `now` es el reloj OPERATIVO —cuándo se avisa— y por eso entra como parámetro:
+ * el módulo no consulta el reloj por su cuenta y las pruebas fijan la hora.
+ *
+ * `order` puede ser `null` aunque `facts.orderId` no lo sea: la lectura del
+ * resumen es best-effort y su fallo NO puede callar el aviso. Cuando falta, el
+ * mensaje degrada al formato de revisión manual, que es el honesto — sabemos
+ * que hay pago y no sabemos decir de qué pedido.
+ */
+export function buildStaffProofMessage(
+  facts: StaffProofFacts,
+  order: StaffProofOrder | null,
+  now: number,
+): string {
+  const enlace = whatsappChatLink(facts.customerPhone);
+  const hora = `Hora: ${formatBoliviaTime(now)}`;
+
+  const lineas: string[] =
+    staffNoticeKind(facts) === 'associated' && order !== null
+      ? [
+          '🧾 Comprobante recibido',
+          '',
+          `Pedido: ${singleLine(order.orderNumber, 40)}`,
+          `Cliente: ${nombre(order.customerName)}`,
+          `Modalidad: ${deliveryTypeLabel(order.deliveryType)}`,
+          // El envío solo se nombra cuando lo hay. En un pedido para recoger,
+          // «Envío: Bs 0,00» es ruido que hay que leer para descartar.
+          ...(order.deliveryType === 'delivery'
+            ? [`Envío: ${formatMoney(order.deliveryAmount)}`]
+            : []),
+          `Total: ${formatMoney(order.totalAmount)}`,
+          'Estado: Pendiente de revisión',
+          hora,
+        ]
+      : [
+          '⚠️ Comprobante para revisión manual',
+          '',
+          `Motivo: ${staffNoticeReason(facts)}`,
+          `Pedido: ${order !== null ? singleLine(order.orderNumber, 40) : 'Sin pedido asociado'}`,
+          ...(order?.customerName ? [`Cliente: ${nombre(order.customerName)}`] : []),
+          hora,
+        ];
+
+  if (enlace !== null) lineas.push('', `💬 Abrir chat: ${enlace}`);
+
+  return fitCaption(lineas);
+}
+
+/**
+ * Ajusta el mensaje al tope de `caption` de Telegram (1024), de forma
+ * DETERMINISTA y sin romper nada.
+ *
+ * Cortar por el final sería lo obvio y lo peor: el enlace al chat es la última
+ * línea y es lo único accionable del aviso. Un `wa.me` truncado no da error —
+ * abre una conversación con otro número o con ninguno.
+ *
+ * Así que se sacrifica por el MEDIO: se conservan la cabecera y el enlace, y se
+ * van soltando líneas de detalle desde la última hacia arriba, dejando una
+ * marca de que falta algo. Con los mensajes reales (~200 caracteres) esto no se
+ * activa nunca; existe para que un nombre patológico no pueda romper el aviso.
+ */
+export function fitCaption(lines: readonly string[], max = TELEGRAM_CAPTION_MAX_CHARS): string {
+  const unido = lines.join('\n');
+  if (unido.length <= max) return unido;
+
+  const cabecera = lines[0] ?? '';
+  // El enlace, si existe, es la última línea no vacía.
+  const ultima = [...lines].reverse().find((l) => l !== '') ?? '';
+  const enlace = ultima.startsWith('💬') ? ultima : '';
+
+  const detalle = lines.slice(1, enlace === '' ? lines.length : lines.lastIndexOf(enlace));
+  const cola = enlace === '' ? [] : ['', enlace];
+  const marca = '…';
+
+  const recortado = [...detalle];
+  for (;;) {
+    const intento = [cabecera, ...recortado, marca, ...cola].join('\n');
+    if (intento.length <= max || recortado.length === 0) {
+      // Último recurso: ni cabecera y enlace caben. Se corta duro por el final,
+      // que a esas alturas ya no puede llevarse por delante ningún enlace.
+      return intento.length <= max ? intento : intento.slice(0, max);
+    }
+    recortado.pop();
+  }
+}
+
+// ── CÓMO SE MANDA EL ARCHIVO ────────────────────────────────────────────────
+
+export type StaffNoticeMedia = 'photo' | 'document';
+
+/**
+ * ¿`sendPhoto` o `sendDocument`?
+ *
+ * JPEG, PNG y WEBP como foto: Telegram las muestra en línea y el mostrador ve
+ * el comprobante sin abrir nada.
+ *
+ * PDF y GIF como documento. El PDF es evidente; el GIF va aquí porque Telegram
+ * trata un GIF enviado como foto de forma impredecible —lo convierte en
+ * animación o lo rechaza— y un comprobante tiene que llegar tal cual llegó.
+ */
+export function staffNoticeMedia(mimeType: string): StaffNoticeMedia | null {
+  switch (mimeType) {
+    case 'image/jpeg':
+    case 'image/png':
+    case 'image/webp':
+      return 'photo';
+    case 'application/pdf':
+    case 'image/gif':
+      return 'document';
+    default:
+      return null;
+  }
+}
+
+/** Extensión para el nombre con el que el archivo llega a Telegram. */
+const MEDIA_EXTENSIONS: Readonly<Record<string, string>> = Object.freeze({
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/pdf': 'pdf',
+});
+
+/**
+ * Nombre del archivo en Telegram.
+ *
+ * NO se reutiliza `media_filename`: lo eligió el cliente, puede traer datos
+ * suyos y puede traer cualquier cosa. Se construye desde el `proofId`, que es
+ * nuestro, no identifica a nadie por sí solo, y además es lo que permite buscar
+ * el comprobante en el panel desde el propio chat.
+ */
+export function staffNoticeFilename(proofId: string, mimeType: string): string {
+  const ext = MEDIA_EXTENSIONS[mimeType] ?? 'bin';
+  return `comprobante-${proofId}.${ext}`;
+}
+
+/** Lo que se dice cuando el archivo no pudo adjuntarse. */
+export const STAFF_NOTICE_NO_FILE = 'Archivo no adjuntable — verlo en el panel';
+
+// ── LA CADENA DE ENVÍO ──────────────────────────────────────────────────────
+
+/**
+ * Lo mínimo que la cadena necesita del transporte. Estructural a propósito: así
+ * esta lógica se prueba sin red, sin `FormData` y sin credenciales.
+ */
+export interface StaffNoticeSender {
+  sendText(text: string, timeoutMs: number): Promise<TelegramOutcome>;
+  sendPhoto(input: TelegramMediaInput, timeoutMs: number): Promise<TelegramOutcome>;
+  sendDocument(input: TelegramMediaInput, timeoutMs: number): Promise<TelegramOutcome>;
+}
+
+/**
+ * Desenlace del aviso, incluido el que no existe en Telegram: `skipped`.
+ *
+ * Se declara aquí y no se añade a `TelegramOutcome` a propósito. «No había
+ * presupuesto» no es una respuesta del transporte —no hubo petición— y meterlo
+ * en la unión del transporte obligaría a las alertas técnicas (0007) a
+ * contemplar un caso que en su camino no puede darse.
+ */
+export type StaffNoticeOutcome = TelegramOutcome | { kind: 'skipped'; code: 'no_budget' };
+
+export interface StaffNoticeDelivery {
+  /** Por dónde salió el ÚLTIMO intento, o `skipped` si no se intentó nada. */
+  via: StaffNoticeMedia | 'text' | 'skipped';
+  outcome: StaffNoticeOutcome;
+  /** Llamadas REALES al transporte. Nunca más de 3, y 0 si no hubo presupuesto. */
+  attempts: number;
+}
+
+/**
+ * Manda el aviso, degradando solo cuando es SEGURO degradar.
+ *
+ *   sin bytes utilizables    → texto
+ *   sendPhoto  → permanent   → sendDocument
+ *   sendDocument → permanent → texto
+ *   cualquier otro desenlace → SE PARA
+ *
+ * La última regla es la que gobierna el diseño. `permanent` es un 4xx: Telegram
+ * contestó, y contestó que no. Sabemos que el mensaje NO llegó, así que
+ * reintentar por otra vía no puede duplicar nada.
+ *
+ * `transient`, `rate_limited` e `invalid` son todos lo mismo para este propósito
+ * —no sabemos si llegó—. Un timeout es el caso claro: la subida pudo completarse
+ * y la respuesta perderse. Mandar entonces un texto «por si acaso» convertiría
+ * una incertidumbre en un duplicado seguro, y el mostrador dejaría de poder
+ * contar un mensaje por comprobante.
+ *
+ * Perder un aviso es recuperable: el comprobante está en el panel. Duplicarlo
+ * hace dudar de todos los demás.
+ *
+ * ── Y el tiempo se revalida antes de CADA POST (5D.9L.2) ───────────────────
+ *
+ * `deadline` no se consulta una vez al entrar: se consulta delante de cada
+ * llamada al transporte. La cadena puede degradar hasta tres veces, y el
+ * tiempo que gastó el primer intento es exactamente el que ya no tiene el
+ * segundo. Cuando no queda, se para sin enviar — que es la misma decisión que
+ * ya se toma ante un desenlace desconocido, por el mismo motivo.
+ */
+export async function deliverStaffNotice(
+  sender: StaffNoticeSender,
+  text: string,
+  file: StaffProofFile | null,
+  proofId: string,
+  deadline: InvocationDeadline,
+): Promise<StaffNoticeDelivery> {
+  const sinPresupuesto = (attempts: number): StaffNoticeDelivery => ({
+    via: 'skipped',
+    outcome: { kind: 'skipped', code: 'no_budget' },
+    attempts,
+  });
+
+  const medio = file === null ? null : staffNoticeMedia(file.mimeType);
+
+  if (file === null || medio === null) {
+    const techo = noticeSendTimeoutMs(deadline);
+    if (techo === null) return sinPresupuesto(0);
+    const outcome = await sender.sendText(`${text}\n\n${STAFF_NOTICE_NO_FILE}`, techo);
+    return { via: 'text', outcome, attempts: 1 };
+  }
+
+  const adjunto: TelegramMediaInput = {
+    caption: text,
+    bytes: file.bytes,
+    filename: staffNoticeFilename(proofId, file.mimeType),
+    mimeType: file.mimeType,
+  };
+
+  // El FormData y la copia de los bytes los hace el transporte, así que la
+  // puerta va ANTES de entrar en él: sin presupuesto no se copian 8 MB.
+  const primero = noticeSendTimeoutMs(deadline);
+  if (primero === null) return sinPresupuesto(0);
+
+  let attempts = 1;
+  let outcome: StaffNoticeOutcome =
+    medio === 'photo'
+      ? await sender.sendPhoto(adjunto, primero)
+      : await sender.sendDocument(adjunto, primero);
+  if (outcome.kind !== 'permanent') return { via: medio, outcome, attempts };
+
+  // Rechazo permanente y verificado de ESE formato por ESA vía: el archivo no
+  // llegó. Un documento acepta lo que una foto rechaza.
+  if (medio === 'photo') {
+    const segundo = noticeSendTimeoutMs(deadline);
+    if (segundo === null) return sinPresupuesto(attempts);
+    attempts += 1;
+    outcome = await sender.sendDocument(adjunto, segundo);
+    if (outcome.kind !== 'permanent') return { via: 'document', outcome, attempts };
+  }
+
+  // Telegram no quiere el archivo por ninguna vía. El aviso sale igual: lo que
+  // el mostrador necesita saber es que hay un pago que mirar.
+  const ultimo = noticeSendTimeoutMs(deadline);
+  if (ultimo === null) return sinPresupuesto(attempts);
+  attempts += 1;
+  outcome = await sender.sendText(`${text}\n\n${STAFF_NOTICE_NO_FILE}`, ultimo);
+  return { via: 'text', outcome, attempts };
+}
+
+// ── EL PUERTO ───────────────────────────────────────────────────────────────
+
+export interface StaffProofNoticeInput {
+  facts: StaffProofFacts;
+  /** `null` si el archivo no está disponible: se avisa igual, sin adjunto. */
+  file: StaffProofFile | null;
+  /**
+   * Deadline ABSOLUTO de la invocación (5D.9L.2). OBLIGATORIO.
+   *
+   * Sin él el aviso no tendría con qué medirse, y un aviso que no se mide es
+   * el que empuja la invocación más allá de `maxDuration`. Se exige por tipo
+   * justamente para que no pueda olvidarse en un cableado nuevo.
+   */
+  deadline: InvocationDeadline;
+}
+
+/**
+ * El puerto que consume el intake.
+ *
+ * `notify` NUNCA lanza y no devuelve nada: el resultado del aviso no puede
+ * influir en el de la captura, así que no se le da a quien llama ninguna forma
+ * de ramificar sobre él.
+ */
+export interface StaffProofNoticePort {
+  notify(input: StaffProofNoticeInput): Promise<void>;
+}
+
+/**
+ * Envuelve el aviso para que sea IMPOSIBLE que altere la captura.
+ *
+ * Cuando esto se ejecuta, los bytes están en R2 y la fila está cerrada. Un
+ * fallo aquí solo significa que el mostrador no recibió el empujón; el
+ * comprobante se ve igual en el panel.
+ *
+ * Se hace `await` a propósito, en vez de dejarlo suelto: quien llama corre
+ * dentro de `after()`, y una promesa sin esperar puede morir cuando la función
+ * serverless termina.
+ *
+ * ── La puerta del presupuesto va AQUÍ (5D.9L.2) ────────────────────────────
+ *
+ * Antes del puerto, y por tanto antes de todo trabajo exclusivo del aviso: la
+ * lectura del resumen, la redacción, el FormData y el POST cuelgan todos de
+ * `port.notify`. Un `false` en esta línea es lo que hace que el coste añadido
+ * por esta fase sea CERO milisegundos cuando la captura ya se comió la
+ * invocación.
+ *
+ * La puerta NO cambia nada de lo que ya está decidido: el comprobante está
+ * capturado, la fila está `stored` y el panel lo muestra. Lo único que se
+ * pierde es el empujón al mostrador.
+ */
+export async function notifyStaffProofSafely(
+  port: StaffProofNoticePort | undefined,
+  input: StaffProofNoticeInput,
+): Promise<void> {
+  if (port === undefined) return;
+  if (!shouldNotifyStaff(input.facts)) return;
+  if (!hasNoticeBudget(input.deadline)) return;
+  try {
+    await port.notify(input);
+  } catch {
+    // Silencio deliberado y sin `error.message`: podría traer detalle del
+    // cliente HTTP o del archivo. El puerto real ya no lanza; esto es el
+    // cinturón.
+  }
+}
