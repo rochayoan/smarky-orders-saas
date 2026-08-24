@@ -333,3 +333,100 @@ describe('attachLocation — delivery DINÁMICO (6D.2C): GPS sin confirmar', () 
     expect(store.row?.status).toBe('confirmed');
   });
 });
+
+// ══════════════════════════════════════════════════════════════════════════
+// 5D.9M · UN PEDIDO PARA RECOGER NUNCA ADJUNTA UBICACIÓN
+//
+// El contrato de Recojo dice que no se pide ubicación, no se llama a Mapbox y
+// no se calculan kilómetros. Aquí se comprueba la pieza que lo sostiene desde
+// el servidor: aunque llegue un mensaje de ubicación —porque el cliente lo
+// mande por su cuenta, o porque alguien reenvíe un contexto viejo— la
+// asociación se niega y NO escribe nada.
+//
+// Nota sobre cómo se expresa «pickup»: `LocationOrderRow` no tiene
+// `delivery_type`, y no es un olvido. La asociación busca por
+// `location_request_message_id`, columna que en un pedido de recojo es SIEMPRE
+// nula (lo fija `create_order_web_v3` y lo comprueba `evals/pickup-qr.eval.ts`).
+// La modalidad llega aquí, por tanto, como dos hechos observables: el pedido no
+// se encuentra por contexto, y si se encontrara estaría `confirmed` desde que
+// nació — nunca `awaiting_location`.
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('attachLocation — recojo (5D.9M)', () => {
+  /** Un pedido de recojo: nace confirmado y sin mensaje de ubicación. */
+  function pedidoRecojo(overrides: Partial<LocationOrderRow> = {}): LocationOrderRow {
+    return row({
+      status: 'confirmed',
+      confirmed_at: '2026-08-24T12:00:00.000Z',
+      location_request_message_id: null,
+      delivery_pricing: null,
+      ...overrides,
+    });
+  }
+
+  it('no se encuentra por contexto: para recojo esa columna es nula', async () => {
+    // El camino REAL. La consulta filtra por location_request_message_id y un
+    // pedido de recojo no tiene ninguno, así que ningún contexto lo alcanza.
+    const store = new FakeAttachStore(null);
+
+    const res = await attachLocation(store, input());
+
+    expect(res.result).toBe('not_found');
+    expect(store.attachCalls).toBe(0);
+  });
+
+  it('y si aun así se alcanzara, el estado lo rechaza: invalid_status', async () => {
+    // Defensa en profundidad: aunque una fila de recojo llegara a tener un
+    // contexto (reenvío, dato heredado, error de datos), sigue `confirmed` y
+    // la puerta de estado la para antes de tocar la base.
+    const store = new FakeAttachStore(pedidoRecojo({ location_request_message_id: CONTEXT_ID }));
+
+    const res = await attachLocation(store, input());
+
+    expect(res.result).toBe('invalid_status');
+  });
+
+  it('no escribe NADA: ni GPS, ni confirmación, ni una sola llamada de guardado', async () => {
+    const store = new FakeAttachStore(pedidoRecojo({ location_request_message_id: CONTEXT_ID }));
+    const antes = { ...store.row! };
+
+    await attachLocation(store, input());
+
+    // El guardado atómico —el único camino que escribiría lat/lng/dirección—
+    // no se invoca ni una vez.
+    expect(store.attachCalls).toBe(0);
+    expect(store.lastConfirmedAt).toBeUndefined();
+    // Y la fila queda idéntica.
+    expect(store.row).toEqual(antes);
+    expect(store.row!.delivery_latitude).toBeNull();
+    expect(store.row!.delivery_longitude).toBeNull();
+    expect(store.row!.status).toBe('confirmed');
+  });
+
+  it('el rechazo no depende del pricing: con o sin dynamic, se niega igual', async () => {
+    // `delivery_pricing` elige entre los dos guardados (dinámico o legacy). Da
+    // igual: la puerta de estado va ANTES de esa bifurcación.
+    for (const pricing of [null, 'dynamic'] as const) {
+      const store = new FakeAttachStore(
+        pedidoRecojo({ location_request_message_id: CONTEXT_ID, delivery_pricing: pricing }),
+      );
+
+      const res = await attachLocation(store, input());
+
+      expect(res.result, `pricing=${pricing}`).toBe('invalid_status');
+      expect(store.attachCalls, `pricing=${pricing}`).toBe(0);
+    }
+  });
+
+  it('el contraste: el MISMO mensaje sobre un delivery pendiente sí adjunta', async () => {
+    // Sin esto, los rechazos de arriba podrían venir de un arnés que nunca
+    // adjunta. Aquí se ve que el único cambio es el estado del pedido.
+    const store = new FakeAttachStore(row());
+
+    const res = await attachLocation(store, input());
+
+    expect(res.result).toBe('attached');
+    expect(store.attachCalls).toBe(1);
+    expect(store.row!.delivery_latitude).toBe(-17.7833);
+  });
+});

@@ -1326,3 +1326,90 @@ describe('5D.9L.2 — sin presupuesto, el aviso no cuesta nada', () => {
     expect(d.guardados).toHaveLength(1);
   });
 });
+
+// ══════════════════════════════════════════════════════════════════════════
+// 5D.9M · RECOJO + QR → COMPROBANTE, POR EL ORQUESTADOR
+//
+// La parte que decide la BASE —abrir el intento, ponerlo pending_review, dejar
+// el comprobante con su attempt_id— se ejercita contra Postgres de verdad en
+// `evals/pickup-qr.eval.ts`. Aquí se cubre el tramo que vive en TypeScript: que
+// el orquestador recorra el camino entero para un pedido de recojo pagado por
+// QR, y que una reentrega del mismo WAMID no vuelva a descargar, subir ni
+// avisar.
+//
+// La modalidad no aparece en estas aserciones porque no aparece en el dominio:
+// `OrderCandidate` no tiene `delivery_type`, así que un pedido de recojo y uno
+// de delivery entran por aquí indistinguibles. Esa equivalencia se comprueba
+// donde SÍ es observable —en la base— y no se simula con dobles.
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('5D.9M — un comprobante de pedido para recoger', () => {
+  /** Pedido de recojo pagado por QR: confirmado desde que nació, con su QR enviado. */
+  function pedidoRecojoQr(): OrderCandidate {
+    return candidatoAbierto({ status: 'confirmed', paymentMethod: 'qr' });
+  }
+
+  it('se captura entero y queda asociado al pedido, sin excepción de routing', async () => {
+    const s = espia();
+    const d = dobles({ candidatos: [pedidoRecojoQr()], staffNotice: s.port });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    expect(r).toMatchObject({
+      result: 'captured',
+      proofId: PROOF_ID,
+      attemptId: ATTEMPT_ID,
+      routingException: null,
+    });
+    // Se propuso el pedido correcto a la RPC, y con el WAMID del QR como prueba.
+    expect(d.insertadas).toHaveLength(1);
+    expect(d.insertadas[0].association.orderId).toBe('order-a');
+    // Archivo descargado una vez y subido una vez.
+    expect(d.descargas).toBe(1);
+    expect(d.subidas).toBe(1);
+    expect(d.guardados).toHaveLength(1);
+    expect(d.fallos).toHaveLength(0);
+  });
+
+  it('el mostrador recibe UN aviso con los hechos del comprobante capturado', async () => {
+    const s = espia();
+    const d = dobles({ candidatos: [pedidoRecojoQr()], staffNotice: s.port });
+
+    await capturePaymentProof(mensaje(), d.deps);
+
+    expect(s.avisos).toHaveLength(1);
+    expect(s.avisos[0].facts).toMatchObject({
+      proofId: PROOF_ID,
+      attemptId: ATTEMPT_ID,
+      routingException: null,
+      notifyLate: false,
+      notifyLateAttempt: false,
+    });
+    // Con episodio, sin excepción y sin retraso: es un aviso normal, no de
+    // revisión manual.
+    expect(s.avisos[0].facts.matchMethod).not.toBe('duplicate');
+  });
+
+  it('reprocesar el MISMO WAMID no descarga, no sube y no vuelve a avisar', async () => {
+    const s = espia();
+    // La reentrega encuentra la fila ya `stored`: es el estado en el que la deja
+    // la primera pasada.
+    const d = dobles({
+      candidatos: [pedidoRecojoQr()],
+      existente: filaExistente({ captureStatus: 'stored', attemptId: ATTEMPT_ID }),
+      // El claim CHOCA: `source_message_id` es UNIQUE y la fila ya existe. Es
+      // exactamente lo que devuelve la RPC ante una reentrega.
+      insert: { ok: false, conflict: true },
+      staffNotice: s.port,
+    });
+
+    const r = await capturePaymentProof(mensaje(), d.deps);
+
+    expect(r).toMatchObject({ result: 'already_captured', proofId: PROOF_ID });
+    expect(d.descargas).toBe(0);
+    expect(d.subidas).toBe(0);
+    expect(d.guardados).toHaveLength(0);
+    expect(d.reclamos).toHaveLength(0);
+    expect(s.avisos).toHaveLength(0);
+  });
+});

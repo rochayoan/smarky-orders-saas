@@ -24,8 +24,9 @@ import { Client, Pool } from 'pg';
  * Estos evals ESCRIBEN: crean pedidos, comprobantes e intentos, y ejercitan las
  * RPC de decisión. Por eso la conexión NO se lee de `SUPABASE_URL` —la variable
  * que usa el smoke read-only— sino de una propia, y además se comprueba que
- * apunte a un host local. Un descuido de copiar y pegar no puede acabar
- * escribiendo en la base del negocio.
+ * apunte al HOST Y AL PUERTO del contenedor de pruebas. Un descuido de copiar y
+ * pegar no puede acabar escribiendo en la base del negocio, ni en el Postgres
+ * local de otro proyecto.
  *
  * ── Cómo se levanta ────────────────────────────────────────────────────────
  *
@@ -44,22 +45,56 @@ const RAIZ = fileURLToPath(new URL('../', import.meta.url));
 export const PGLOCAL_URL = process.env.PGLOCAL_URL ?? '';
 
 /**
- * ¿La URL apunta a una base LOCAL?
+ * Puerto del contenedor de pruebas de La Fija. CONSTANTE, no configurable.
  *
- * Fail-closed y por lista blanca de hosts, no por lista negra de dominios: una
- * lista negra («que no contenga supabase.co») deja pasar cualquier host que
- * alguien no anticipó, y aquí el coste de equivocarse es escribir en la base de
- * un negocio real.
+ * Que no salga del entorno es la mitad de la protección. Un `PGLOCAL_PORT`
+ * leído de `process.env` reproduciría exactamente el descuido que la puerta
+ * existe para impedir: la misma línea que apunta la URL a otro sitio podría
+ * apuntar también el puerto, y la comprobación se validaría contra sí misma.
+ *
+ * El valor es el que documentan los tres evals y el `docker run` de la
+ * cabecera. Si algún día cambia el contenedor, se cambia aquí y en esa línea,
+ * a la vista, no por variable de entorno.
+ */
+export const PGLOCAL_PORT = '55432';
+
+/** Los cuatro hosts que significan «esta máquina». */
+const HOSTS_LOCALES = ['localhost', '127.0.0.1', '::1', '[::1]'] as const;
+
+/**
+ * ¿La URL apunta a la base LOCAL DE PRUEBAS?
+ *
+ * Dos condiciones, y las dos por lista blanca. Una lista negra («que no
+ * contenga supabase.co») deja pasar cualquier host que alguien no anticipó, y
+ * aquí el coste de equivocarse es escribir en la base de un negocio real.
+ *
+ * ── El host ────────────────────────────────────────────────────────────────
+ *
+ * Cuatro literales exactos. La lista blanca también cierra la ofuscación de IP:
+ * `postgres://2130706433/db` ES 127.0.0.1 para el sistema operativo, pero no
+ * coincide con ningún literal y se rechaza.
+ *
+ * ── El puerto ──────────────────────────────────────────────────────────────
+ *
+ * `localhost` no basta. Esta máquina puede tener varios Postgres escuchando —el
+ * stack de Supabase de otro proyecto en 54322, uno del sistema en 5432, un
+ * pooler en 6543— y todos son «locales». Escribir en cualquiera de ellos sigue
+ * siendo escribir donde no toca.
+ *
+ * `URL.port` devuelve `''` cuando la URL no declara puerto, así que una URL sin
+ * puerto se rechaza sola: no se asume 5432 ni ningún otro por defecto. Exigir
+ * el puerto EXPLÍCITO es deliberado — quien lo escribe está eligiendo destino.
  */
 export function esLocal(url: string): boolean {
   if (url === '') return false;
-  let host: string;
+  let u: URL;
   try {
-    host = new URL(url).hostname;
+    u = new URL(url);
   } catch {
     return false;
   }
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  if (!HOSTS_LOCALES.includes(u.hostname as (typeof HOSTS_LOCALES)[number])) return false;
+  return u.port === PGLOCAL_PORT;
 }
 
 export const disponible = esLocal(PGLOCAL_URL);

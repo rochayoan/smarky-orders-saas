@@ -1283,6 +1283,32 @@ describe('handleKapsoWebhook — cotización dinámica (6D.2C)', () => {
     expect(quote.calls).toEqual([]);
   });
 
+  // ── 5D.9M · RECOJO: la cotización NUNCA se dispara ──────────────────────
+  //
+  // Este es el punto donde Mapbox entraría en juego. Un pedido de recojo no
+  // llega nunca a `attached + awaiting_location`, así que la puerta de arriba
+  // lo deja fuera. Se comprueba ejecutando el webhook entero con un espía.
+
+  const RECOJO_INVALID: AttachLocationResult = { result: 'invalid_status' };
+  const RECOJO_NOT_FOUND: AttachLocationResult = { result: 'not_found' };
+
+  it('recojo · invalid_status → NO cotiza (ni Mapbox ni tarifa)', async () => {
+    const quote = fakeQuote();
+    const res = await callQuote(RECOJO_INVALID, quote.fn);
+    // El evento se procesa: la ubicación suelta no es un error del webhook.
+    expect(res.outcome).toBe('processed');
+    expect(quote.calls).toEqual([]);
+  });
+
+  it('recojo · not_found (sin location_request_message_id) → NO cotiza', async () => {
+    // El camino real: un pedido de recojo no tiene contexto por el que ser
+    // encontrado, así que la asociación ni siquiera llega a mirar su estado.
+    const quote = fakeQuote();
+    const res = await callQuote(RECOJO_NOT_FOUND, quote.fn);
+    expect(res.outcome).toBe('processed');
+    expect(quote.calls).toEqual([]);
+  });
+
   it('sin dep de cotización el webhook sigue funcionando (comportamiento previo)', async () => {
     const raw = messageBody(locationMessage());
     const res = await handleKapsoWebhook({
