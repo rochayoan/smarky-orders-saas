@@ -888,3 +888,55 @@ describe('runWorkerTick — delivery dinámico (3 fases)', () => {
     expect(calls.send).toEqual([['o1', 'location_request']]);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5D.9L.1 · EL GATE DE ENVÍO DEPENDE DEL TIPO
+//
+// Una `confirmation` puede disparar el aviso de Telegram dentro de la misma
+// invocación, así que reservar solo el coste del POST dejaba al tick empezando
+// un envío sin tiempo para lo que viene después. Se comprueba ejecutando el
+// tick con un deadline ajustado, no leyendo constantes.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('runWorkerTick — presupuesto por tipo (5D.9L.1)', () => {
+  /** Cabe un POST (20 s) pero NO un POST + aviso (23 s). */
+  const AJUSTADO = 21_000;
+
+  it('con 21 s restantes NO arranca una confirmación', async () => {
+    const h = harness({
+      orders: ['o1'],
+      states: { o1: states([row({ notificationType: 'confirmation', status: 'pending' })]) },
+      deadline: NOW + AJUSTADO,
+    });
+    const r = await h.run();
+
+    expect(h.calls.send).toEqual([]);
+    expect(r.network_send_attempts).toBe(0);
+    expect(r.budget_exhausted).toBe(true);
+    expect(r.results[0]).toMatchObject({ action: 'skipped', outcome: 'send_budget_exhausted' });
+  });
+
+  it('con los mismos 21 s SÍ arranca un order_received, que no avisa a Telegram', async () => {
+    const h = harness({
+      orders: ['o1'],
+      states: { o1: states([row({ notificationType: 'order_received', status: 'pending' })]) },
+      deadline: NOW + AJUSTADO,
+    });
+    const r = await h.run();
+
+    expect(h.calls.send).toEqual([['o1', 'order_received']]);
+    expect(r.network_send_attempts).toBe(1);
+  });
+
+  it('con 23 s la confirmación vuelve a caber', async () => {
+    const h = harness({
+      orders: ['o1'],
+      states: { o1: states([row({ notificationType: 'confirmation', status: 'pending' })]) },
+      deadline: NOW + 23_000,
+    });
+    const r = await h.run();
+
+    expect(h.calls.send).toEqual([['o1', 'confirmation']]);
+    expect(r.network_send_attempts).toBe(1);
+  });
+});

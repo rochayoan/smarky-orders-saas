@@ -14,6 +14,7 @@ import {
   type ConfirmationTextResult,
   type NotifyItem,
 } from './notify-text';
+import { notifyNewOrderSafely, type NewOrderTelegramPort } from './new-order-telegram';
 import { classifySendFailure } from './retry-policy';
 import { isAmbiguousError, type RecoveryStatus } from './recovery-state';
 
@@ -376,6 +377,15 @@ async function processConfirmation(
   sender: NotificationSender,
   order: LoadedOrder,
   text: string,
+  /**
+   * Aviso de pedido nuevo por Telegram (5D.9L). OPCIONAL: sin él, todo lo de
+   * aquí se comporta EXACTAMENTE como antes de esa fase.
+   *
+   * Se engancha en esta función y no en las tres que la llaman porque es el
+   * único sitio donde coinciden las dos cosas que el aviso necesita: el pedido
+   * cargado y el instante en que el CAS de la confirmación se acaba de ganar.
+   */
+  newOrderTelegram?: NewOrderTelegramPort,
 ): Promise<OneNotificationResult<ConfirmationOutcome>> {
   const claim = await store.claim(order.id, 'confirmation');
   // Claim no concedido: el sender NO se invoca → no cuenta como intento.
@@ -407,6 +417,41 @@ async function processConfirmation(
   const marked = await safeMarkSent(() =>
     store.markConfirmationSent(claim.notificationId, claim.claimToken, sent.wamid),
   );
+
+  // ── 5D.9L · EL AVISO A TELEGRAM ────────────────────────────────────────
+  //
+  // SOLO con `marked`. Conviene ser exacto sobre qué garantiza ese booleano,
+  // porque `mark_order_notification_sent` (0013) devuelve `true` por DOS vías:
+  //
+  //   A. status='sending' y el claim_token coincide  → este proceso cerró la fila
+  //   B. status='sent' y el external_message_id coincide → otra vía ya la cerró,
+  //      con ESTE MISMO wamid, mientras nosotros teníamos el claim
+  //
+  // La vía B no comprueba el claim_token, así que «marked» NO significa por sí
+  // solo «gané el CAS». Sigue habiendo como mucho un aviso por otras tres
+  // razones, todas del lado de la base:
+  //
+  //   1. `claim_order_notification` bloquea la fila con FOR UPDATE y niega el
+  //      claim si está sending/sent/reconciliando. Llegar hasta aquí exige ser
+  //      el único titular del claim vivo.
+  //   2. un `sending` stale NO vuelve a `pending`: `recover_stale_sending_...`
+  //      lo manda a `pending_reconciliation`. Nunca hay dos titulares con
+  //      wamids distintos compitiendo.
+  //   3. quien puede cerrar la fila por la vía B —el webhook de estado y la
+  //      reconciliación— no pasa por esta función y por tanto no avisa. Si nos
+  //      ganaron la carrera con nuestro propio wamid, el aviso lo damos
+  //      nosotros; con un wamid distinto, la RPC devuelve `false` y marca
+  //      revisión manual.
+  //
+  // `unknown` (POST hecho, cierre fallido) NO avisa a propósito: no sabemos si
+  // otro proceso cerrará la notificación y avisará él. Preferimos perder un
+  // aviso a mandar dos.
+  //
+  // `notifyNewOrderSafely` no puede lanzar ni tardar más de lo presupuestado
+  // (ver TELEGRAM_NOTICE_TIMEOUT_MS) de forma que altere lo que devolvemos
+  // abajo: el desenlace del QR ya está decidido.
+  if (marked) await notifyNewOrderSafely(newOrderTelegram, order);
+
   return { outcome: marked ? 'sent' : 'unknown', sendAttempted: true };
 }
 
@@ -605,6 +650,7 @@ async function dispatchDynamic(
   store: NotificationStore,
   sender: NotificationSender,
   order: LoadedOrder,
+  newOrderTelegram?: NewOrderTelegramPort,
 ): Promise<DispatchResult> {
   const quote = order.delivery_quote_status;
 
@@ -614,7 +660,9 @@ async function dispatchDynamic(
     if (!built.ok) {
       return makeDynamicResult(order.id, 'already_sent', 'already_sent', 'not_initialized', 'missing_items');
     }
-    const confirmation = (await processConfirmation(store, sender, order, built.text)).outcome;
+    const confirmation = (
+      await processConfirmation(store, sender, order, built.text, newOrderTelegram)
+    ).outcome;
     return makeDynamicResult(order.id, 'already_sent', 'already_sent', confirmation);
   }
 
@@ -637,6 +685,7 @@ async function dispatch(
   store: NotificationStore,
   sender: NotificationSender,
   orderId: string,
+  newOrderTelegram?: NewOrderTelegramPort,
 ): Promise<DispatchResult> {
   try {
     const loaded = await loadDispatchableOrder(store, orderId);
@@ -645,7 +694,7 @@ async function dispatch(
 
     // 6D.2C: delivery dinámico invierte el orden y difiere la confirmación.
     if (isDynamicDelivery(order)) {
-      return dispatchDynamic(store, sender, order);
+      return dispatchDynamic(store, sender, order, newOrderTelegram);
     }
 
     // Legacy / pickup: comportamiento EXACTO al anterior.
@@ -654,7 +703,9 @@ async function dispatch(
       return makeResult(orderId, 'not_initialized', 'not_applicable', 'missing_items');
     }
 
-    const confirmation = (await processConfirmation(store, sender, order, built.text)).outcome;
+    const confirmation = (
+      await processConfirmation(store, sender, order, built.text, newOrderTelegram)
+    ).outcome;
 
     // pickup: nunca se reclama ni envía location_request.
     if (order.delivery_type !== 'delivery') {
@@ -705,6 +756,7 @@ export async function dispatchSingleNotification(
   sender: NotificationSender,
   orderId: string,
   notificationType: NotificationType,
+  newOrderTelegram?: NewOrderTelegramPort,
 ): Promise<SingleDispatchResult> {
   try {
     const loaded = await loadDispatchableOrder(store, orderId);
@@ -725,7 +777,7 @@ export async function dispatchSingleNotification(
       if (!built.ok) {
         return { notificationType, outcome: 'not_initialized', sendAttempted: false };
       }
-      const r = await processConfirmation(store, sender, order, built.text);
+      const r = await processConfirmation(store, sender, order, built.text, newOrderTelegram);
       return { notificationType, outcome: r.outcome, sendAttempted: r.sendAttempted };
     }
 
@@ -751,13 +803,14 @@ export async function initializeAndDispatch(
   store: NotificationStore,
   sender: NotificationSender,
   orderId: string,
+  newOrderTelegram?: NewOrderTelegramPort,
 ): Promise<DispatchResult> {
   try {
     await store.initialize(orderId);
   } catch {
     return makeResult(orderId, 'failed', 'not_applicable', 'persistence_error');
   }
-  return dispatch(store, sender, orderId);
+  return dispatch(store, sender, orderId, newOrderTelegram);
 }
 
 /**
@@ -769,6 +822,7 @@ export function dispatchExisting(
   store: NotificationStore,
   sender: NotificationSender,
   orderId: string,
+  newOrderTelegram?: NewOrderTelegramPort,
 ): Promise<DispatchResult> {
-  return dispatch(store, sender, orderId);
+  return dispatch(store, sender, orderId, newOrderTelegram);
 }
