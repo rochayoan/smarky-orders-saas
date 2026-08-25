@@ -72,6 +72,138 @@ export const TELEGRAM_MEDIA_TIMEOUT_MS = 5_000;
 /** Tope de `caption` en la API de Telegram. `sendMessage` admite 4096; esto no. */
 export const TELEGRAM_CAPTION_MAX_CHARS = 1024;
 
+// ── TECLADOS INLINE (Fase 6D.3.A) ───────────────────────────────────────────
+
+/**
+ * Esta subfase TRANSPORTA teclados; no los construye ni los firma.
+ *
+ * `callback_data` entra y sale como una cadena OPACA: aquí se comprueba que
+ * quepa en el tope de Telegram y nada más. Quién la genera, qué significa y con
+ * qué se firma es de la subfase que viene, y mezclarlo dejaría la clave de
+ * firma dentro del módulo que sube archivos de clientes.
+ */
+
+/** Tope de `callback_data`. Telegram mide BYTES UTF-8, no caracteres. */
+export const TELEGRAM_CALLBACK_DATA_MAX_BYTES = 64;
+
+/** Tope del texto de `answerCallbackQuery`. */
+export const TELEGRAM_CALLBACK_ANSWER_MAX_CHARS = 200;
+
+/**
+ * Timeout por defecto de las operaciones de callback.
+ *
+ * Tan corto como el de medios, y por una razón parecida: estas llamadas son
+ * JSON de unos cientos de bytes que corren dentro de un webhook obligado a
+ * contestar rápido. Si una tarda cinco segundos, esperar más no la arregla.
+ */
+export const TELEGRAM_CALLBACK_TIMEOUT_MS = 5_000;
+
+/**
+ * Un botón: SOLO texto y `callback_data`.
+ *
+ * Telegram admite muchos más campos —`url`, `web_app`, `switch_inline_query`,
+ * `pay`— y ninguno hace falta. Dejarlos fuera del tipo no es minimalismo: un
+ * botón `url` en el aviso del mostrador sería un enlace pulsable por error, y
+ * `switch_inline_query` reenvía contenido a otro chat. Lo que no se puede
+ * expresar no se puede mandar por descuido.
+ */
+export interface TelegramInlineButton {
+  text: string;
+  /** Cadena opaca para este transporte. Máximo 64 bytes UTF-8. */
+  callbackData: string;
+}
+
+/** Filas de botones. Un array VACÍO quita el teclado: es el marcador oficial. */
+export interface TelegramInlineKeyboard {
+  inlineKeyboard: readonly (readonly TelegramInlineButton[])[];
+}
+
+const SIN_BOTONES: readonly (readonly TelegramInlineButton[])[] = Object.freeze([]);
+
+/**
+ * El teclado que no existe: así se quitan los botones de un mensaje ya enviado.
+ *
+ * Se nombra en vez de escribir `{ inlineKeyboard: [] }` en cada sitio porque a
+ * mitad de una llamada eso parece un olvido, y esto dice lo que hace.
+ */
+export const TELEGRAM_KEYBOARD_REMOVED: TelegramInlineKeyboard = Object.freeze({
+  inlineKeyboard: SIN_BOTONES,
+});
+
+/** La forma EXACTA que viaja a Telegram. No entra nada más. */
+interface SerializedInlineKeyboard {
+  inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+}
+
+const UTF8 = new TextEncoder();
+
+/**
+ * Traduce el teclado al formato de Telegram, o `null` si no es utilizable.
+ *
+ * Construye objetos NUEVOS con exactamente dos campos por botón. No copia el
+ * que le dan ni lo extiende: aunque llegara uno con `url` o `pay` —TypeScript
+ * solo caza los campos de más en literales, no en un valor que ya existía— no
+ * hay camino por el que puedan acabar en la petición.
+ *
+ * `[]` se acepta y significa «quita el teclado». `[[]]` se rechaza: no
+ * significa nada, y dejarlo pasar mandaría un mensaje sin los botones que quien
+ * llama cree haber puesto, sin que nada fallara.
+ */
+function serializeInlineKeyboard(
+  keyboard: TelegramInlineKeyboard,
+): SerializedInlineKeyboard | null {
+  const filas: unknown = (keyboard as { inlineKeyboard?: unknown } | null)?.inlineKeyboard;
+  if (!Array.isArray(filas)) return null;
+
+  const salida: SerializedInlineKeyboard['inline_keyboard'] = [];
+
+  for (const filaCruda of filas as unknown[]) {
+    if (!Array.isArray(filaCruda) || filaCruda.length === 0) return null;
+
+    const botones: Array<{ text: string; callback_data: string }> = [];
+    for (const crudo of filaCruda as unknown[]) {
+      if (typeof crudo !== 'object' || crudo === null) return null;
+      const b = crudo as { text?: unknown; callbackData?: unknown };
+
+      const text = typeof b.text === 'string' ? b.text.trim() : '';
+      // El dato NO se recorta: es opaco, y recortarlo lo corrompería.
+      const data = typeof b.callbackData === 'string' ? b.callbackData : '';
+
+      if (text === '' || data === '') return null;
+      if (UTF8.encode(data).length > TELEGRAM_CALLBACK_DATA_MAX_BYTES) return null;
+
+      botones.push({ text, callback_data: data });
+    }
+    salida.push(botones);
+  }
+
+  return { inline_keyboard: salida };
+}
+
+/** ¿Es un `message_id` de Telegram? Entero positivo y representable. */
+function isValidMessageId(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * Recorta el texto de `answerCallbackQuery` al tope de Telegram.
+ *
+ * Se NORMALIZA en vez de rechazar, y la diferencia importa: este texto es la
+ * única forma de parar el reloj que gira en el cliente de quien pulsó. Un
+ * rechazo dejaría el botón girando hasta que Telegram se cansara; un aviso
+ * recortado se lee igual de bien.
+ *
+ * El corte respeta los pares sustitutos: partir un emoji por la mitad produce
+ * un carácter de reemplazo justo al final del mensaje.
+ */
+export function fitCallbackAnswerText(text: string): string {
+  if (text.length <= TELEGRAM_CALLBACK_ANSWER_MAX_CHARS) return text;
+  const corte = text.slice(0, TELEGRAM_CALLBACK_ANSWER_MAX_CHARS);
+  const ultimo = corte.charCodeAt(corte.length - 1);
+  const esMitadDeUnPar = ultimo >= 0xd800 && ultimo <= 0xdbff;
+  return esMitadDeUnPar ? corte.slice(0, -1) : corte;
+}
+
 /**
  * Lo que el transporte necesita del `fetch` para texto Y multipart.
  *
@@ -100,6 +232,17 @@ export interface TelegramMediaInput {
   bytes: Uint8Array;
   filename: string;
   mimeType: string;
+  /**
+   * Teclado opcional (6D.3.A).
+   *
+   * Va en el MISMO objeto que el archivo a propósito. La cadena de degradación
+   * pasa este objeto entero de `sendPhoto` a `sendDocument`, así que el teclado
+   * la acompaña sin que nadie tenga que acordarse de volver a pasarlo — y
+   * «acordarse» es exactamente como se pierden los botones en el segundo salto.
+   *
+   * Ausente ⇒ la petición es la de siempre, byte a byte.
+   */
+  replyMarkup?: TelegramInlineKeyboard;
 }
 
 /**
@@ -110,7 +253,16 @@ export interface TelegramMediaInput {
  * transporte que puede subir 8 MB. `AlertSender` queda EXACTAMENTE como estaba.
  */
 export interface TelegramMediaSender {
-  sendText(text: string, timeoutMs?: number): Promise<TelegramOutcome>;
+  /**
+   * El teclado va de TERCERO y no dentro de un objeto de opciones porque el
+   * consumidor actual llama `sendText(texto, techo)` y esa forma no puede
+   * cambiar en esta subfase. Un parámetro opcional al final no la toca.
+   */
+  sendText(
+    text: string,
+    timeoutMs?: number,
+    replyMarkup?: TelegramInlineKeyboard,
+  ): Promise<TelegramOutcome>;
   /** JPEG, PNG y WEBP. Telegram recomprime y descarta metadatos. */
   sendPhoto(input: TelegramMediaInput, timeoutMs?: number): Promise<TelegramOutcome>;
   /** PDF y GIF: se conservan tal cual, sin recompresión ni animación. */
@@ -183,6 +335,44 @@ async function classifyTelegramResponse(res: TelegramResponse): Promise<Telegram
   if (status >= 500 && status <= 599) return { kind: 'transient', code: `http_${status}` };
   // Cualquier otro estado inesperado: ilegible, no marcar enviada.
   return { kind: 'invalid' };
+}
+
+/**
+ * Un POST con cuerpo JSON, con su timeout y su clasificación (6D.3.A).
+ *
+ * Lo usan SOLO las operaciones nuevas. `send` y `sendText` se quedan como
+ * estaban: reescribirlas para pasar por aquí no cambiaría lo que mandan, pero
+ * metería en el diff de esta subfase las dos funciones que hoy sostienen todas
+ * las alertas en producción.
+ */
+async function postJson(
+  url: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  io: {
+    fetch: TelegramMediaFetch;
+    setTimer: (cb: () => void, ms: number) => unknown;
+    clearTimer: (handle: unknown) => void;
+  },
+): Promise<TelegramOutcome> {
+  const controller = new AbortController();
+  const timer = io.setTimer(() => controller.abort(), timeoutMs);
+
+  let res: TelegramResponse;
+  try {
+    res = await io.fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch {
+    io.clearTimer(timer);
+    return { kind: 'transient', code: controller.signal.aborted ? 'timeout' : 'network_error' };
+  }
+  io.clearTimer(timer);
+
+  return classifyTelegramResponse(res);
 }
 
 /**
@@ -273,9 +463,20 @@ export function createTelegramMediaSender(
     // Sin credenciales: fallo local seguro, CERO fetch y CERO bytes en memoria.
     if (creds === null) return { kind: 'permanent', code: 'config_missing' };
 
+    // El teclado se valida ANTES de construir el FormData: un teclado mal
+    // formado no puede costar la copia de 8 MB de un comprobante.
+    let markup: SerializedInlineKeyboard | null = null;
+    if (input.replyMarkup !== undefined) {
+      markup = serializeInlineKeyboard(input.replyMarkup);
+      if (markup === null) return { kind: 'permanent', code: 'invalid_reply_markup' };
+    }
+
     const form = new FormData();
     form.set('chat_id', creds.chatId);
     if (input.caption !== '') form.set('caption', input.caption);
+    // En multipart `reply_markup` viaja como CADENA JSON: es lo que exige la
+    // API, y es la razón de que el serializador devuelva un objeto plano.
+    if (markup !== null) form.set('reply_markup', JSON.stringify(markup));
     // `Blob` sobre una copia de los bytes: `Uint8Array` puede ser una vista de un
     // buffer mayor, y pasarlo tal cual subiría de más.
     form.set(
@@ -307,9 +508,19 @@ export function createTelegramMediaSender(
   }
 
   return {
-    async sendText(text: string, requestedTimeoutMs?: number): Promise<TelegramOutcome> {
+    async sendText(
+      text: string,
+      requestedTimeoutMs?: number,
+      replyMarkup?: TelegramInlineKeyboard,
+    ): Promise<TelegramOutcome> {
       const creds = credentials();
       if (creds === null) return { kind: 'permanent', code: 'config_missing' };
+
+      let markup: SerializedInlineKeyboard | null = null;
+      if (replyMarkup !== undefined) {
+        markup = serializeInlineKeyboard(replyMarkup);
+        if (markup === null) return { kind: 'permanent', code: 'invalid_reply_markup' };
+      }
 
       const controller = new AbortController();
       const timer = setTimer(
@@ -322,10 +533,13 @@ export function createTelegramMediaSender(
         res = await doFetch(`${baseUrl}/bot${creds.token}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          // Sin teclado el `spread` no añade nada y el cuerpo queda EXACTAMENTE
+          // como antes de esta subfase, clave por clave y en el mismo orden.
           body: JSON.stringify({
             chat_id: creds.chatId,
             text,
             disable_web_page_preview: true,
+            ...(markup !== null ? { reply_markup: markup } : {}),
           }),
           signal: controller.signal,
         });
@@ -342,5 +556,273 @@ export function createTelegramMediaSender(
       post('sendPhoto', 'photo', input, requestedTimeoutMs),
     sendDocument: (input, requestedTimeoutMs) =>
       post('sendDocument', 'document', input, requestedTimeoutMs),
+  };
+}
+
+
+// ── EDICIÓN Y RESPUESTA A CALLBACKS (Fase 6D.3.A) ───────────────────────────
+
+/**
+ * Las cuatro operaciones que necesita un mensaje con botones DESPUÉS de
+ * enviarlo. Interfaz aparte por el mismo motivo que `TelegramMediaSender` se
+ * separó de `AlertSender`: quien contesta un callback no necesita —ni debe
+ * heredar— un transporte capaz de subir 8 MB.
+ *
+ * El `chat_id` NO es parámetro de ninguna: sale de la configuración, igual que
+ * en `sendPhoto`. Así un mensaje solo puede editarse en el chat configurado, y
+ * el escalón que compara el chat entrante con el nuestro deja de poder saltarse
+ * por un descuido de cableado.
+ */
+export interface TelegramCallbackSender {
+  /** Mensaje con archivo adjunto: su texto es un `caption`. */
+  editMessageCaption(
+    input: TelegramEditCaptionInput,
+    timeoutMs?: number,
+  ): Promise<TelegramOutcome>;
+  /** Mensaje de solo texto: el de la degradación final. */
+  editMessageText(input: TelegramEditTextInput, timeoutMs?: number): Promise<TelegramOutcome>;
+  /** Cambia SOLO los botones y deja el contenido intacto. */
+  editMessageReplyMarkup(
+    input: TelegramEditReplyMarkupInput,
+    timeoutMs?: number,
+  ): Promise<TelegramOutcome>;
+  /** Para el reloj que gira en el cliente de quien pulsó. */
+  answerCallbackQuery(
+    input: TelegramAnswerCallbackInput,
+    timeoutMs?: number,
+  ): Promise<TelegramOutcome>;
+}
+
+export interface TelegramEditCaptionInput {
+  messageId: number;
+  /**
+   * Puede ir vacío: Telegram lo admite y significa quitar el caption.
+   *
+   * EL TOPE DE 1024 LO GARANTIZA QUIEN LLAMA (`TELEGRAM_CAPTION_MAX_CHARS`).
+   * El transporte no lo valida ni lo recorta, igual que `sendPhoto`.
+   *
+   * Pasarse no degrada con elegancia: Telegram responde 400, aquí sale como
+   * `permanent` y la edición NO ocurre. En la subfase C eso significa que la
+   * decisión queda invisible en el grupo aunque esté escrita en la base.
+   *
+   * Por eso la subfase C tiene que pasar el caption por `fitCaption` DESPUÉS de
+   * añadirle el estado y la advertencia de WhatsApp, nunca antes: lo que se
+   * añade al final es justo lo que puede desbordar el tope.
+   */
+  caption: string;
+  /**
+   * OJO con omitirlo: en una edición, Telegram interpreta la ausencia de
+   * `reply_markup` como «quita el teclado». Para quitarlo a propósito, pasa
+   * `TELEGRAM_KEYBOARD_REMOVED` y que se lea en el sitio de la llamada.
+   */
+  replyMarkup?: TelegramInlineKeyboard;
+}
+
+export interface TelegramEditTextInput {
+  messageId: number;
+  /**
+   * No puede ir vacío: Telegram rechaza un mensaje sin texto.
+   *
+   * EL TOPE DE 4096 LO GARANTIZA QUIEN LLAMA. El transporte no valida ni
+   * recorta, y el modo de fallo es el mismo que el del caption: pasarse es un
+   * 400, la edición no ocurre, y la subfase C debe recortar antes de llamar.
+   */
+  text: string;
+  replyMarkup?: TelegramInlineKeyboard;
+}
+
+export interface TelegramEditReplyMarkupInput {
+  messageId: number;
+  /** Obligatorio: es lo único que hace esta llamada. */
+  replyMarkup: TelegramInlineKeyboard;
+}
+
+export interface TelegramAnswerCallbackInput {
+  /** Identificador OPACO de Telegram. Se manda tal cual; no se transforma. */
+  callbackQueryId: string;
+  /** Se recorta al tope de Telegram; nunca hace fallar la respuesta. */
+  text?: string;
+  /** `true` = modal que hay que cerrar. Ausente o `false` = aviso pasajero. */
+  showAlert?: boolean;
+}
+
+/**
+ * ¿Es un `callback_query_id` utilizable?
+ *
+ * Dos condiciones y ninguna más: que sea cadena y que no esté vacía.
+ *
+ * La versión anterior le ponía además un tope de 64 caracteres y prohibía los
+ * espacios. Las dos reglas eran INVENTADAS. La Bot API documenta
+ * `CallbackQuery.id` como `String` sin máximo; el 64 es el tope de
+ * `callback_data`, un campo distinto, y colarse de uno a otro es exactamente el
+ * error que se cometió.
+ *
+ * El precio de aquella cota no era teórico: un id que no pasara el filtro se
+ * quedaba sin respuesta, y sin respuesta el reloj sigue girando en el cliente
+ * de quien pulsó. Poner una regla propia sobre lo que emite la fuente de verdad
+ * solo puede convertir un formato nuevo en un fallo nuestro.
+ *
+ * El valor es OPACO: no se recorta, no se normaliza y se manda tal cual llegó.
+ */
+function isValidCallbackQueryId(value: string): boolean {
+  return typeof value === 'string' && value !== '';
+}
+
+/**
+ * Crea el emisor de operaciones de callback (Fase 6D.3.A).
+ *
+ * Comparte con los otros dos emisores lo que ya estaba probado: el mismo
+ * `credentials()` fail-closed, el mismo `effectiveTimeoutMs` —un techo por
+ * llamada solo puede ACORTAR—, y la misma `classifyTelegramResponse`, así que
+ * un 429 aquí es `rate_limited` y no un rechazo permanente.
+ *
+ * Ninguna de las cuatro devuelve nada de Telegram salvo el desenlace
+ * clasificado. En particular NO devuelve el `message_id`: esta fase no lo
+ * persiste, y no hacen falta porque el propio callback trae el mensaje.
+ */
+export function createTelegramCallbackSender(
+  config: TelegramConfig,
+  deps: TelegramMediaDeps = {},
+): TelegramCallbackSender {
+  const doFetch =
+    deps.fetch ?? ((url, init) => fetch(url, init) as unknown as Promise<TelegramResponse>);
+  const io = {
+    fetch: doFetch,
+    setTimer: deps.setTimer ?? ((cb: () => void, ms: number) => setTimeout(cb, ms)),
+    clearTimer:
+      deps.clearTimer ?? ((h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>)),
+  };
+  const baseUrl = (config.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const timeoutMs = config.timeoutMs ?? TELEGRAM_CALLBACK_TIMEOUT_MS;
+
+  function credentials(): { token: string; chatId: string } | null {
+    const token = (config.botToken ?? '').trim();
+    const chatId = (config.chatId ?? '').trim();
+    return token === '' || chatId === '' ? null : { token, chatId };
+  }
+
+  /**
+   * Todo lo común a las tres ediciones: credenciales, `message_id` y teclado.
+   *
+   * Devuelve el error YA clasificado o los datos listos. Los tres códigos son
+   * constantes de una lista cerrada: ninguno lleva el valor que lo provocó, así
+   * que un `callback_data` o un chat no pueden salir por un mensaje de error.
+   */
+  function preparar(
+    messageId: number,
+    replyMarkup: TelegramInlineKeyboard | undefined,
+    markupObligatorio: boolean,
+  ):
+    | { ok: true; chatId: string; token: string; markup: SerializedInlineKeyboard | null }
+    | { ok: false; outcome: TelegramOutcome } {
+    const creds = credentials();
+    if (creds === null) {
+      return { ok: false, outcome: { kind: 'permanent', code: 'config_missing' } };
+    }
+    if (!isValidMessageId(messageId)) {
+      return { ok: false, outcome: { kind: 'permanent', code: 'invalid_message_id' } };
+    }
+
+    let markup: SerializedInlineKeyboard | null = null;
+    if (replyMarkup !== undefined) {
+      markup = serializeInlineKeyboard(replyMarkup);
+      if (markup === null) {
+        return { ok: false, outcome: { kind: 'permanent', code: 'invalid_reply_markup' } };
+      }
+    } else if (markupObligatorio) {
+      return { ok: false, outcome: { kind: 'permanent', code: 'invalid_reply_markup' } };
+    }
+
+    return { ok: true, chatId: creds.chatId, token: creds.token, markup };
+  }
+
+  return {
+    async editMessageCaption(input, requestedTimeoutMs) {
+      const p = preparar(input.messageId, input.replyMarkup, false);
+      if (!p.ok) return p.outcome;
+
+      return postJson(
+        `${baseUrl}/bot${p.token}/editMessageCaption`,
+        {
+          chat_id: p.chatId,
+          message_id: input.messageId,
+          caption: input.caption,
+          ...(p.markup !== null ? { reply_markup: p.markup } : {}),
+        },
+        effectiveTimeoutMs(timeoutMs, requestedTimeoutMs),
+        io,
+      );
+    },
+
+    async editMessageText(input, requestedTimeoutMs) {
+      const p = preparar(input.messageId, input.replyMarkup, false);
+      if (!p.ok) return p.outcome;
+      // Telegram rechaza un texto vacío. Se para aquí para que el desenlace sea
+      // el mismo con y sin red, en vez de un `http_400` que parece de Telegram.
+      if (input.text.trim() === '') return { kind: 'permanent', code: 'invalid_text' };
+
+      return postJson(
+        `${baseUrl}/bot${p.token}/editMessageText`,
+        {
+          chat_id: p.chatId,
+          message_id: input.messageId,
+          text: input.text,
+          // Bot API 7.0 sustituyó `disable_web_page_preview` por esto. Se
+          // estrena aquí porque esta función es NUEVA: no hay compatibilidad
+          // que preservar, adoptar el campo moderno no tiene riesgo —la API es
+          // del lado servidor y siempre está al día— y copiar el obsoleto solo
+          // habría propagado la deuda. `sendText` se queda como está: es
+          // preexistente y su cuerpo no puede cambiar.
+          link_preview_options: { is_disabled: true },
+          ...(p.markup !== null ? { reply_markup: p.markup } : {}),
+        },
+        effectiveTimeoutMs(timeoutMs, requestedTimeoutMs),
+        io,
+      );
+    },
+
+    async editMessageReplyMarkup(input, requestedTimeoutMs) {
+      const p = preparar(input.messageId, input.replyMarkup, true);
+      if (!p.ok) return p.outcome;
+
+      return postJson(
+        `${baseUrl}/bot${p.token}/editMessageReplyMarkup`,
+        {
+          chat_id: p.chatId,
+          message_id: input.messageId,
+          reply_markup: p.markup,
+        },
+        effectiveTimeoutMs(timeoutMs, requestedTimeoutMs),
+        io,
+      );
+    },
+
+    async answerCallbackQuery(input, requestedTimeoutMs) {
+      const creds = credentials();
+      if (creds === null) return { kind: 'permanent', code: 'config_missing' };
+
+      // Sin `trim` y sin `?? ''`: el id viaja EXACTAMENTE como llegó. Un
+      // `undefined` no es cadena y lo rechaza la propia comprobación.
+      const id = input.callbackQueryId;
+      if (!isValidCallbackQueryId(id)) {
+        return { kind: 'permanent', code: 'invalid_callback_query_id' };
+      }
+
+      const texto = input.text === undefined ? '' : fitCallbackAnswerText(input.text);
+
+      return postJson(
+        `${baseUrl}/bot${creds.token}/answerCallbackQuery`,
+        {
+          callback_query_id: id,
+          // Los dos opcionales se OMITEN cuando no aportan: un `text: ''` y un
+          // `show_alert: false` son los valores por defecto de Telegram, y
+          // mandarlos solo engorda el cuerpo y el diff de las pruebas.
+          ...(texto !== '' ? { text: texto } : {}),
+          ...(input.showAlert === true ? { show_alert: true } : {}),
+        },
+        effectiveTimeoutMs(timeoutMs, requestedTimeoutMs),
+        io,
+      );
+    },
   };
 }
