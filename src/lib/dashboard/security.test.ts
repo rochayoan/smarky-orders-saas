@@ -57,13 +57,21 @@ describe('seguridad — el dashboard no altera notificaciones ni alertas', () =>
   });
 
   it('20. las Server Actions no tocan order_notifications ni Telegram', () => {
-    const actions = read('../../app/dashboard/actions.ts');
-    expect(actions).not.toMatch(/from\(\s*['"]order_notifications['"]/);
-    expect(actions).not.toMatch(/@\/lib\/alerts|createTelegramAlertSender/);
-    // Y NUNCA el transporte de WhatsApp directamente: el único saliente que sale
-    // del panel va por el puerto de payment-proof, con un texto constante.
-    expect(actions).not.toMatch(/@\/lib\/kapso/);
-    expect(actions).not.toContain('sendText');
+    // 6D.3.B: el cableado de la decisión se extrajo a `decide-attempt.ts`. La
+    // prohibición se comprueba en LOS DOS sitios, no en el que la tenía antes:
+    // si solo se mirara la acción, bastaría con mover una línea al módulo
+    // compartido para saltársela sin que nada se pusiera rojo.
+    for (const src of [
+      read('../../app/dashboard/actions.ts'),
+      read('../payment-proof/decide-attempt.ts'),
+    ]) {
+      expect(src).not.toMatch(/from\(\s*['"]order_notifications['"]/);
+      expect(src).not.toMatch(/@\/lib\/alerts|createTelegramAlertSender/);
+      // Y NUNCA el transporte de WhatsApp directamente: el único saliente que
+      // sale del panel va por el puerto de payment-proof, con texto constante.
+      expect(src).not.toMatch(/@\/lib\/kapso/);
+      expect(src).not.toContain('sendText');
+    }
   });
 
   it('5D.9H: el ÚNICO WhatsApp del panel es el aviso de pago confirmado', () => {
@@ -73,7 +81,13 @@ describe('seguridad — el dashboard no altera notificaciones ni alertas', () =>
     const actions = read('../../app/dashboard/actions.ts');
     const notice = read('../../lib/payment-proof/accepted-notice.ts');
 
-    expect(actions).toContain('createPaymentProofAcceptedNotice');
+    // 6D.3.B: el aviso se enchufa ahora en el flujo compartido y la acción
+    // delega en él. La garantía es la misma —un solo saliente, por el puerto de
+    // payment-proof— y se comprueba en el sitio donde el cableado vive hoy.
+    expect(actions).toContain('decidePaymentAttempt');
+    expect(read('../payment-proof/decide-attempt.ts')).toContain(
+      'createPaymentProofAcceptedNotice',
+    );
     // `updateOrderStatusAction` sigue sin mandar nada: el aviso cuelga de
     // `notifyAccepted`, que solo existe en la revisión de comprobantes.
     const estado = actions.slice(

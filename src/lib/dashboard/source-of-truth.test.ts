@@ -90,10 +90,17 @@ describe('§6 — ningún flujo activo escribe `payment_proofs.review_status`', 
 
   it('la Server Action de decisión escribe SOLO por `decide_payment_attempt`', () => {
     const actions = codigo(join(PROYECTO, 'src/app/dashboard/actions.ts'));
+    // 6D.3.B: el puerto se construye en el flujo compartido y la acción delega.
+    // La regla no se mueve: se escribe por `decide_payment_attempt` y por nada
+    // más. Se exige en los DOS archivos para que la prohibición no se pueda
+    // esquivar cambiando de sitio la línea.
+    const compartido = codigo(join(PROYECTO, 'src/lib/payment-proof/decide-attempt.ts'));
 
     expect(actions).toContain('reviewPaymentAttemptAction');
-    expect(actions).toContain('createSupabaseAttemptReviewPort');
+    expect(actions).toContain('decidePaymentAttempt');
+    expect(compartido).toContain('createSupabaseAttemptReviewPort');
     expect(actions).not.toContain('createSupabaseProofReviewPort');
+    expect(compartido).not.toContain('createSupabaseProofReviewPort');
   });
 });
 

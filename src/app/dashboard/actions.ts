@@ -13,7 +13,6 @@ import {
 import { createOrdersRepository } from '@/lib/dashboard/orders-repository';
 import { createSupabaseOrdersDataSource } from '@/lib/dashboard/data-source';
 import {
-  createSupabaseAttemptReviewPort,
   createSupabaseProofAssignmentPort,
   UNASSIGNED_TRAY_LIMIT,
 } from '@/lib/dashboard/proofs-data-source';
@@ -26,15 +25,11 @@ import {
 import {
   ATTEMPT_ID_PATTERN,
   isAttemptDecision,
-  reviewPaymentAttempt,
   type AttemptDecision,
   type AttemptNotification,
   type AttemptReviewFailure,
 } from '@/lib/dashboard/attempt-review';
-import {
-  createPaymentProofAcceptedNotice,
-  createPaymentProofRejectedNotice,
-} from '@/lib/payment-proof/service';
+import { decidePaymentAttempt } from '@/lib/payment-proof/decide-attempt';
 import type { PaymentProofReviewStatus } from '@/types/database';
 
 export interface LoginState {
@@ -132,6 +127,19 @@ export type ReviewAttemptActionResult =
  *
  * `attemptId` es un handle, no una credencial: la sesion se comprueba ANTES de
  * leerlo, y la autorizacion no depende en ningun momento de conocer el UUID.
+ *
+ * ── 6D.3.B: el cableado se fue; la frontera se queda ────────────────────────
+ *
+ * Desde la subfase B, la decision en si la ejecuta `decidePaymentAttempt`, que
+ * comparte con el futuro webhook de Telegram. Lo que sigue aqui es exactamente
+ * lo que NO es del dominio: la sesion del panel, la forma de la entrada, la
+ * revalidacion de la ruta de Next y la traduccion al contrato que ya consume el
+ * navegador. El contrato de esta accion no cambia en nada.
+ *
+ * `repeated` se recibe y se TIRA a proposito. El panel no lo necesitaba antes y
+ * no lo necesita ahora: lo que muestra es que el pago quedo decidido y si hubo
+ * aviso. Quien si lo necesita es Telegram, para no escribir «confirmado ahora»
+ * sobre una decision que se tomo ayer.
  */
 export async function reviewPaymentAttemptAction(
   attemptId: string,
@@ -143,24 +151,12 @@ export async function reviewPaymentAttemptAction(
     return { ok: false, reason: 'not_found', current: null };
   }
 
+  // El `try` se queda aunque `decidePaymentAttempt` no lance: lo que puede
+  // fallar aqui dentro es `revalidatePath`, y antes de la extraccion ese fallo
+  // ya salia como `error`. Quitarlo cambiaria lo que ve el navegador en un caso
+  // que esta subfase no tiene por que tocar.
   try {
-    const outcome = await reviewPaymentAttempt(
-      { attemptId, decision },
-      {
-        port: createSupabaseAttemptReviewPort(),
-        clock: () => new Date(),
-        // Solo se invoca cuando ESTE CAS gano por primera vez con `accepted`.
-        // El telefono lo pone el servidor —sale de la fila que el CAS gano— y
-        // nunca vuelve en la respuesta: aqui entra y aqui muere.
-        notifyAccepted: (customerPhone) =>
-          createPaymentProofAcceptedNotice().notify(customerPhone),
-        // Lo mismo para `rejected` (5D.9K). Las fabricas se construyen DENTRO
-        // de cada lambda y no antes: asi la decision que no toca no abre
-        // cliente de Supabase ni de Kapso.
-        notifyRejected: (customerPhone) =>
-          createPaymentProofRejectedNotice().notify(customerPhone),
-      },
-    );
+    const outcome = await decidePaymentAttempt({ attemptId, decision });
 
     if (outcome.ok) {
       revalidatePath('/dashboard');
@@ -171,6 +167,11 @@ export async function reviewPaymentAttemptAction(
         notification: outcome.notification,
       };
     }
+
+    // Un fallo de persistencia sale SIN `current`, igual que antes: no se
+    // conoce el estado vigente y decir `null` afirmaria que no hay ninguno.
+    if (outcome.reason === 'error') return { ok: false, reason: 'error' };
+
     return { ok: false, reason: outcome.reason, current: outcome.current };
   } catch {
     // Error de base sanitizado: nunca se expone SQL ni stack al navegador.
