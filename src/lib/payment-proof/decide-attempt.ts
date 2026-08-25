@@ -35,10 +35,20 @@ import {
  * ── Qué NO se movió, y por qué ──────────────────────────────────────────────
  *
  * La autenticación, la validación de entrada y `revalidatePath` se quedan en la
- * Server Action. No son del dominio: la sesión del panel no significa nada para
- * un callback de Telegram, que se autoriza por lista de usuarios, y revalidar
- * una ruta de Next no tiene sentido fuera de Next. Subirlas aquí obligaría al
- * webhook a fingir una sesión para poder decidir.
+ * Server Action. No son del dominio, y sobre todo: cada frontera se autoriza de
+ * una forma distinta, así que no hay una sola comprobación que subir aquí.
+ *
+ *   PANEL     sesión del dashboard: cookie firmada y contraseña compartida.
+ *   TELEGRAM  cuatro puertas encadenadas (6D.3.E) — el secreto del webhook en
+ *             la cabecera, el chat configurado, la firma HMAC del `callback_data`
+ *             y la MEMBRESÍA ACTUAL en el supergrupo, consultada a Telegram en
+ *             cada pulsación.
+ *
+ * La sesión del panel no significa nada para un callback de Telegram, y la
+ * membresía de un grupo no significa nada para el panel. Subir cualquiera de
+ * las dos aquí obligaría a la otra frontera a fingirla para poder decidir.
+ *
+ * Y `revalidatePath` no tiene sentido fuera de Next.
  *
  * ── Lo que este módulo garantiza ────────────────────────────────────────────
  *

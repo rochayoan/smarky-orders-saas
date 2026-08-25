@@ -99,6 +99,29 @@ export const TELEGRAM_CALLBACK_ANSWER_MAX_CHARS = 200;
 export const TELEGRAM_CALLBACK_TIMEOUT_MS = 5_000;
 
 /**
+ * Timeout de la consulta de membresía (Fase 6D.3.E). MÁS CORTO que el resto.
+ *
+ * Es lo primero que corre y ocurre en TODAS las pulsaciones, así que su coste
+ * se suma al de todo lo que venga después. Tres segundos es lo mínimo razonable
+ * para un GET a la Bot API y lo máximo que conviene anteponer a un ACK: hasta
+ * que `answerCallbackQuery` sale, el cliente de quien pulsó sigue girando.
+ *
+ * ── Lo que este número NO garantiza ─────────────────────────────────────────
+ *
+ * NO hace que el webhook quepa en su `maxDuration`. Las ramas que deciden
+ * llaman además a la RPC `decide_payment_attempt` y al aviso de WhatsApp, y
+ * ninguna de las dos tiene techo demostrado aquí: la RPC va por el cliente de
+ * Supabase, sin `AbortSignal`, y el envío de Kapso trae su propio plazo, más
+ * largo que este. Sumar solo los timeouts de Telegram y concluir que el
+ * conjunto cabe sería una cuenta incompleta.
+ *
+ * El presupuesto extremo a extremo es un problema abierto y se trata aparte.
+ * Lo que sí depende de esta constante es que la verificación no se eternice, y
+ * eso está probado por comportamiento en `telegram.test.ts`.
+ */
+export const TELEGRAM_MEMBERSHIP_TIMEOUT_MS = 3_000;
+
+/**
  * Un botón: SOLO texto y `callback_data`.
  *
  * Telegram admite muchos más campos —`url`, `web_app`, `switch_inline_query`,
@@ -823,6 +846,179 @@ export function createTelegramCallbackSender(
         effectiveTimeoutMs(timeoutMs, requestedTimeoutMs),
         io,
       );
+    },
+  };
+}
+
+// ── MEMBRESÍA DEL SUPERGRUPO (Fase 6D.3.E) ──────────────────────────────────
+
+/**
+ * Los estados de `ChatMember` que significan «está dentro AHORA».
+ *
+ * `restricted` está en la lista pero NO autoriza por sí solo: un usuario
+ * silenciado sigue siendo miembro, y uno que se fue mientras tenía una
+ * restricción activa conserva ese mismo `status` con `is_member: false`. El
+ * campo que separa los dos casos es `is_member`, no el estado.
+ */
+export type TelegramMemberStatus = 'creator' | 'administrator' | 'member' | 'restricted';
+
+/**
+ * Pertenencia YA clasificada y saneada. Nunca lleva nada del cuerpo de Telegram.
+ *
+ * Los tres casos son DISTINTOS a propósito, y confundirlos es el fallo que este
+ * tipo existe para impedir:
+ *
+ *   member       Telegram respondió y dice que sí.
+ *   not_member   Telegram respondió y dice que no. Rechazo VERIFICADO.
+ *   unverified   no lo sabemos. Ni autoriza ni afirma que la persona esté fuera.
+ *
+ * Un error de red es `unverified`, jamás `member`. Y tampoco `not_member`: a
+ * quien no pudimos verificar no se le dice que no pertenece al grupo, porque
+ * probablemente sí pertenece y el problema es nuestro.
+ */
+export type TelegramMembership =
+  | { kind: 'member'; status: TelegramMemberStatus }
+  | {
+      kind: 'not_member';
+      /** Vocabulario CERRADO. Nunca el `status` crudo que vino en la respuesta. */
+      reason: 'left' | 'kicked' | 'restricted_not_member' | 'unknown_status';
+    }
+  | { kind: 'unverified'; code: string };
+
+export interface TelegramMembershipChecker {
+  /**
+   * ¿Pertenece esta persona al chat CONFIGURADO?
+   *
+   * El `chat_id` no es parámetro: sale de la configuración, igual que en el
+   * emisor de callbacks. Así la pregunta no se puede hacer sobre un chat que
+   * venga en el update, que es exactamente la forma de que alguien se autorice
+   * a sí mismo desde un grupo suyo.
+   */
+  check(userId: number, timeoutMs?: number): Promise<TelegramMembership>;
+}
+
+/**
+ * Traduce el cuerpo de `getChatMember` al veredicto saneado.
+ *
+ * PRIVADA a propósito: la única forma de llegar aquí es haber hecho la consulta
+ * de verdad. Exportarla permitiría a otro módulo «clasificar» un objeto que se
+ * inventó él mismo, y eso es una autorización sin Telegram de por medio.
+ *
+ * Un `status` que no conocemos se trata como NO miembro —fail-closed—, y se
+ * registra como `unknown_status` sin copiar la cadena recibida: un valor nuevo
+ * de Telegram no tiene por qué acabar en nuestros logs.
+ */
+function classifyChatMember(body: unknown): TelegramMembership {
+  const raiz = asRecord(body);
+  if (raiz === null || raiz.ok !== true) return { kind: 'unverified', code: 'not_ok' };
+
+  const miembro = asRecord(raiz.result);
+  if (miembro === null) return { kind: 'unverified', code: 'unreadable' };
+
+  const status = miembro.status;
+  if (typeof status !== 'string') return { kind: 'unverified', code: 'unreadable' };
+
+  if (status === 'creator' || status === 'administrator' || status === 'member') {
+    return { kind: 'member', status };
+  }
+
+  // El único estado ambiguo de la API: mismo `status` para dentro y para fuera.
+  if (status === 'restricted') {
+    return miembro.is_member === true
+      ? { kind: 'member', status: 'restricted' }
+      : { kind: 'not_member', reason: 'restricted_not_member' };
+  }
+
+  if (status === 'left') return { kind: 'not_member', reason: 'left' };
+  if (status === 'kicked') return { kind: 'not_member', reason: 'kicked' };
+  return { kind: 'not_member', reason: 'unknown_status' };
+}
+
+/**
+ * Crea el verificador de membresía (Fase 6D.3.E).
+ *
+ * Comparte con los otros emisores exactamente lo que ya estaba probado: el
+ * mismo fail-closed sin credenciales, el mismo `effectiveTimeoutMs` y la misma
+ * `classifyTelegramResponse`, de modo que un 429 aquí no se confunde con un
+ * rechazo permanente ni con una respuesta de Telegram que diga que no.
+ *
+ * La diferencia con los demás: aquí SÍ hace falta el cuerpo de la respuesta, no
+ * solo su desenlace. Por eso el 200 se lee aparte y todo lo que no es 200 se
+ * delega en la clasificación de siempre, que en esta superficie colapsa entera
+ * a `unverified`: sea 403, 429 o 500, lo que no sabemos no autoriza.
+ */
+export function createTelegramMembershipChecker(
+  config: TelegramConfig,
+  deps: TelegramMediaDeps = {},
+): TelegramMembershipChecker {
+  const doFetch =
+    deps.fetch ?? ((url, init) => fetch(url, init) as unknown as Promise<TelegramResponse>);
+  const setTimer = deps.setTimer ?? ((cb: () => void, ms: number) => setTimeout(cb, ms));
+  const clearTimer =
+    deps.clearTimer ?? ((h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>));
+  const baseUrl = (config.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const timeoutMs = config.timeoutMs ?? TELEGRAM_MEMBERSHIP_TIMEOUT_MS;
+
+  return {
+    async check(userId, requestedTimeoutMs): Promise<TelegramMembership> {
+      const token = (config.botToken ?? '').trim();
+      const chatId = (config.chatId ?? '').trim();
+      // Sin credenciales: fallo local seguro, CERO fetch. Y `unverified`, no
+      // `not_member`: que a nosotros nos falte una variable no dice nada sobre
+      // si esa persona está en el grupo.
+      if (token === '' || chatId === '') return { kind: 'unverified', code: 'config_missing' };
+
+      // El id ya viene validado por el parseo del update. Se vuelve a mirar
+      // porque de aquí sale un cuerpo HTTP: un `NaN` acabaría serializado como
+      // `null` y Telegram respondería sobre otra cosa.
+      if (!Number.isSafeInteger(userId) || userId <= 0) {
+        return { kind: 'unverified', code: 'invalid_user_id' };
+      }
+
+      const controller = new AbortController();
+      const timer = setTimer(
+        () => controller.abort(),
+        effectiveTimeoutMs(timeoutMs, requestedTimeoutMs),
+      );
+
+      let res: TelegramResponse;
+      try {
+        // La URL lleva SOLO base y token. El usuario va en el cuerpo JSON:
+        // nada de lo que llega en el callback se concatena a una ruta.
+        res = await doFetch(`${baseUrl}/bot${token}/getChatMember`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId, user_id: userId }),
+          signal: controller.signal,
+        });
+      } catch {
+        clearTimer(timer);
+        return {
+          kind: 'unverified',
+          code: controller.signal.aborted ? 'timeout' : 'network_error',
+        };
+      }
+      clearTimer(timer);
+
+      if (res.status !== 200) {
+        const outcome = await classifyTelegramResponse(res);
+        return {
+          kind: 'unverified',
+          code:
+            outcome.kind === 'permanent' || outcome.kind === 'transient'
+              ? outcome.code
+              : outcome.kind,
+        };
+      }
+
+      let body: unknown;
+      try {
+        body = await res.json();
+      } catch {
+        return { kind: 'unverified', code: 'unreadable' };
+      }
+
+      return classifyChatMember(body);
     },
   };
 }

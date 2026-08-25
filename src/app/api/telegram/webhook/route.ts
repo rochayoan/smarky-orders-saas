@@ -4,9 +4,11 @@ import { safeCompare } from '@/lib/security/compare';
 import {
   createTelegramCallbackSender,
   createTelegramMediaSender,
+  createTelegramMembershipChecker,
   TELEGRAM_CAPTION_MAX_CHARS,
   TELEGRAM_KEYBOARD_REMOVED,
   type TelegramCallbackSender,
+  type TelegramMembership,
   type TelegramOutcome,
 } from '@/lib/alerts/telegram';
 import { decidePaymentAttempt } from '@/lib/payment-proof/decide-attempt';
@@ -15,9 +17,10 @@ import { parseCallbackToken, type CallbackAction } from '@/lib/telegram/callback
 import { parseCallbackUpdate, type TelegramCallback } from '@/lib/telegram/callback-update';
 import {
   ACK_ACCION_INVALIDA,
-  ACK_NO_AUTORIZADO,
+  ACK_NO_ES_MIEMBRO,
   ACK_PROCESANDO,
   ACK_SIN_CUERPO,
+  ACK_SIN_VERIFICAR,
   applyDecisionToCaption,
   confirmKeyboard,
   decisionForAction,
@@ -31,12 +34,34 @@ import {
 /**
  * POST /api/telegram/webhook — decidir un comprobante desde el grupo (6D.3.C).
  *
- * ── Esta ruta nace INERTE ───────────────────────────────────────────────────
+ * ── Quién puede decidir: el grupo, no una lista (6D.3.E) ────────────────────
  *
- * Existe, se despliega y no hace nada, por tres razones a la vez: los avisos
- * todavía no llevan botones (subfase D), el webhook no está registrado en
- * Telegram, y sin las cinco variables completas todo termina en 401 antes de
- * leer el cuerpo. Cualquiera de las tres basta; están las tres.
+ * La autorización NO es una variable de entorno con ids. Es la membresía ACTUAL
+ * del supergrupo, y se le pregunta a Telegram en CADA pulsación —también en la
+ * confirmación final, no solo en la primera—. Dos consecuencias buscadas:
+ *
+ *   · quien entra al grupo puede decidir sin que nadie toque una variable;
+ *   · quien sale o es expulsado pierde el acceso en el acto, incluso entre el
+ *     primer toque y la confirmación.
+ *
+ * El chat que se consulta sale SIEMPRE de la configuración. Preguntar por el
+ * chat que viene en el update sería dejar que cualquiera se autorice desde un
+ * grupo propio donde él mismo es administrador.
+ *
+ * ── El orden de las ocho puertas ────────────────────────────────────────────
+ *
+ *   1 configuración      → 401, sin leer el cuerpo
+ *   2 secreto del header → 401, sin leer el cuerpo
+ *   3 cuerpo JSON        → 200
+ *   4 forma del callback → 200
+ *   5 chat configurado   → 200, sin responder
+ *   6 firma del botón    → 200, aviso genérico
+ *   7 membresía ACTUAL   → 200, aviso claro                    ← 6D.3.E
+ *   8 la acción
+ *
+ * La firma va ANTES que la membresía a propósito: verificar a alguien cuesta
+ * una llamada a Telegram, y un `callback_data` que ya sabemos falso no merece
+ * gastarla. Al revés, además, permitiría provocar tráfico saliente con basura.
  *
  * ── No hay una segunda implementación de decisiones ─────────────────────────
  *
@@ -80,6 +105,35 @@ function recibido(): Response {
 /** Etiqueta corta del desenlace del transporte, para el log. Nunca el cuerpo. */
 function clasificar(outcome: TelegramOutcome): string {
   return outcome.kind;
+}
+
+/**
+ * ¿Sigue esta persona dentro del grupo configurado? (Fase 6D.3.E)
+ *
+ * El verificador se construye con el chat de la CONFIGURACIÓN. El único dato
+ * del callback que entra es el id de quien pulsó, y entra como número en el
+ * cuerpo JSON: no se concatena a ninguna URL.
+ *
+ * El `try` no es decoración. Sin él, una excepción del transporte subiría al
+ * `catch` general de la ruta, que responde 200 y NO contesta el callback: quien
+ * pulsó se quedaría con el reloj girando sin saber nunca qué pasó. Aquí se
+ * convierte en `unverified`, que es la verdad —no pudimos comprobarlo— y que
+ * además tiene un aviso que enseñarle.
+ */
+async function verificarMembresia(
+  config: CallbackConfig,
+  telegramUserId: number,
+): Promise<TelegramMembership> {
+  const verificador = createTelegramMembershipChecker({
+    botToken: config.botToken,
+    chatId: config.chatId,
+  });
+
+  try {
+    return await verificador.check(telegramUserId);
+  } catch {
+    return { kind: 'unverified', code: 'threw' };
+  }
 }
 
 /**
@@ -278,33 +332,24 @@ export async function POST(request: Request): Promise<Response> {
       return recibido();
     }
 
-    // ── 7 · La persona ──────────────────────────────────────────────────────
-    if (!config.allowedUserIds.has(callback.telegramUserId)) {
-      const r = await sender.answerCallbackQuery({
-        callbackQueryId: callback.callbackQueryId,
-        text: ACK_NO_AUTORIZADO,
-        showAlert: true,
-      });
-      log.warn('telegram_callback_denied', {
-        reason: 'user_not_allowed',
-        telegram_user_id: callback.telegramUserId,
-        transport: clasificar(r),
-      });
-      return recibido();
-    }
-
-    // ── 8 · La firma del botón ──────────────────────────────────────────────
+    // ── 6 · La firma del botón ──────────────────────────────────────────────
+    //
+    // ANTES de preguntar por la membresía (6D.3.E): verificar a una persona
+    // cuesta una llamada a Telegram, y un token que ya sabemos falso no la vale.
     const token = parseCallbackToken(callback.callbackData, config.callbackSecret);
     if (!token.ok) {
       // ── Se responde, con un aviso GENÉRICO (hardening M2) ─────────────────
       //
-      // Quien llega hasta aquí ya pasó el secreto del webhook, el chat y la
-      // lista de autorizados: es tu gente, con un botón que ya no vale —secreto
+      // Quien llega hasta aquí ya pasó el secreto del webhook y el chat: está
+      // pulsando un botón de NUESTRO grupo, con un dato que ya no vale —secreto
       // rotado, formato viejo—. Dejarle el reloj girando no protege nada, y
       // esta es la razón: quien pudiera probar tokens ya distingue el válido
       // del inválido mirando si el mensaje del grupo se edita. El canal lateral
       // es público en el propio chat, así que callar cuesta usabilidad y no
       // compra confidencialidad.
+      //
+      // Que la membresía todavía no se haya comprobado no afloja nada: el aviso
+      // es el mismo para todos y no revela si esa persona sigue en el grupo.
       //
       // El texto no menciona la firma. Dice que la acción no vale, que es
       // cierto sea cual sea el motivo.
@@ -334,7 +379,50 @@ export async function POST(request: Request): Promise<Response> {
       return recibido();
     }
 
-    // ── 9 · Y solo ahora, el flujo ──────────────────────────────────────────
+    // ── 7 · La membresía ACTUAL del grupo (6D.3.E) ──────────────────────────
+    //
+    // En CADA pulsación, incluida la confirmación final. Ese «cada» es la
+    // función entera: alguien expulsado entre el primer toque y el segundo
+    // encuentra la puerta cerrada en el segundo, que es justo el hueco que una
+    // comprobación hecha una sola vez dejaría abierto.
+    const membresia = await verificarMembresia(config, callback.telegramUserId);
+    if (membresia.kind !== 'member') {
+      // Un fallo de verificación NO dice que la persona esté fuera: dice que no
+      // lo sabemos. Los dos textos son distintos porque los dos hechos lo son, y
+      // porque uno invita a reintentar y el otro no.
+      const texto = membresia.kind === 'not_member' ? ACK_NO_ES_MIEMBRO : ACK_SIN_VERIFICAR;
+
+      let transport = 'skipped';
+      try {
+        transport = clasificar(
+          await sender.answerCallbackQuery({
+            callbackQueryId: callback.callbackQueryId,
+            text: texto,
+            showAlert: true,
+          }),
+        );
+      } catch {
+        // Avisar es cortesía; que falle no cambia el desenlace. Lo que importa
+        // ya ocurrió: NO se decidió nada.
+        transport = 'threw';
+      }
+
+      // El `attempt_id` sí puede registrarse: la firma ya está verificada, así
+      // que es un identificador nuestro y no texto de quien pulsó.
+      log.warn('telegram_callback_denied', {
+        reason:
+          membresia.kind === 'not_member'
+            ? `not_member_${membresia.reason}`
+            : `unverified_${membresia.code}`,
+        action: token.action,
+        attempt_id: token.attemptId,
+        telegram_user_id: callback.telegramUserId,
+        transport,
+      });
+      return recibido();
+    }
+
+    // ── 8 · Y solo ahora, el flujo ──────────────────────────────────────────
     const { outcome, transport } = await ejecutar(
       sender,
       config,
@@ -347,6 +435,8 @@ export async function POST(request: Request): Promise<Response> {
       action: token.action,
       attempt_id: token.attemptId,
       telegram_user_id: callback.telegramUserId,
+      // De una unión CERRADA nuestra, no la cadena que vino en la respuesta.
+      member_status: membresia.status,
       outcome,
       transport,
     });

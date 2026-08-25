@@ -3,10 +3,20 @@
  *
  * ── Por qué es un módulo y no cuatro líneas dentro de la ruta ───────────────
  *
- * Porque decide QUIÉN puede mover dinero. La lista de usuarios, el mínimo del
- * secreto HMAC y el alfabeto que Telegram admite en el header son reglas de
- * seguridad con casos borde —espacios, duplicados, un elemento inválido entre
- * válidos— y enterradas en un handler no se pueden probar de una en una.
+ * Porque decide si la superficie está ABIERTA. El mínimo del secreto HMAC, el
+ * alfabeto que Telegram admite en el header y la independencia entre secretos
+ * son reglas de seguridad con casos borde, y enterradas en un handler no se
+ * pueden probar de una en una.
+ *
+ * ── Ya no dice QUIÉN puede decidir (6D.3.E) ────────────────────────────────
+ *
+ * Hasta la subfase D esto guardaba una lista de ids autorizados. La lista se
+ * eliminó entera: quién puede decidir lo responde Telegram con la membresía
+ * ACTUAL del supergrupo, en cada pulsación. Una lista en una variable de
+ * entorno describe el grupo tal como era el día que alguien la escribió, y
+ * quien se va del grupo seguía autorizado hasta que un humano se acordara.
+ *
+ * Lo que queda aquí decide si HAY superficie; quién la usa se pregunta después.
  *
  * No lee `process.env`: recibe el objeto ya validado por `env.ts`, que sigue
  * siendo el único sitio del proyecto que toca el entorno.
@@ -35,17 +45,18 @@ export const CALLBACK_SECRET_MIN_CHARS = 32;
 /** Id de chat de Telegram: entero decimal, negativo en grupos y supergrupos. */
 const CHAT_ID_OK = /^-?[0-9]{1,20}$/;
 
-/** Entero decimal positivo, sin signo ni ceros a la izquierda de más. */
-const USER_ID_OK = /^[0-9]{1,19}$/;
-
 export interface CallbackConfig {
   botToken: string;
-  /** Como CADENA: se compara con `String(chat.id)` y así no hay precisión que perder. */
+  /**
+   * Como CADENA: se compara con `String(chat.id)` y así no hay precisión que perder.
+   *
+   * Es el chat del GRUPO, y desde 6D.3.E también el chat cuya membresía se
+   * consulta. Nunca es el id de una persona: un `user_id` no es negativo y no
+   * sale jamás de aquí, sino de `callback_query.from.id`.
+   */
   chatId: string;
   webhookSecret: string;
   callbackSecret: string;
-  /** Deduplicada. Vacía es imposible: una lista vacía invalida la configuración. */
-  allowedUserIds: ReadonlySet<number>;
 }
 
 /** Las variables que hacen falta. Se pide el objeto, nunca `process.env`. */
@@ -54,43 +65,12 @@ export interface CallbackEnv {
   TELEGRAM_CHAT_ID?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_CALLBACK_SECRET?: string;
-  TELEGRAM_ALLOWED_USER_IDS?: string;
-}
-
-/**
- * Analiza la lista de usuarios autorizados.
- *
- * Admite espacios ALREDEDOR de cada elemento y nada más. Cada uno tiene que ser
- * un entero decimal positivo y representable en JavaScript.
- *
- * Un solo elemento inválido invalida la lista ENTERA, y no se descarta en
- * silencio. Una lista que se autolimpia es peor que ninguna: un dedo torcido al
- * escribir una coma dejaría autorizada a media plantilla sin que nada avisara.
- */
-export function parseAllowedUserIds(raw: string | undefined): ReadonlySet<number> | null {
-  if (typeof raw !== 'string') return null;
-  const crudo = raw.trim();
-  if (crudo === '') return null;
-
-  const ids = new Set<number>();
-  for (const parte of crudo.split(',')) {
-    const texto = parte.trim();
-    if (!USER_ID_OK.test(texto)) return null;
-
-    const id = Number(texto);
-    if (!Number.isSafeInteger(id) || id <= 0) return null;
-
-    // El `Set` deduplica solo; repetir un id es redundante, no un error.
-    ids.add(id);
-  }
-
-  return ids.size === 0 ? null : ids;
 }
 
 /**
  * Lee la configuración completa, o `null` si falta o no encaja cualquier pieza.
  *
- * Nada de lo que devuelve debe acabar en un log: son las cinco credenciales de
+ * Nada de lo que devuelve debe acabar en un log: son las cuatro credenciales de
  * esta superficie juntas en un objeto.
  */
 export function readCallbackConfig(env: CallbackEnv): CallbackConfig | null {
@@ -119,8 +99,5 @@ export function readCallbackConfig(env: CallbackEnv): CallbackConfig | null {
   if (callbackSecret === botToken) return null;
   if (callbackSecret === webhookSecret) return null;
 
-  const allowedUserIds = parseAllowedUserIds(env.TELEGRAM_ALLOWED_USER_IDS);
-  if (allowedUserIds === null) return null;
-
-  return { botToken, chatId, webhookSecret, callbackSecret, allowedUserIds };
+  return { botToken, chatId, webhookSecret, callbackSecret };
 }

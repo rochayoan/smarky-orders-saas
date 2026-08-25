@@ -1,12 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  parseAllowedUserIds,
-  readCallbackConfig,
-  CALLBACK_SECRET_MIN_CHARS,
-  type CallbackEnv,
-} from './callback-config';
+import { readCallbackConfig, CALLBACK_SECRET_MIN_CHARS, type CallbackEnv } from './callback-config';
 
 /**
  * CONFIGURACIÓN FAIL-CLOSED.
@@ -17,22 +13,47 @@ import {
  */
 
 const SECRETO_CALLBACK = 'clave-hmac-de-callbacks-con-32-o-mas';
+
+/** Supergrupo: el `-100…` que Telegram asigna al convertir un grupo. */
+const CHAT_SUPERGRUPO = '-1001234567890';
+
 const COMPLETO: CallbackEnv = {
   TELEGRAM_BOT_TOKEN: '123456:AA-token-del-bot',
-  TELEGRAM_CHAT_ID: '-1001234567890',
+  TELEGRAM_CHAT_ID: CHAT_SUPERGRUPO,
   TELEGRAM_WEBHOOK_SECRET: 'secreto-de-header_ABC-123',
   TELEGRAM_CALLBACK_SECRET: SECRETO_CALLBACK,
-  TELEGRAM_ALLOWED_USER_IDS: '123456789',
 };
 
 describe('readCallbackConfig — el camino completo', () => {
-  it('con las cinco variables devuelve la configuración', () => {
+  it('con las cuatro variables devuelve la configuración', () => {
     const c = readCallbackConfig(COMPLETO);
 
     expect(c).not.toBeNull();
-    expect(c?.chatId).toBe('-1001234567890');
+    expect(c?.chatId).toBe(CHAT_SUPERGRUPO);
     expect(c?.callbackSecret).toBe(SECRETO_CALLBACK);
-    expect([...(c?.allowedUserIds ?? [])]).toEqual([123456789]);
+  });
+
+  it('6D.3.E · SIN lista de usuarios la configuración es VÁLIDA', () => {
+    // El corazón de la subfase: cuatro variables bastan. Antes, este mismo
+    // objeto —sin `TELEGRAM_ALLOWED_USER_IDS`— devolvía `null` y dejaba el
+    // webhook respondiendo 401 a todo.
+    expect(Object.keys(COMPLETO)).toHaveLength(4);
+    expect(readCallbackConfig(COMPLETO)).not.toBeNull();
+
+    // Y ponerla no cambia nada: la configuración ya no la mira.
+    const conVariableFantasma = { ...COMPLETO, TELEGRAM_ALLOWED_USER_IDS: '999' } as CallbackEnv;
+    expect(readCallbackConfig(conVariableFantasma)).toEqual(readCallbackConfig(COMPLETO));
+  });
+
+  it('la configuración NO expone ninguna lista de usuarios', () => {
+    // Igualdad exacta de claves: si alguien vuelve a meter un campo de
+    // autorización por identidad, esto falla en vez de aceptarlo en silencio.
+    expect(Object.keys(readCallbackConfig(COMPLETO) ?? {}).sort()).toEqual([
+      'botToken',
+      'callbackSecret',
+      'chatId',
+      'webhookSecret',
+    ]);
   });
 
   it('el secreto HMAC NO se recorta ni se normaliza', () => {
@@ -50,7 +71,6 @@ describe('readCallbackConfig — cada pieza que falta cierra la puerta', () => {
       'TELEGRAM_CHAT_ID',
       'TELEGRAM_WEBHOOK_SECRET',
       'TELEGRAM_CALLBACK_SECRET',
-      'TELEGRAM_ALLOWED_USER_IDS',
     ];
     for (const clave of claves) {
       expect(readCallbackConfig({ ...COMPLETO, [clave]: undefined }), clave).toBeNull();
@@ -124,54 +144,47 @@ describe('TELEGRAM_CALLBACK_SECRET — independiente y con mínimo propio', () =
   });
 });
 
-describe('parseAllowedUserIds', () => {
-  it('uno solo, que es como arranca V1', () => {
-    expect([...(parseAllowedUserIds('123456789') ?? [])]).toEqual([123456789]);
-  });
+describe('6D.3.E · la lista de usuarios se fue del proyecto ENTERO', () => {
+  /**
+   * Sustituye a las siete pruebas de `parseAllowedUserIds`.
+   *
+   * No se afloja nada: aquella función ya no existe, y probar que un parser
+   * eliminado parsea bien sería probar código muerto. Lo que ocupa su sitio es
+   * una afirmación MÁS fuerte —que no queda ni un rastro de la variable en
+   * `src/`— porque el modo de fallo que importa ahora es el contrario: que
+   * alguien reintroduzca una lista manual y la haga convivir con la membresía,
+   * dejando dos verdades sobre quién puede decidir.
+   *
+   * La ÚNICA aparición permitida es la de este archivo, donde se usa justo para
+   * demostrar que poner la variable no cambia el resultado.
+   */
+  it('ni la variable, ni el parser, ni el campo: solo este test los nombra', () => {
+    // Los tres nombres en UN solo recorrido, y no por comodidad: el patrón se
+    // escribe en este archivo, así que cualquier búsqueda de estos nombres se
+    // encuentra a sí misma. Con una única lista esperada eso es una constante
+    // conocida —esta ruta— en vez de una excepción que haya que ir repitiendo.
+    const raiz = fileURLToPath(new URL('../..', import.meta.url));
+    const pendientes = [raiz];
+    const usos: string[] = [];
 
-  it('varios, con espacios alrededor de cada elemento', () => {
-    expect([...(parseAllowedUserIds(' 1 , 22,333 ,4444 ') ?? [])]).toEqual([1, 22, 333, 4444]);
-  });
-
-  it('deduplica sin quejarse: repetir un id es redundante, no un error', () => {
-    expect([...(parseAllowedUserIds('7,7,7,8') ?? [])]).toEqual([7, 8]);
-  });
-
-  it('ausente o vacía ⇒ NADIE autorizado', () => {
-    for (const raw of [undefined, '', '   ', ',', ' , ']) {
-      expect(parseAllowedUserIds(raw as string | undefined), String(raw)).toBeNull();
+    while (pendientes.length > 0) {
+      const dir = pendientes.pop() as string;
+      for (const entrada of readdirSync(dir, { withFileTypes: true })) {
+        const ruta = join(dir, entrada.name);
+        if (entrada.isDirectory()) {
+          pendientes.push(ruta);
+          continue;
+        }
+        if (!/\.tsx?$/.test(entrada.name)) continue;
+        if (/TELEGRAM_ALLOWED_USER_IDS|parseAllowedUserIds|allowedUserIds/.test(
+          readFileSync(ruta, 'utf8'),
+        )) {
+          usos.push(ruta.slice(raiz.length).replace(/\\/g, '/'));
+        }
+      }
     }
-  });
 
-  it('UN elemento inválido invalida la lista ENTERA', () => {
-    // Autolimpiar sería peor que no tener lista: una coma mal puesta dejaría
-    // autorizada a media plantilla sin que nada avisara.
-    for (const raw of [
-      '123,abc',
-      '123, -456',
-      '123,0',
-      '123,4.5',
-      '123,,456',
-      '123, 456 789',
-      '+123',
-      '1e5',
-      '0x10',
-      ' 123 456 ',
-    ]) {
-      expect(parseAllowedUserIds(raw), raw).toBeNull();
-    }
-  });
-
-  it('rechaza ids fuera del rango seguro de JavaScript', () => {
-    const inseguro = String(Number.MAX_SAFE_INTEGER + 2);
-    expect(parseAllowedUserIds(inseguro)).toBeNull();
-    expect(parseAllowedUserIds(String(Number.MAX_SAFE_INTEGER))).not.toBeNull();
-  });
-
-  it('compara IDS, no nombres: un username nunca es válido', () => {
-    for (const raw of ['@ana', 'ana_lafija', '@ana,123', '591712345 67']) {
-      expect(parseAllowedUserIds(raw), raw).toBeNull();
-    }
+    expect(usos.sort()).toEqual(['lib/telegram/callback-config.test.ts']);
   });
 });
 
@@ -193,15 +206,18 @@ describe('las variables están declaradas y NO son públicas', () => {
   it('env.ts las declara y ninguna es NEXT_PUBLIC_', () => {
     const env = readFileSync(fileURLToPath(new URL('../env/env.ts', import.meta.url)), 'utf8');
 
-    for (const v of [
-      'TELEGRAM_WEBHOOK_SECRET',
-      'TELEGRAM_CALLBACK_SECRET',
-      'TELEGRAM_ALLOWED_USER_IDS',
-    ]) {
+    for (const v of ['TELEGRAM_WEBHOOK_SECRET', 'TELEGRAM_CALLBACK_SECRET']) {
       expect(env, v).toContain(v);
       expect(env, v).not.toContain(`NEXT_PUBLIC_${v}`);
     }
     expect(env).not.toMatch(/NEXT_PUBLIC_TELEGRAM/);
+  });
+
+  it('env.ts YA NO declara la lista de usuarios (6D.3.E)', () => {
+    // Dejarla declarada aunque nadie la lea invitaría a configurarla en Vercel
+    // y a creer que hace algo. La variable debe desaparecer del esquema.
+    const env = readFileSync(fileURLToPath(new URL('../env/env.ts', import.meta.url)), 'utf8');
+    expect(env).not.toContain('TELEGRAM_ALLOWED_USER_IDS');
   });
 
   it('este módulo no toca `process.env`: recibe el entorno ya validado', () => {

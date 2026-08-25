@@ -6,6 +6,7 @@ import {
   createTelegramAlertSender,
   createTelegramCallbackSender,
   createTelegramMediaSender,
+  createTelegramMembershipChecker,
   fitCallbackAnswerText,
   TELEGRAM_CALLBACK_ANSWER_MAX_CHARS,
   TELEGRAM_CALLBACK_DATA_MAX_BYTES,
@@ -13,6 +14,7 @@ import {
   TELEGRAM_CAPTION_MAX_CHARS,
   TELEGRAM_KEYBOARD_REMOVED,
   TELEGRAM_MEDIA_TIMEOUT_MS,
+  TELEGRAM_MEMBERSHIP_TIMEOUT_MS,
   type TelegramInlineButton,
   type TelegramInlineKeyboard,
   type TelegramResponse,
@@ -1094,6 +1096,422 @@ describe('6D.3.A · seguridad de la superficie nueva', () => {
   });
 });
 
+// ── El verificador de membresía (Fase 6D.3.E) ───────────────────────────────
+
+/**
+ * Un supergrupo REAL en la forma, falso en el valor.
+ *
+ * `-100…` es el prefijo que Telegram asigna al convertir un grupo, y usarlo
+ * aquí importa: es el caso que confundir un `chat_id` con un `user_id` haría
+ * saltar, porque ningún usuario tiene id negativo.
+ */
+const CHAT_SUPERGRUPO = '-1001234567890';
+
+/** Quien pulsa. Positivo, como todos los ids de persona. */
+const USUARIO = 123456789;
+
+function membresia(
+  over: { fetch?: ReturnType<typeof vi.fn>; cfg?: Partial<typeof CFG> } = {},
+) {
+  const fetchFn =
+    over.fetch ?? vi.fn(async () => jsonRes(200, { ok: true, result: { status: 'member' } }));
+  const c = createTelegramMembershipChecker(
+    { ...CFG, chatId: CHAT_SUPERGRUPO, ...over.cfg },
+    { fetch: fetchFn as never, setTimer: () => 0, clearTimer: () => {} },
+  );
+  return { c, fetchFn };
+}
+
+/** Respuesta 200 con el `ChatMember` que se le pase. */
+const conMiembro = (result: unknown) =>
+  vi.fn(async () => jsonRes(200, { ok: true, result }));
+
+describe('6D.3.E · createTelegramMembershipChecker — la petición exacta', () => {
+  it('endpoint, método, cabecera y cuerpo', async () => {
+    const { c, fetchFn } = membresia();
+
+    expect(await c.check(USUARIO)).toEqual({ kind: 'member', status: 'member' });
+
+    expect(url0(fetchFn)).toBe('https://tg.test/botbot-secret-123/getChatMember');
+
+    const init = fetchFn.mock.calls[0][1] as {
+      method: string;
+      headers: Record<string, string>;
+    };
+    expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+
+    // Exactamente dos campos: nada de `chat` suelto ni extras heredados.
+    expect(body0(fetchFn)).toEqual({ chat_id: CHAT_SUPERGRUPO, user_id: USUARIO });
+  });
+
+  it('el `user_id` viaja como NÚMERO, no como cadena', async () => {
+    // Telegram admite las dos formas, pero la cadena esconde un `NaN`
+    // serializado y aquí interesa que un id roto reviente antes, no después.
+    const { c, fetchFn } = membresia();
+    await c.check(USUARIO);
+    expect((fetchFn.mock.calls[0][1] as { body: string }).body).toContain(
+      `"user_id":${USUARIO}`,
+    );
+  });
+
+  it('el chat sale de la CONFIGURACIÓN, y no hay forma de pasarle otro', async () => {
+    // `check` recibe un solo argumento de datos: el usuario. El chat no es
+    // parámetro, así que ningún `chat` que venga en un update puede colarse.
+    const { c, fetchFn } = membresia();
+    await c.check(USUARIO);
+    expect(body0(fetchFn).chat_id).toBe(CHAT_SUPERGRUPO);
+
+    // Dos parámetros: el usuario y el techo de tiempo. El chat no está entre
+    // ellos, así que no hay firma por la que pasarle otro.
+    expect(c.check).toHaveLength(2);
+  });
+
+  it('la URL lleva SOLO base y token: nada del callback se concatena', async () => {
+    const { c, fetchFn } = membresia();
+    await c.check(USUARIO);
+
+    const url = url0(fetchFn);
+    expect(url).toBe('https://tg.test/botbot-secret-123/getChatMember');
+    expect(url).not.toContain(String(USUARIO));
+    expect(url).not.toContain(CHAT_SUPERGRUPO);
+  });
+});
+
+describe('6D.3.E · los estados que AUTORIZAN', () => {
+  it('creator, administrator y member entran', async () => {
+    for (const status of ['creator', 'administrator', 'member'] as const) {
+      const { c } = membresia({ fetch: conMiembro({ status }) });
+      expect(await c.check(USUARIO), status).toEqual({ kind: 'member', status });
+    }
+  });
+
+  it('restricted CON is_member:true entra', async () => {
+    // Silenciado sigue siendo miembro: puede leer el aviso y decidir.
+    const { c } = membresia({ fetch: conMiembro({ status: 'restricted', is_member: true }) });
+    expect(await c.check(USUARIO)).toEqual({ kind: 'member', status: 'restricted' });
+  });
+
+  it('los campos de más del ChatMember se ignoran y NO salen del resultado', async () => {
+    // Telegram manda `user` entero: nombre, username, idioma. Nada de eso puede
+    // acabar en un log nuestro por venir pegado al veredicto.
+    const { c } = membresia({
+      fetch: conMiembro({
+        status: 'administrator',
+        user: { id: USUARIO, first_name: 'Ana', username: 'ana_lafija' },
+        can_delete_messages: true,
+      }),
+    });
+
+    const r = await c.check(USUARIO);
+    expect(r).toEqual({ kind: 'member', status: 'administrator' });
+    expect(JSON.stringify(r)).not.toContain('Ana');
+    expect(JSON.stringify(r)).not.toContain('ana_lafija');
+  });
+});
+
+describe('6D.3.E · los estados que RECHAZAN', () => {
+  it('restricted con is_member:false queda FUERA', async () => {
+    // El caso ambiguo de la API: mismo `status`, dentro o fuera según un
+    // segundo campo. Quien se fue con una restricción activa cae aquí.
+    for (const extra of [{ is_member: false }, {}, { is_member: 'true' }, { is_member: 1 }]) {
+      const { c } = membresia({ fetch: conMiembro({ status: 'restricted', ...extra }) });
+      expect(await c.check(USUARIO), JSON.stringify(extra)).toEqual({
+        kind: 'not_member',
+        reason: 'restricted_not_member',
+      });
+    }
+  });
+
+  it('left y kicked quedan fuera, cada uno con su motivo', async () => {
+    const izquierda = membresia({ fetch: conMiembro({ status: 'left' }) });
+    expect(await izquierda.c.check(USUARIO)).toEqual({ kind: 'not_member', reason: 'left' });
+
+    const expulsado = membresia({ fetch: conMiembro({ status: 'kicked' }) });
+    expect(await expulsado.c.check(USUARIO)).toEqual({ kind: 'not_member', reason: 'kicked' });
+  });
+
+  it('un estado DESCONOCIDO queda fuera, y su nombre NO se copia', async () => {
+    // Fail-closed ante un valor que Telegram añada mañana. Y el motivo es una
+    // constante nuestra: la cadena recibida no entra en el resultado ni,
+    // por tanto, en ningún log.
+    for (const status of ['pending', 'MEMBER', 'creator ', '', 'owner']) {
+      const { c } = membresia({ fetch: conMiembro({ status }) });
+      const r = await c.check(USUARIO);
+      expect(r, status).toEqual({ kind: 'not_member', reason: 'unknown_status' });
+      if (status.trim() !== '') expect(JSON.stringify(r), status).not.toContain(status);
+    }
+  });
+
+  it('`is_member:true` NO rescata a quien ya está fuera', async () => {
+    // Solo `restricted` mira ese campo. Un `left` con `is_member:true` sería
+    // una respuesta incoherente, y ante la incoherencia se cierra.
+    const { c } = membresia({ fetch: conMiembro({ status: 'left', is_member: true }) });
+    expect(await c.check(USUARIO)).toEqual({ kind: 'not_member', reason: 'left' });
+  });
+});
+
+describe('6D.3.E · fail closed: lo que no se pudo verificar NO autoriza', () => {
+  const noSeSabe = (r: Awaited<ReturnType<ReturnType<typeof membresia>['c']['check']>>) => {
+    expect(r.kind).toBe('unverified');
+    // Ni autoriza ni afirma que la persona esté fuera.
+    expect(r.kind).not.toBe('member');
+    expect(r.kind).not.toBe('not_member');
+  };
+
+  it('400, 403, 429 y 500 son unverified', async () => {
+    for (const [status, code] of [
+      [400, 'http_400'],
+      [403, 'http_403'],
+      [404, 'http_404'],
+      [500, 'http_500'],
+      [503, 'http_503'],
+    ] as const) {
+      const { c } = membresia({ fetch: vi.fn(async () => jsonRes(status, { ok: false })) });
+      expect(await c.check(USUARIO), String(status)).toEqual({ kind: 'unverified', code });
+    }
+
+    const limitado = membresia({
+      fetch: vi.fn(async () => jsonRes(429, { ok: false, parameters: { retry_after: 3 } })),
+    });
+    expect(await limitado.c.check(USUARIO)).toEqual({
+      kind: 'unverified',
+      code: 'rate_limited',
+    });
+  });
+
+  it('ok:false con 200 es unverified, no «no es miembro»', async () => {
+    // Un `ok:false` es Telegram diciendo que la PREGUNTA falló, no que la
+    // respuesta sea que no. Tratarlo como rechazo mentiría a quien pulsó.
+    const { c } = membresia({
+      fetch: vi.fn(async () => jsonRes(200, { ok: false, description: 'Bad Request' })),
+    });
+    expect(await c.check(USUARIO)).toEqual({ kind: 'unverified', code: 'not_ok' });
+  });
+
+  it('un cuerpo ilegible o sin `status` utilizable es unverified', async () => {
+    const roto = membresia({ fetch: vi.fn(async () => badJson(200)) });
+    expect(await roto.c.check(USUARIO)).toEqual({ kind: 'unverified', code: 'unreadable' });
+
+    for (const result of [null, 'member', 42, [], { status: 7 }, { status: null }, {}]) {
+      const { c } = membresia({ fetch: conMiembro(result) });
+      expect(await c.check(USUARIO), JSON.stringify(result)).toEqual({
+        kind: 'unverified',
+        code: 'unreadable',
+      });
+    }
+  });
+
+  it('un corte de red es unverified(network_error)', async () => {
+    const { c } = membresia({
+      fetch: vi.fn(async () => {
+        throw new Error('socket hang up');
+      }),
+    });
+    const r = await c.check(USUARIO);
+    noSeSabe(r);
+    expect(r).toEqual({ kind: 'unverified', code: 'network_error' });
+  });
+
+  it('un timeout es unverified(timeout)', async () => {
+    const fetchFn = vi.fn(
+      (_u: string, init: { signal: AbortSignal }) =>
+        new Promise<TelegramResponse>((_res, rej) => {
+          const a = () => {
+            const e = new Error('abort');
+            e.name = 'AbortError';
+            rej(e);
+          };
+          if (init.signal.aborted) a();
+          else init.signal.addEventListener('abort', a);
+        }),
+    );
+    const c = createTelegramMembershipChecker(
+      { ...CFG, chatId: CHAT_SUPERGRUPO },
+      {
+        fetch: fetchFn as never,
+        setTimer: (cb) => {
+          cb();
+          return 0;
+        },
+        clearTimer: () => {},
+      },
+    );
+
+    expect(await c.check(USUARIO)).toEqual({ kind: 'unverified', code: 'timeout' });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('sin credenciales: unverified y CERO fetch', async () => {
+    // Y `unverified`, nunca `not_member`: que a nosotros nos falte una variable
+    // no dice nada sobre si esa persona está en el grupo.
+    for (const cfg of [{ botToken: '' }, { botToken: '   ' }, { chatId: '' }]) {
+      const { c, fetchFn } = membresia({ cfg });
+      expect(await c.check(USUARIO), JSON.stringify(cfg)).toEqual({
+        kind: 'unverified',
+        code: 'config_missing',
+      });
+      expect(fetchFn, JSON.stringify(cfg)).not.toHaveBeenCalled();
+    }
+  });
+
+  it('un user_id que no es entero positivo se rechaza ANTES del fetch', async () => {
+    for (const id of [0, -1, -1001234567890, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      const { c, fetchFn } = membresia();
+      expect(await c.check(id), String(id)).toEqual({
+        kind: 'unverified',
+        code: 'invalid_user_id',
+      });
+      expect(fetchFn, String(id)).not.toHaveBeenCalled();
+    }
+  });
+
+  it('un chat_id de supergrupo pasado como user_id NO consulta nada', async () => {
+    // La confusión que este proyecto tiene que impedir: `-100…` es un chat, y
+    // como usuario es simplemente inválido.
+    const { c, fetchFn } = membresia();
+    expect(await c.check(Number(CHAT_SUPERGRUPO))).toEqual({
+      kind: 'unverified',
+      code: 'invalid_user_id',
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+describe('6D.3.E · plazo de la consulta y secretos', () => {
+  it('el timeout por defecto es 3 s y el techo por llamada solo ACORTA', async () => {
+    const techos: number[] = [];
+    const c = createTelegramMembershipChecker(
+      { ...CFG, chatId: CHAT_SUPERGRUPO },
+      {
+        fetch: vi.fn(async () => jsonRes(200, { ok: true, result: { status: 'member' } })) as never,
+        setTimer: (_cb, ms) => {
+          techos.push(ms);
+          return 0;
+        },
+        clearTimer: () => {},
+      },
+    );
+
+    await c.check(USUARIO);
+    await c.check(USUARIO, 800);
+    await c.check(USUARIO, 60_000);
+
+    expect(TELEGRAM_MEMBERSHIP_TIMEOUT_MS).toBe(3_000);
+    expect(techos).toEqual([3_000, 800, 3_000]);
+  });
+
+  it('a los 3000 ms aborta, devuelve unverified y SUELTA el temporizador', async () => {
+    /**
+     * Sustituye a una prueba que sumaba constantes y concluía que «el webhook
+     * cabe en maxDuration». Aquella era aritmética sobre constantes —no podía
+     * fallar salvo editando una— y su conclusión era FALSA: solo describía la
+     * rama del primer toque, no las de decisión, que además llaman a la RPC y a
+     * WhatsApp. Aquí no se afirma nada sobre la duración total del webhook.
+     *
+     * Lo que sí se demuestra, observando el comportamiento real:
+     *
+     *   · el reloj se arma con 3000 ms, no con otro número;
+     *   · mientras no vence, la petición sigue viva;
+     *   · al vencer, aborta de verdad la petición en curso;
+     *   · el desenlace es `unverified`, jamás `member`;
+     *   · el temporizador se libera, y con el MISMO handle que se creó.
+     *
+     * La liberación no estaba cubierta en ninguna prueba del archivo: los diez
+     * `clearTimer` inyectados eran `() => {}`. Importa porque en `check` la
+     * liberación ocurre en dos caminos distintos, y olvidarla en uno deja un
+     * timer colgando por cada pulsación.
+     */
+    const armados: number[] = [];
+    const liberados: unknown[] = [];
+    const HANDLE = Symbol('temporizador-membresia');
+    let vencer: () => void = () => {};
+
+    const fetchFn = vi.fn(
+      (_u: string, init: { signal: AbortSignal }) =>
+        new Promise<TelegramResponse>((_res, rej) => {
+          const abortar = () => {
+            const e = new Error('abort');
+            e.name = 'AbortError';
+            rej(e);
+          };
+          if (init.signal.aborted) abortar();
+          else init.signal.addEventListener('abort', abortar);
+        }),
+    );
+
+    const c = createTelegramMembershipChecker(
+      { ...CFG, chatId: CHAT_SUPERGRUPO },
+      {
+        fetch: fetchFn as never,
+        setTimer: (cb, ms) => {
+          armados.push(ms);
+          vencer = cb;
+          return HANDLE;
+        },
+        clearTimer: (h) => {
+          liberados.push(h);
+        },
+      },
+    );
+
+    const veredicto = c.check(USUARIO);
+
+    // El plazo se armó con 3000 y AÚN no ha vencido: la petición está en vuelo.
+    expect(armados).toEqual([3_000]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(liberados).toEqual([]);
+
+    vencer();
+
+    expect(await veredicto).toEqual({ kind: 'unverified', code: 'timeout' });
+    expect(liberados).toEqual([HANDLE]);
+  });
+
+  it('NINGÚN resultado lleva token, chat ni nada de Telegram', async () => {
+    const respuestas = [
+      conMiembro({ status: 'creator' }),
+      conMiembro({ status: 'kicked' }),
+      conMiembro({ status: 'restricted', is_member: false }),
+      vi.fn(async () => jsonRes(403, { ok: false, description: 'Forbidden: bot was kicked' })),
+      vi.fn(async () => badJson(200)),
+    ];
+
+    for (const fetchFn of respuestas) {
+      const { c } = membresia({ fetch: fetchFn });
+      const texto = JSON.stringify(await c.check(USUARIO));
+
+      expect(texto).not.toContain('bot-secret-123');
+      expect(texto).not.toContain(CHAT_SUPERGRUPO);
+      expect(texto).not.toContain('Forbidden');
+      expect(texto).not.toContain(String(USUARIO));
+    }
+  });
+
+  it('el veredicto tiene SOLO las claves de su variante', async () => {
+    // Un objeto que arrastrara el cuerpo de Telegram en un campo extra sería
+    // exactamente la fuga que el tipo existe para impedir.
+    const dentro = membresia({ fetch: conMiembro({ status: 'member', user: { id: 1 } }) });
+    expect(Object.keys(await dentro.c.check(USUARIO)).sort()).toEqual(['kind', 'status']);
+
+    const fuera = membresia({ fetch: conMiembro({ status: 'left', user: { id: 1 } }) });
+    expect(Object.keys(await fuera.c.check(USUARIO)).sort()).toEqual(['kind', 'reason']);
+
+    const dudoso = membresia({ fetch: vi.fn(async () => jsonRes(500, { ok: false })) });
+    expect(Object.keys(await dudoso.c.check(USUARIO)).sort()).toEqual(['code', 'kind']);
+  });
+
+  it('no hay red de verdad: todas las pruebas inyectan su fetch', async () => {
+    // Sin `fetch` inyectado el módulo usaría el global. Aquí se comprueba que el
+    // doble es quien recibe la llamada, que es lo que hace que esta suite jamás
+    // hable con api.telegram.org.
+    const { c, fetchFn } = membresia();
+    await c.check(USUARIO);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(url0(fetchFn).startsWith('https://tg.test/')).toBe(true);
+  });
+});
+
 describe('6D.3.A · quién puede usar la superficie nueva', () => {
   /**
    * DOS ALLOWLISTS EXACTAS, no un grep más flojo.
@@ -1128,6 +1546,23 @@ describe('6D.3.A · quién puede usar la superficie nueva', () => {
     'lib/payment-proof/service.ts',
     'lib/telegram/decision-flow.test.ts',
     'lib/telegram/decision-flow.ts',
+  ];
+
+  /**
+   * TERCERA allowlist (6D.3.E). Se AÑADE; las dos de arriba no se tocan.
+   *
+   * Vigila una dimensión que antes no existía: quién puede PREGUNTAR si alguien
+   * pertenece al grupo, es decir, quién puede autorizar a una persona. Es la más
+   * estrecha de las tres a propósito —una sola ruta y su test— porque una
+   * segunda superficie capaz de verificar membresía sería una segunda puerta
+   * hacia `decidePaymentAttempt`, y esa puerta debe ser única.
+   *
+   * `classifyChatMember` no aparece: es privada del transporte justamente para
+   * que nadie pueda «clasificar» un objeto inventado por él mismo.
+   */
+  const VERIFICADORES_DE_MEMBRESIA = [
+    'app/api/telegram/webhook/route.test.ts',
+    'app/api/telegram/webhook/route.ts',
   ];
 
   /** Recorre `src/` y devuelve los paths cuyo contenido casa con el patrón. */
@@ -1168,6 +1603,38 @@ describe('6D.3.A · quién puede usar la superficie nueva', () => {
     expect(archivosQueCasan(/initialKeyboard|confirmKeyboard/)).toEqual(
       [...CONSTRUCTORES_DE_TECLADO].sort(),
     );
+  });
+
+  it('6D.3.E · solo la allowlist VERIFICA membresía', () => {
+    expect(archivosQueCasan(/createTelegramMembershipChecker|getChatMember/)).toEqual(
+      [...VERIFICADORES_DE_MEMBRESIA].sort(),
+    );
+  });
+
+  it('6D.3.E · en Telegram, verificar y decidir viven en el MISMO archivo', () => {
+    // La propiedad que de verdad protege: por el lado de Telegram no puede
+    // haber un módulo que verifique membresía sin decidir, ni uno que decida
+    // sin verificar. Si alguien separa las dos mitades, las listas dejan de
+    // casar y esto falla en vez de abrir un segundo camino de escritura.
+    const decisoresTelegram = archivosQueCasan(/decidePaymentAttempt/).filter((f) =>
+      f.startsWith('app/api/telegram/'),
+    );
+    expect(decisoresTelegram).toEqual([...VERIFICADORES_DE_MEMBRESIA].sort());
+  });
+
+  it('6D.3.E · el DASHBOARD no pasa por esta puerta, y conserva la suya', () => {
+    // El panel decide con su propia sesión y su propia contraseña. Meterle la
+    // membresía de Telegram le añadiría una dependencia que no tiene por qué
+    // tener: si Telegram se cae, el panel debe seguir decidiendo pagos.
+    const panel = readFileSync(
+      fileURLToPath(new URL('../../app/dashboard/actions.ts', import.meta.url)),
+      'utf8',
+    );
+
+    expect(panel).toContain('decidePaymentAttempt');
+    expect(panel).not.toContain('createTelegramMembershipChecker');
+    expect(panel).not.toContain('getChatMember');
+    expect(panel).not.toContain('TelegramMembership');
   });
 
   it('los avisos llevan botones, y cada archivo hace SOLO su parte (6D.3.D)', () => {

@@ -1,22 +1,30 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { TelegramMembership } from '@/lib/alerts/telegram';
 
 /**
- * LA RUTA DEL WEBHOOK DE CALLBACKS (6D.3.C).
+ * LA RUTA DEL WEBHOOK DE CALLBACKS (6D.3.C, ampliada en 6D.3.E).
  *
  * Los módulos puros ya tienen sus pruebas. Lo que se verifica aquí es el ORDEN:
  * qué se comprueba antes de qué, y qué NO se toca mientras algo siga sin
  * comprobar. Un rechazo tardío funciona igual de cara al usuario y deja la base
  * tocada por una petición que no debería haber llegado tan lejos.
  *
- * La propiedad más importante: sin las cinco variables, o con el secreto mal,
- * el cuerpo de la petición NI SE PARSEA.
+ * Dos propiedades por encima de las demás:
+ *
+ *   · sin las cuatro variables, o con el secreto mal, el cuerpo NI SE PARSEA;
+ *   · la membresía se pregunta en CADA pulsación, y nada se escribe antes.
  */
 
 const SECRETO_HEADER = 'secreto-de-header_ABC-123';
 const SECRETO_CALLBACK = 'clave-hmac-de-callbacks-con-32-o-mas';
 const BOT_TOKEN = '123456:AA-token-del-bot';
+
+/** Supergrupo: el `-100…` que Telegram asigna al convertir un grupo. */
 const CHAT_ID = '-1001234567890';
+
 const USER_OK = 123456789;
+/** Otra persona del grupo. En 6D.3.E también puede decidir: manda la membresía. */
+const USER_OTRO = 777777777;
 const USER_AJENO = 999999999;
 const ATTEMPT = 'bbbbbbbb-2222-4333-8444-555555555555';
 
@@ -61,6 +69,36 @@ const crearCallbackSender = vi.fn(() => ({
 }));
 const crearMediaSender = vi.fn(() => ({ sendText }));
 
+// ── El verificador de membresía (6D.3.E) ────────────────────────────────────
+
+/** Lo que responde `getChatMember` cuando nadie dice otra cosa. */
+const MIEMBRO: TelegramMembership = { kind: 'member', status: 'member' };
+
+/**
+ * Cola de veredictos, uno por pulsación. Vacía ⇒ miembro.
+ *
+ * Es una COLA y no un valor porque la propiedad central de la subfase solo se
+ * puede escribir así: alguien que era miembro en el primer toque y ya no lo es
+ * en el segundo.
+ */
+let colaMembresia: TelegramMembership[] = [];
+
+/** Los ids por los que se preguntó, en orden. Prueba de que sale del callback. */
+const usuariosVerificados: number[] = [];
+/** Las configuraciones con las que se construyó el verificador. */
+const configsVerificador: Array<{ botToken: string; chatId: string }> = [];
+
+const check = vi.fn<(userId: number) => Promise<TelegramMembership>>(async (userId) => {
+  llamadas.push('member');
+  usuariosVerificados.push(userId);
+  return colaMembresia.length > 0 ? (colaMembresia.shift() as TelegramMembership) : MIEMBRO;
+});
+
+const crearVerificador = vi.fn((config: { botToken: string; chatId: string }) => {
+  configsVerificador.push(config);
+  return { check };
+});
+
 const decidePaymentAttempt = vi.fn<
   (input: { attemptId: string; decision: string }) => Promise<unknown>
 >(async () => {
@@ -84,6 +122,12 @@ vi.mock('@/lib/alerts/telegram', async (original) => ({
   ...(await original<Record<string, unknown>>()),
   createTelegramCallbackSender: () => crearCallbackSender(),
   createTelegramMediaSender: () => crearMediaSender(),
+  // El transporte REAL de `getChatMember` tiene sus propias pruebas, con su
+  // `fetch` inyectado, en `lib/alerts/telegram.test.ts`. Aquí se dobla porque
+  // lo que se mide es otra cosa: cuándo se pregunta y qué se hace con la
+  // respuesta. Ninguna prueba de este archivo habla con Telegram.
+  createTelegramMembershipChecker: (config: { botToken: string; chatId: string }) =>
+    crearVerificador(config),
 }));
 
 vi.mock('@/lib/payment-proof/decide-attempt', () => ({
@@ -103,15 +147,19 @@ vi.mock('@/lib/log', () => ({
 
 const { POST } = await import('./route');
 const { buildCallbackToken } = await import('@/lib/telegram/callback-token');
-const { ACK_PROCESANDO, ACK_NO_AUTORIZADO, ACK_SIN_CUERPO, AVISO_WHATSAPP_FALLIDO } =
-  await import('@/lib/telegram/decision-flow');
+const {
+  ACK_PROCESANDO,
+  ACK_NO_ES_MIEMBRO,
+  ACK_SIN_CUERPO,
+  ACK_SIN_VERIFICAR,
+  AVISO_WHATSAPP_FALLIDO,
+} = await import('@/lib/telegram/decision-flow');
 
 const ENTORNO_COMPLETO = {
   TELEGRAM_BOT_TOKEN: BOT_TOKEN,
   TELEGRAM_CHAT_ID: CHAT_ID,
   TELEGRAM_WEBHOOK_SECRET: SECRETO_HEADER,
   TELEGRAM_CALLBACK_SECRET: SECRETO_CALLBACK,
-  TELEGRAM_ALLOWED_USER_IDS: String(USER_OK),
 };
 
 const CAPTION = [
@@ -179,6 +227,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   llamadas.length = 0;
   logs.length = 0;
+  colaMembresia = [];
+  usuariosVerificados.length = 0;
+  configsVerificador.length = 0;
   entorno = { ...ENTORNO_COMPLETO };
 });
 
@@ -400,45 +451,408 @@ describe('200 — updates que se ignoran', () => {
   });
 });
 
-describe('usuario no autorizado', () => {
-  it('recibe alerta y NO toca nada', async () => {
-    const { peticion: req } = peticion(SECRETO_HEADER, update({ userId: USER_AJENO }));
+// ═══════════════════════════════════════════════════════════════════════════
+// 2 bis · LA MEMBRESÍA DEL GRUPO (6D.3.E)
+// ═══════════════════════════════════════════════════════════════════════════
 
-    const r = await POST(req);
+describe('a quién se le pregunta, y sobre qué chat', () => {
+  it('el chat sale de la CONFIGURACIÓN, jamás del update', async () => {
+    // El update trae `message.chat.id`. Aunque coincida, el verificador se
+    // construye con el chat configurado: si mañana alguien pasara el del
+    // callback, esta prueba seguiría en verde por casualidad, así que abajo se
+    // comprueba además el caso en el que NO coinciden.
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('a') }));
+    await POST(req);
 
-    expect(r.status).toBe(200);
-    expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
-    expect(answerCallbackQuery).toHaveBeenCalledWith({
-      callbackQueryId: '4382145677238913245',
-      text: ACK_NO_AUTORIZADO,
-      showAlert: true,
-    });
-    expect(ACK_NO_AUTORIZADO).toBe('No estás autorizado para decidir pagos.');
+    expect(configsVerificador).toEqual([{ botToken: BOT_TOKEN, chatId: CHAT_ID }]);
+  });
 
+  it('el user_id sale de `callback_query.from.id`', async () => {
+    const { peticion: req } = peticion(
+      SECRETO_HEADER,
+      update({ userId: USER_OTRO, data: token('a') }),
+    );
+    await POST(req);
+
+    expect(usuariosVerificados).toEqual([USER_OTRO]);
+    // Y nunca el chat: un `-100…` como usuario sería la confusión clásica.
+    expect(usuariosVerificados[0]).toBeGreaterThan(0);
+  });
+
+  it('se pregunta en el PRIMER toque, no solo al confirmar', async () => {
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('a') }));
+    await POST(req);
+
+    // Y antes de tocar nada: la membresía encabeza la lista de llamadas.
+    expect(llamadas).toEqual(['member', 'answer', 'editMarkup']);
+    expect(check).toHaveBeenCalledTimes(1);
+  });
+
+  it('se pregunta también al confirmar, y ANTES del ACK y de la base', async () => {
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    await POST(req);
+
+    expect(llamadas[0]).toBe('member');
+    expect(llamadas).toEqual(['member', 'answer', 'decide', 'editCaption']);
+  });
+
+  it('y en «volver» también: ninguna acción se salta la puerta', async () => {
+    for (const accion of ['a', 'r', 'b', 'A', 'R'] as const) {
+      vi.clearAllMocks();
+      llamadas.length = 0;
+      const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token(accion) }));
+      await POST(req);
+      expect(check, accion).toHaveBeenCalledTimes(1);
+      expect(llamadas[0], accion).toBe('member');
+    }
+  });
+});
+
+describe('NO se gasta una consulta cuando ya se sabe que no procede', () => {
+  it('firma inválida ⇒ CERO getChatMember', async () => {
+    for (const data of [
+      'basura',
+      token('a').slice(0, -1) + 'X',
+      otroToken('a'),
+      token('a').replace('p1.a', 'p1.A'),
+    ]) {
+      vi.clearAllMocks();
+      const { peticion: req } = peticion(SECRETO_HEADER, update({ data }));
+
+      expect((await POST(req)).status, data).toBe(200);
+      // Verificar cuesta una llamada saliente. Un token que ya sabemos falso no
+      // la vale, y permitir lo contrario dejaría provocar tráfico con basura.
+      expect(check, data).not.toHaveBeenCalled();
+      expect(crearVerificador, data).not.toHaveBeenCalled();
+      expect(decidePaymentAttempt, data).not.toHaveBeenCalled();
+    }
+  });
+
+  it('chat ajeno ⇒ CERO getChatMember', async () => {
+    const { peticion: req } = peticion(
+      SECRETO_HEADER,
+      update({ chatId: -100999, data: token('A') }),
+    );
+
+    expect((await POST(req)).status).toBe(200);
+    expect(check).not.toHaveBeenCalled();
+    expect(answerCallbackQuery).not.toHaveBeenCalled();
     expect(decidePaymentAttempt).not.toHaveBeenCalled();
-    expect(editMessageCaption).not.toHaveBeenCalled();
+  });
+
+  it('configuración incompleta o secreto malo ⇒ CERO getChatMember', async () => {
+    for (const clave of [...Object.keys(ENTORNO_COMPLETO), '__secreto_malo__']) {
+      vi.clearAllMocks();
+      entorno =
+        clave === '__secreto_malo__'
+          ? { ...ENTORNO_COMPLETO }
+          : { ...ENTORNO_COMPLETO, [clave]: undefined };
+      const { peticion: req } = peticion(
+        clave === '__secreto_malo__' ? 'malo' : SECRETO_HEADER,
+        update(),
+      );
+
+      expect((await POST(req)).status, clave).toBe(401);
+      expect(check, clave).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('quien ya NO está en el grupo', () => {
+  const fuera: Array<Extract<TelegramMembership, { kind: 'not_member' }>> = [
+    { kind: 'not_member', reason: 'left' },
+    { kind: 'not_member', reason: 'kicked' },
+    { kind: 'not_member', reason: 'restricted_not_member' },
+    { kind: 'not_member', reason: 'unknown_status' },
+  ];
+
+  it('recibe un aviso claro y NO se toca la base, ni el mensaje, ni WhatsApp', async () => {
+    for (const veredicto of fuera) {
+      vi.clearAllMocks();
+      llamadas.length = 0;
+      usuariosVerificados.length = 0;
+      colaMembresia = [veredicto];
+
+      // Quien pulsa ya no pertenece al grupo: se le pregunta a Telegram por ÉL,
+      // y la respuesta es la que cierra la puerta.
+      const { peticion: req } = peticion(
+        SECRETO_HEADER,
+        update({ userId: USER_AJENO, data: token('A') }),
+      );
+      const r = await POST(req);
+
+      expect(r.status, veredicto.reason).toBe(200);
+      expect(usuariosVerificados, veredicto.reason).toEqual([USER_AJENO]);
+
+      // Se responde UNA vez, con modal.
+      expect(answerCallbackQuery, veredicto.reason).toHaveBeenCalledTimes(1);
+      expect(answerCallbackQuery, veredicto.reason).toHaveBeenCalledWith({
+        callbackQueryId: '4382145677238913245',
+        text: ACK_NO_ES_MIEMBRO,
+        showAlert: true,
+      });
+
+      // Y nada más: ni CAS, ni edición, ni el respaldo por `sendText`.
+      expect(decidePaymentAttempt, veredicto.reason).not.toHaveBeenCalled();
+      expect(editMessageCaption, veredicto.reason).not.toHaveBeenCalled();
+      expect(editMessageText, veredicto.reason).not.toHaveBeenCalled();
+      expect(editMessageReplyMarkup, veredicto.reason).not.toHaveBeenCalled();
+      expect(sendText, veredicto.reason).not.toHaveBeenCalled();
+      expect(llamadas, veredicto.reason).toEqual(['member', 'answer']);
+    }
+  });
+
+  it('el texto nombra el grupo y no invita a reintentar en vano', async () => {
+    expect(ACK_NO_ES_MIEMBRO).toBe(
+      'Solo los miembros actuales de LA FIJA PEDIDOS pueden realizar esta acción.',
+    );
+    // Volver a pulsar no arregla nada: hay que volver al grupo.
+    expect(ACK_NO_ES_MIEMBRO).not.toContain('ntenta');
+  });
+
+  it('tampoco en el primer toque: no se le cambia el teclado', async () => {
+    colaMembresia = [{ kind: 'not_member', reason: 'left' }];
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('a') }));
+
+    expect((await POST(req)).status).toBe(200);
     expect(editMessageReplyMarkup).not.toHaveBeenCalled();
   });
 
-  it('estar en el grupo NO basta: la lista manda', async () => {
-    // Mismo chat, mismo token bien firmado, y aun así no decide.
-    const { peticion: req } = peticion(
-      SECRETO_HEADER,
-      update({ userId: USER_AJENO, data: token('A') }),
-    );
-
+  it('el log distingue el motivo, sin copiar nada de Telegram', async () => {
+    colaMembresia = [{ kind: 'not_member', reason: 'kicked' }];
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
     await POST(req);
 
-    expect(decidePaymentAttempt).not.toHaveBeenCalled();
+    const denegado = logs.find((l) => l.mensaje === 'telegram_callback_denied');
+    expect(denegado?.campos?.reason).toBe('not_member_kicked');
+    // La firma YA está verificada aquí, así que el intento sí es nuestro.
+    expect(denegado?.campos?.attempt_id).toBe(ATTEMPT);
+    expect(denegado?.campos?.telegram_user_id).toBe(USER_OK);
+    expect(denegado?.campos?.transport).toBe('sent');
+  });
+});
+
+describe('cuando NO se pudo verificar: fail closed', () => {
+  const dudas: Array<Extract<TelegramMembership, { kind: 'unverified' }>> = [
+    { kind: 'unverified', code: 'timeout' },
+    { kind: 'unverified', code: 'network_error' },
+    { kind: 'unverified', code: 'http_400' },
+    { kind: 'unverified', code: 'http_403' },
+    { kind: 'unverified', code: 'rate_limited' },
+    { kind: 'unverified', code: 'http_500' },
+    { kind: 'unverified', code: 'not_ok' },
+    { kind: 'unverified', code: 'unreadable' },
+    { kind: 'unverified', code: 'config_missing' },
+  ];
+
+  it('ningún fallo autoriza: cero decisión, cero edición, cero WhatsApp', async () => {
+    for (const veredicto of dudas) {
+      vi.clearAllMocks();
+      llamadas.length = 0;
+      colaMembresia = [veredicto];
+
+      const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+      const r = await POST(req);
+
+      // 200 SIEMPRE: un 5xx haría que Telegram reintentara el mismo update en
+      // bucle, y el desenlace sería idéntico cada vez.
+      expect(r.status, veredicto.code).toBe(200);
+      expect(await r.json(), veredicto.code).toEqual({ ok: true });
+
+      expect(decidePaymentAttempt, veredicto.code).not.toHaveBeenCalled();
+      expect(editMessageCaption, veredicto.code).not.toHaveBeenCalled();
+      expect(editMessageReplyMarkup, veredicto.code).not.toHaveBeenCalled();
+      expect(sendText, veredicto.code).not.toHaveBeenCalled();
+      expect(llamadas, veredicto.code).toEqual(['member', 'answer']);
+    }
   });
 
-  it('con la lista vacía no decide NADIE', async () => {
-    entorno = { ...ENTORNO_COMPLETO, TELEGRAM_ALLOWED_USER_IDS: '' };
-    const { peticion: req, json } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+  it('el aviso es OTRO: no le dice a nadie que está fuera del grupo', async () => {
+    colaMembresia = [{ kind: 'unverified', code: 'timeout' }];
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    await POST(req);
 
-    // Lista vacía invalida la configuración entera ⇒ 401 antes del cuerpo.
-    expect((await POST(req)).status).toBe(401);
-    expect(json).not.toHaveBeenCalled();
+    expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
+    expect(answerCallbackQuery).toHaveBeenCalledWith({
+      callbackQueryId: '4382145677238913245',
+      text: ACK_SIN_VERIFICAR,
+      showAlert: true,
+    });
+
+    expect(ACK_SIN_VERIFICAR).toBe('No pudimos verificar tu acceso al grupo. Intenta nuevamente.');
+    // Un fallo nuestro no puede afirmar un hecho sobre la persona.
+    expect(ACK_SIN_VERIFICAR).not.toBe(ACK_NO_ES_MIEMBRO);
+    expect(ACK_SIN_VERIFICAR).not.toContain('miembros actuales');
+  });
+
+  it('si el verificador LANZA, sigue siendo fail closed y con aviso', async () => {
+    // Sin el `try` de la ruta, esto caería en el `catch` general: 200 sin
+    // responder el callback, y el reloj girando para siempre en el móvil.
+    check.mockImplementationOnce(async () => {
+      llamadas.push('member');
+      throw new Error('boom');
+    });
+
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    const r = await POST(req);
+
+    expect(r.status).toBe(200);
+    expect(decidePaymentAttempt).not.toHaveBeenCalled();
+    expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
+    expect(logs.find((l) => l.mensaje === 'telegram_callback_denied')?.campos?.reason).toBe(
+      'unverified_threw',
+    );
+  });
+
+  it('si además falla el ACK, el desenlace no cambia: 200 y nada escrito', async () => {
+    colaMembresia = [{ kind: 'unverified', code: 'timeout' }];
+    answerCallbackQuery.mockImplementationOnce(async () => {
+      llamadas.push('answer');
+      throw new Error('sin red');
+    });
+
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    const r = await POST(req);
+
+    expect(r.status).toBe(200);
+    expect(decidePaymentAttempt).not.toHaveBeenCalled();
+    expect(logs.find((l) => l.mensaje === 'telegram_callback_denied')?.campos?.transport).toBe(
+      'threw',
+    );
+  });
+
+  it('el log lleva el código, y ninguno filtra secretos ni el chat', async () => {
+    for (const veredicto of dudas) {
+      logs.length = 0;
+      colaMembresia = [veredicto];
+      const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+      await POST(req);
+
+      const denegado = logs.find((l) => l.mensaje === 'telegram_callback_denied');
+      expect(denegado?.campos?.reason, veredicto.code).toBe(`unverified_${veredicto.code}`);
+
+      const texto = JSON.stringify(logs);
+      for (const prohibido of [SECRETO_HEADER, SECRETO_CALLBACK, BOT_TOKEN, CHAT_ID]) {
+        expect(texto, `${veredicto.code}/${prohibido}`).not.toContain(prohibido);
+      }
+      expect(texto, veredicto.code).not.toContain(token('A'));
+    }
+  });
+});
+
+describe('el grupo entero decide, y el grupo actual', () => {
+  it('CUALQUIER miembro puede completar los dos pasos', async () => {
+    // La regla vieja era una lista con un id. Ahora quien esté dentro decide, y
+    // `USER_OTRO` nunca estuvo en ninguna lista.
+    const primero = peticion(SECRETO_HEADER, update({ userId: USER_OTRO, data: token('a') }));
+    expect((await POST(primero.peticion)).status).toBe(200);
+    expect(editMessageReplyMarkup).toHaveBeenCalledTimes(1);
+
+    const segundo = peticion(SECRETO_HEADER, update({ userId: USER_OTRO, data: token('A') }));
+    expect((await POST(segundo.peticion)).status).toBe(200);
+
+    expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
+    expect(decidePaymentAttempt).toHaveBeenCalledWith({ attemptId: ATTEMPT, decision: 'accepted' });
+    expect(usuariosVerificados).toEqual([USER_OTRO, USER_OTRO]);
+  });
+
+  it('los cuatro estados que autorizan pasan igual', async () => {
+    for (const status of ['creator', 'administrator', 'member', 'restricted'] as const) {
+      vi.clearAllMocks();
+      logs.length = 0;
+      colaMembresia = [{ kind: 'member', status }];
+
+      const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+      await POST(req);
+
+      expect(decidePaymentAttempt, status).toHaveBeenCalledTimes(1);
+      expect(
+        logs.find((l) => l.mensaje === 'telegram_callback')?.campos?.member_status,
+        status,
+      ).toBe(status);
+    }
+  });
+
+  it('EXPULSADO ENTRE LOS DOS PASOS: el segundo toque ya no decide', async () => {
+    // La razón de verificar en cada pulsación y no una sola vez. Alguien pide
+    // confirmación estando dentro y, antes de confirmar, se le echa del grupo.
+    colaMembresia = [MIEMBRO, { kind: 'not_member', reason: 'kicked' }];
+
+    const primero = peticion(SECRETO_HEADER, update({ data: token('a') }));
+    await POST(primero.peticion);
+    expect(editMessageReplyMarkup).toHaveBeenCalledTimes(1);
+
+    const segundo = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    const r = await POST(segundo.peticion);
+
+    expect(r.status).toBe(200);
+    // El teclado de confirmación estaba puesto y el token es válido: lo único
+    // que lo para es la membresía, comprobada otra vez.
+    expect(decidePaymentAttempt).not.toHaveBeenCalled();
+    expect(editMessageCaption).not.toHaveBeenCalled();
+    expect(answerCallbackQuery).toHaveBeenLastCalledWith({
+      callbackQueryId: '4382145677238913245',
+      text: ACK_NO_ES_MIEMBRO,
+      showAlert: true,
+    });
+    expect(check).toHaveBeenCalledTimes(2);
+  });
+
+  it('dos miembros distintos participan, y el CAS deja UNA sola decisión', async () => {
+    // Lo que esto comprueba es que la ruta no añade una segunda puerta: los dos
+    // llegan a `decidePaymentAttempt`. Que solo una decisión gane lo garantiza
+    // el CAS de la base, que aquí está doblado — esta prueba NO es una prueba de
+    // concurrencia real; la del CAS vive en `decide-attempt.test.ts`.
+    decidePaymentAttempt
+      .mockImplementationOnce(async () => {
+        llamadas.push('decide');
+        return {
+          ok: true,
+          reviewStatus: 'accepted',
+          reviewedAt: '2026-08-25T18:29:00.000Z',
+          repeated: false,
+          notification: 'sent',
+        } as never;
+      })
+      .mockImplementationOnce(async () => {
+        llamadas.push('decide');
+        return {
+          ok: true,
+          reviewStatus: 'accepted',
+          reviewedAt: '2026-08-25T18:29:00.000Z',
+          repeated: true,
+          notification: undefined,
+        } as never;
+      });
+
+    const ana = peticion(SECRETO_HEADER, update({ userId: USER_OK, data: token('A') }));
+    await POST(ana.peticion);
+
+    const beto = peticion(SECRETO_HEADER, update({ userId: USER_OTRO, data: token('A') }));
+    await POST(beto.peticion);
+
+    expect(usuariosVerificados).toEqual([USER_OK, USER_OTRO]);
+    expect(decidePaymentAttempt).toHaveBeenCalledTimes(2);
+
+    // Y el segundo no manda un segundo WhatsApp: sale por `repeated`.
+    const desenlaces = logs
+      .filter((l) => l.mensaje === 'telegram_callback')
+      .map((l) => l.campos?.outcome);
+    expect(desenlaces).toEqual(['accepted', 'accepted_repeated']);
+  });
+
+  it('el flujo de un miembro es EXACTAMENTE el de antes de 6D.3.E', async () => {
+    // La subfase añade una puerta delante; no cambia nada de lo que hay detrás.
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    await POST(req);
+
+    expect(llamadas).toEqual(['member', 'answer', 'decide', 'editCaption']);
+    expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
+    expect(answerCallbackQuery).toHaveBeenCalledWith({
+      callbackQueryId: '4382145677238913245',
+      text: ACK_PROCESANDO,
+    });
+    expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -453,7 +867,7 @@ describe('primer toque y volver: cero base, cero WhatsApp', () => {
     const r = await POST(req);
 
     expect(r.status).toBe(200);
-    expect(llamadas).toEqual(['answer', 'editMarkup']);
+    expect(llamadas).toEqual(['member', 'answer', 'editMarkup']);
     expect(decidePaymentAttempt).not.toHaveBeenCalled();
     expect(editMessageCaption).not.toHaveBeenCalled();
 
@@ -509,7 +923,7 @@ describe('segundo toque: el ACK va PRIMERO', () => {
     const r = await POST(req);
 
     expect(r.status).toBe(200);
-    expect(llamadas).toEqual(['answer', 'decide', 'editCaption']);
+    expect(llamadas).toEqual(['member', 'answer', 'decide', 'editCaption']);
     expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
     expect(answerCallbackQuery.mock.calls[0][0]).toMatchObject({ text: ACK_PROCESANDO });
     expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
@@ -659,7 +1073,7 @@ describe('mapeo de desenlaces al mensaje', () => {
     // UNA sola RPC, sin reintento automático, y el callback contestado una vez.
     expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
     expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
-    expect(llamadas).toEqual(['answer', 'decide', 'editCaption']);
+    expect(llamadas).toEqual(['member', 'answer', 'decide', 'editCaption']);
 
     // Ni WhatsApp adicional ni mensaje de respaldo.
     expect(crearMediaSender).not.toHaveBeenCalled();
@@ -784,7 +1198,7 @@ describe('fallos de Telegram — la decisión jamás se revierte', () => {
     const r = await POST(req);
 
     expect(r.status).toBe(200);
-    expect(llamadas).toEqual(['answer', 'decide', 'editCaption', 'sendText']);
+    expect(llamadas).toEqual(['member', 'answer', 'decide', 'editCaption', 'sendText']);
     expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
 
     const texto = sendText.mock.calls[0][0] as string;
@@ -843,6 +1257,8 @@ describe('logs — lo que puede salir y lo que no', () => {
       action: 'A',
       attempt_id: ATTEMPT,
       telegram_user_id: USER_OK,
+      // 6D.3.E: de una unión CERRADA nuestra, no la cadena de Telegram.
+      member_status: 'member',
       outcome: 'accepted',
       transport: 'sent',
     });

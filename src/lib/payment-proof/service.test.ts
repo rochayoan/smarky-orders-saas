@@ -29,7 +29,6 @@ const ENTORNO: CallbackEnv = {
   TELEGRAM_CHAT_ID: '-1001234567890',
   TELEGRAM_WEBHOOK_SECRET: 'secreto-de-header_ABC-123',
   TELEGRAM_CALLBACK_SECRET: SECRETO_CALLBACK,
-  TELEGRAM_ALLOWED_USER_IDS: '123456789',
 };
 
 const CONFIG = readCallbackConfig(ENTORNO);
@@ -54,7 +53,7 @@ const botones = (facts: StaffProofFacts) => staffNoticeKeyboard(facts.attemptId,
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('6D.3.D — sin configuración completa no hay ni un botón', () => {
-  it('con las cinco variables y un episodio, teclado', () => {
+  it('con las cuatro variables y un episodio, teclado', () => {
     expect(CONFIG).not.toBeNull();
     expect(staffNoticeKeyboard(ATTEMPT, CONFIG)).not.toBeNull();
   });
@@ -65,7 +64,6 @@ describe('6D.3.D — sin configuración completa no hay ni un botón', () => {
       'TELEGRAM_CHAT_ID',
       'TELEGRAM_WEBHOOK_SECRET',
       'TELEGRAM_CALLBACK_SECRET',
-      'TELEGRAM_ALLOWED_USER_IDS',
     ];
     for (const clave of claves) {
       const parcial = readCallbackConfig({ ...ENTORNO, [clave]: undefined });
@@ -74,13 +72,13 @@ describe('6D.3.D — sin configuración completa no hay ni un botón', () => {
     }
   });
 
-  it('lista de usuarios vacía o inválida ⇒ sin botones', () => {
-    // Nadie autorizado significa que nadie puede decidir: pintar los botones
-    // sería ofrecer algo que el webhook va a rechazar.
-    for (const lista of ['', '   ', ',', '123,abc', '123, -456', '@ana']) {
-      const c = readCallbackConfig({ ...ENTORNO, TELEGRAM_ALLOWED_USER_IDS: lista });
-      expect(staffNoticeKeyboard(ATTEMPT, c), lista).toBeNull();
-    }
+  it('6D.3.E · el teclado se construye SIN lista de usuarios', () => {
+    // Desaparece la prueba de «lista vacía ⇒ sin botones»: ya no hay lista.
+    // Lo que la sustituye es la afirmación que ahora importa —las cuatro
+    // variables bastan para pintar botones— porque quién puede pulsarlos lo
+    // decide el webhook preguntándole a Telegram, no este módulo.
+    expect(Object.keys(ENTORNO)).toHaveLength(4);
+    expect(staffNoticeKeyboard(ATTEMPT, readCallbackConfig(ENTORNO))).not.toBeNull();
   });
 
   it('secreto de firma inválido ⇒ sin botones', () => {
@@ -233,7 +231,6 @@ describe('6D.3.D — el teclado que se adjunta', () => {
       ENTORNO.TELEGRAM_BOT_TOKEN as string,
       ENTORNO.TELEGRAM_WEBHOOK_SECRET as string,
       ENTORNO.TELEGRAM_CHAT_ID as string,
-      ENTORNO.TELEGRAM_ALLOWED_USER_IDS as string,
       '59171234567',
       'ORD-',
       '11111111-2222-4333-8444-555555555555',
@@ -533,11 +530,7 @@ describe('6D.3.D — el cableado entrega el teclado de punta a punta', () => {
   });
 
   it('B · falte la variable que falte, el aviso sale sin botones', async () => {
-    for (const clave of [
-      'TELEGRAM_WEBHOOK_SECRET',
-      'TELEGRAM_CALLBACK_SECRET',
-      'TELEGRAM_ALLOWED_USER_IDS',
-    ] as const) {
+    for (const clave of ['TELEGRAM_WEBHOOK_SECRET', 'TELEGRAM_CALLBACK_SECRET'] as const) {
       enviados.length = 0;
       registros.length = 0;
       vi.clearAllMocks();
@@ -617,7 +610,6 @@ describe('6D.3.D — el cableado entrega el teclado de punta a punta', () => {
       ENTORNO.TELEGRAM_WEBHOOK_SECRET as string,
       ENTORNO.TELEGRAM_BOT_TOKEN as string,
       ENTORNO.TELEGRAM_CHAT_ID as string,
-      ENTORNO.TELEGRAM_ALLOWED_USER_IDS as string,
     ]) {
       expect(visible, prohibido).not.toContain(prohibido);
     }

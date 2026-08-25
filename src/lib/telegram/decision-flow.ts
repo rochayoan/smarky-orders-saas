@@ -53,9 +53,27 @@ export const BOTON_VOLVER = '↩️ Volver';
 
 /** Aviso instantáneo mientras corre la decisión. Es el ÚNICO ACK que se gasta. */
 export const ACK_PROCESANDO = 'Procesando…';
-export const ACK_NO_AUTORIZADO = 'No estás autorizado para decidir pagos.';
 export const ACK_SIN_CUERPO =
   'No se puede decidir desde este mensaje. Usa el panel.';
+
+/**
+ * Los DOS avisos de la puerta de membresía (Fase 6D.3.E).
+ *
+ * Están separados porque significan cosas distintas y quien pulsa necesita
+ * saber cuál le tocó. Sustituyen al antiguo «No estás autorizado para decidir
+ * pagos», que se quedó corto el día que la autorización dejó de ser una lista:
+ * afirmaba un hecho sobre la persona incluso cuando lo que había fallado era
+ * nuestra consulta a Telegram.
+ *
+ *   ACK_NO_ES_MIEMBRO  Telegram CONFIRMÓ que está fuera. Se le dice, y no
+ *                      volver a pulsar no arregla nada: hay que volver al grupo.
+ *   ACK_SIN_VERIFICAR  no lo sabemos. Nada afirma sobre la persona y sí invita
+ *                      a reintentar, porque un reintento probablemente funcione.
+ */
+export const ACK_NO_ES_MIEMBRO =
+  'Solo los miembros actuales de LA FIJA PEDIDOS pueden realizar esta acción.';
+
+export const ACK_SIN_VERIFICAR = 'No pudimos verificar tu acceso al grupo. Intenta nuevamente.';
 
 /**
  * Aviso cuando el botón no se puede verificar.
