@@ -45,6 +45,22 @@ const serverEnvSchema = z.object({
   TELEGRAM_BOT_TOKEN: optionalString,
   TELEGRAM_CHAT_ID: optionalString,
   /**
+   * Decidir comprobantes desde el grupo (Fase 6D.3.C). Las tres OPCIONALES: si
+   * falta cualquiera, `readCallbackConfig` devuelve `null`, la ruta del webhook
+   * responde 401 a todo y el sistema se comporta como antes de la fase.
+   *
+   * TELEGRAM_WEBHOOK_SECRET  · el `secret_token` que Telegram devuelve en cada
+   *   update. Telegram solo admite `A-Z a-z 0-9 _ -` y 1–256 caracteres.
+   * TELEGRAM_CALLBACK_SECRET · clave HMAC de los botones. INDEPENDIENTE del bot
+   *   token y del secreto del webhook; el mínimo de 32 caracteres es política
+   *   nuestra, no un límite de Telegram —él no conoce este valor—.
+   * TELEGRAM_ALLOWED_USER_IDS · ids numéricos separados por comas. Sin ella no
+   *   hay nadie autorizado, que es el estado por defecto correcto.
+   */
+  TELEGRAM_WEBHOOK_SECRET: optionalString,
+  TELEGRAM_CALLBACK_SECRET: optionalString,
+  TELEGRAM_ALLOWED_USER_IDS: optionalString,
+  /**
    * Dashboard operativo interno (Fase 6A). Server-only, nunca NEXT_PUBLIC_.
    * DASHBOARD_PASSWORD: contrasena compartida del panel. DASHBOARD_SESSION_SECRET:
    * secreto HMAC (>=32 chars) que firma la cookie de sesion. Si faltan, el

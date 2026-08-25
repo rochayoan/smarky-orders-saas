@@ -1094,11 +1094,28 @@ describe('6D.3.A · seguridad de la superficie nueva', () => {
   });
 });
 
-describe('6D.3.A · ningún consumidor usa todavía la superficie nueva', () => {
-  it('nadie importa createTelegramCallbackSender ni pasa replyMarkup', () => {
-    // La subfase A entrega transporte, no comportamiento. Cuando esto deje de
-    // pasar será porque llegó la subfase D, y entonces se cambia aquí a
-    // propósito — no por accidente.
+describe('6D.3.A · quién puede usar la superficie nueva', () => {
+  /**
+   * ALLOWLIST EXACTA, no un grep más flojo.
+   *
+   * En la subfase A esta lista estaba vacía: el transporte no tenía consumidor.
+   * La C añade el webhook de callbacks, y estos son los ÚNICOS archivos que
+   * pueden tocarlo. La comprobación es de igualdad, no de inclusión: si un
+   * archivo de la lista dejara de usarlo, también falla — así la lista no se
+   * queda con permisos que ya nadie necesita.
+   *
+   * Los avisos siguen fuera a propósito. `staff-notice.ts` y `service.ts` no
+   * aparecen aquí, y esa ausencia es la que garantiza que en producción todavía
+   * no hay ni un botón.
+   */
+  const CONSUMIDORES_PERMITIDOS = [
+    'app/api/telegram/webhook/route.test.ts',
+    'app/api/telegram/webhook/route.ts',
+    'lib/telegram/decision-flow.test.ts',
+    'lib/telegram/decision-flow.ts',
+  ];
+
+  it('solo los archivos de la allowlist usan el transporte de callbacks', () => {
     const raiz = fileURLToPath(new URL('../..', import.meta.url));
     const pendientes = [raiz];
     const usos: string[] = [];
@@ -1117,11 +1134,22 @@ describe('6D.3.A · ningún consumidor usa todavía la superficie nueva', () => 
 
         const src = readFileSync(ruta, 'utf8');
         if (/createTelegramCallbackSender|replyMarkup|TELEGRAM_KEYBOARD_REMOVED/.test(src)) {
-          usos.push(ruta);
+          usos.push(ruta.slice(raiz.length).replace(/\\/g, '/'));
         }
       }
     }
 
-    expect(usos).toEqual([]);
+    expect(usos.sort()).toEqual([...CONSUMIDORES_PERMITIDOS].sort());
+  });
+
+  it('los avisos al mostrador siguen SIN botones', () => {
+    // La subfase D es la que los pinta. Mientras esto pase, lo que hay
+    // desplegado no puede haber cambiado para quien atiende el mostrador.
+    for (const rel of ['../payment-proof/staff-notice.ts', '../payment-proof/service.ts']) {
+      const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+      expect(src, rel).not.toContain('replyMarkup');
+      expect(src, rel).not.toContain('TELEGRAM_KEYBOARD_REMOVED');
+      expect(src, rel).not.toContain('createTelegramCallbackSender');
+    }
   });
 });
