@@ -5,7 +5,11 @@ import {
   whatsappChatLink,
 } from '@/lib/notifications/telegram-format';
 import { TELEGRAM_CAPTION_MAX_CHARS } from '@/lib/alerts/telegram';
-import type { TelegramMediaInput, TelegramOutcome } from '@/lib/alerts/telegram';
+import type {
+  TelegramInlineKeyboard,
+  TelegramMediaInput,
+  TelegramOutcome,
+} from '@/lib/alerts/telegram';
 import {
   hasNoticeBudget,
   noticeSendTimeoutMs,
@@ -445,7 +449,15 @@ export const STAFF_NOTICE_NO_FILE = 'Archivo no adjuntable — verlo en el panel
  * esta lógica se prueba sin red, sin `FormData` y sin credenciales.
  */
 export interface StaffNoticeSender {
-  sendText(text: string, timeoutMs: number): Promise<TelegramOutcome>;
+  /**
+   * El teclado va de TERCERO y opcional, igual que en el transporte real. Sin
+   * él la petición es la de siempre, byte a byte.
+   */
+  sendText(
+    text: string,
+    timeoutMs: number,
+    replyMarkup?: TelegramInlineKeyboard,
+  ): Promise<TelegramOutcome>;
   sendPhoto(input: TelegramMediaInput, timeoutMs: number): Promise<TelegramOutcome>;
   sendDocument(input: TelegramMediaInput, timeoutMs: number): Promise<TelegramOutcome>;
 }
@@ -496,6 +508,16 @@ export interface StaffNoticeDelivery {
  * tiempo que gastó el primer intento es exactamente el que ya no tiene el
  * segundo. Cuando no queda, se para sin enviar — que es la misma decisión que
  * ya se toma ante un desenlace desconocido, por el mismo motivo.
+ *
+ * ── El teclado, cuando lo hay (6D.3.D) ─────────────────────────────────────
+ *
+ * `replyMarkup` llega YA CONSTRUIDO y firmado desde el cableado, porque firmar
+ * exige un secreto y este módulo no lee entorno. Aquí es un dato opaco: se
+ * adjunta y se propaga por los tres intentos SIN reconstruirlo, así que los
+ * botones del texto de respaldo son literalmente los mismos objetos que los de
+ * la foto que Telegram rechazó.
+ *
+ * Ausente ⇒ ni una clave nueva en la petición.
  */
 export async function deliverStaffNotice(
   sender: StaffNoticeSender,
@@ -503,6 +525,7 @@ export async function deliverStaffNotice(
   file: StaffProofFile | null,
   proofId: string,
   deadline: InvocationDeadline,
+  replyMarkup?: TelegramInlineKeyboard,
 ): Promise<StaffNoticeDelivery> {
   const sinPresupuesto = (attempts: number): StaffNoticeDelivery => ({
     via: 'skipped',
@@ -515,15 +538,26 @@ export async function deliverStaffNotice(
   if (file === null || medio === null) {
     const techo = noticeSendTimeoutMs(deadline);
     if (techo === null) return sinPresupuesto(0);
-    const outcome = await sender.sendText(`${text}\n\n${STAFF_NOTICE_NO_FILE}`, techo);
+    const outcome = await sender.sendText(
+      `${text}\n\n${STAFF_NOTICE_NO_FILE}`,
+      techo,
+      replyMarkup,
+    );
     return { via: 'text', outcome, attempts: 1 };
   }
 
+  // El teclado entra en el MISMO objeto que el archivo, y por eso viaja solo de
+  // `sendPhoto` a `sendDocument`: nadie tiene que acordarse de volver a pasarlo
+  // en el salto, y «acordarse» es exactamente como se pierden los botones.
+  //
+  // Sin teclado la clave NO existe, no vale `undefined`: el transporte mira
+  // `!== undefined` y así el `FormData` queda idéntico al de antes de esta fase.
   const adjunto: TelegramMediaInput = {
     caption: text,
     bytes: file.bytes,
     filename: staffNoticeFilename(proofId, file.mimeType),
     mimeType: file.mimeType,
+    ...(replyMarkup !== undefined ? { replyMarkup } : {}),
   };
 
   // El FormData y la copia de los bytes los hace el transporte, así que la
@@ -553,7 +587,7 @@ export async function deliverStaffNotice(
   const ultimo = noticeSendTimeoutMs(deadline);
   if (ultimo === null) return sinPresupuesto(attempts);
   attempts += 1;
-  outcome = await sender.sendText(`${text}\n\n${STAFF_NOTICE_NO_FILE}`, ultimo);
+  outcome = await sender.sendText(`${text}\n\n${STAFF_NOTICE_NO_FILE}`, ultimo, replyMarkup);
   return { via: 'text', outcome, attempts };
 }
 

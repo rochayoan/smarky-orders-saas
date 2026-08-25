@@ -1096,26 +1096,42 @@ describe('6D.3.A · seguridad de la superficie nueva', () => {
 
 describe('6D.3.A · quién puede usar la superficie nueva', () => {
   /**
-   * ALLOWLIST EXACTA, no un grep más flojo.
+   * DOS ALLOWLISTS EXACTAS, no un grep más flojo.
    *
    * En la subfase A esta lista estaba vacía: el transporte no tenía consumidor.
-   * La C añade el webhook de callbacks, y estos son los ÚNICOS archivos que
-   * pueden tocarlo. La comprobación es de igualdad, no de inclusión: si un
-   * archivo de la lista dejara de usarlo, también falla — así la lista no se
-   * queda con permisos que ya nadie necesita.
+   * La C añadió el webhook. La D añade los avisos, y ese cambio es DELIBERADO:
+   * la expectativa de «cero botones» ya no describe el sistema.
    *
-   * Los avisos siguen fuera a propósito. `staff-notice.ts` y `service.ts` no
-   * aparecen aquí, y esa ausencia es la que garantiza que en producción todavía
-   * no hay ni un botón.
+   * Lo que la sustituye no es un grep más flojo sino uno más fino. Se miden dos
+   * cosas distintas que antes se confundían en una:
+   *
+   *   TRANSPORTE  quién nombra el teclado al mandarlo (`replyMarkup`).
+   *   FÁBRICA     quién CONSTRUYE un teclado de decisión, que es lo que de
+   *               verdad hace falta vigilar: firmar un botón es afirmar que un
+   *               pago se puede decidir desde ahí.
+   *
+   * Las dos se comprueban por IGUALDAD: si aparece un consumidor de más falla,
+   * y si desaparece uno esperado también — así ninguna lista se queda con
+   * permisos que ya nadie necesita.
    */
-  const CONSUMIDORES_PERMITIDOS = [
+  const CONSUMIDORES_TRANSPORTE = [
     'app/api/telegram/webhook/route.test.ts',
     'app/api/telegram/webhook/route.ts',
+    'lib/payment-proof/staff-notice.test.ts',
+    'lib/payment-proof/staff-notice.ts',
     'lib/telegram/decision-flow.test.ts',
     'lib/telegram/decision-flow.ts',
   ];
 
-  it('solo los archivos de la allowlist usan el transporte de callbacks', () => {
+  const CONSTRUCTORES_DE_TECLADO = [
+    'app/api/telegram/webhook/route.ts',
+    'lib/payment-proof/service.ts',
+    'lib/telegram/decision-flow.test.ts',
+    'lib/telegram/decision-flow.ts',
+  ];
+
+  /** Recorre `src/` y devuelve los paths cuyo contenido casa con el patrón. */
+  function archivosQueCasan(patron: RegExp): string[] {
     const raiz = fileURLToPath(new URL('../..', import.meta.url));
     const pendientes = [raiz];
     const usos: string[] = [];
@@ -1129,27 +1145,56 @@ describe('6D.3.A · quién puede usar la superficie nueva', () => {
           continue;
         }
         if (!/\.tsx?$/.test(entrada.name)) continue;
+        // El módulo que DEFINE la superficie y su propio test no se cuentan.
         if (ruta.endsWith(join('alerts', 'telegram.ts'))) continue;
         if (ruta.endsWith(join('alerts', 'telegram.test.ts'))) continue;
 
-        const src = readFileSync(ruta, 'utf8');
-        if (/createTelegramCallbackSender|replyMarkup|TELEGRAM_KEYBOARD_REMOVED/.test(src)) {
+        if (patron.test(readFileSync(ruta, 'utf8'))) {
           usos.push(ruta.slice(raiz.length).replace(/\\/g, '/'));
         }
       }
     }
 
-    expect(usos.sort()).toEqual([...CONSUMIDORES_PERMITIDOS].sort());
+    return usos.sort();
+  }
+
+  it('solo la allowlist manda teclados por el transporte', () => {
+    expect(
+      archivosQueCasan(/createTelegramCallbackSender|replyMarkup|TELEGRAM_KEYBOARD_REMOVED/),
+    ).toEqual([...CONSUMIDORES_TRANSPORTE].sort());
   });
 
-  it('los avisos al mostrador siguen SIN botones', () => {
-    // La subfase D es la que los pinta. Mientras esto pase, lo que hay
-    // desplegado no puede haber cambiado para quien atiende el mostrador.
-    for (const rel of ['../payment-proof/staff-notice.ts', '../payment-proof/service.ts']) {
-      const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
-      expect(src, rel).not.toContain('replyMarkup');
-      expect(src, rel).not.toContain('TELEGRAM_KEYBOARD_REMOVED');
-      expect(src, rel).not.toContain('createTelegramCallbackSender');
-    }
+  it('solo la allowlist CONSTRUYE teclados de decisión', () => {
+    expect(archivosQueCasan(/initialKeyboard|confirmKeyboard/)).toEqual(
+      [...CONSTRUCTORES_DE_TECLADO].sort(),
+    );
+  });
+
+  it('los avisos llevan botones, y cada archivo hace SOLO su parte (6D.3.D)', () => {
+    // Sustituye a la expectativa de «cero botones», que D vuelve obsoleta. No
+    // se afloja: se cambia por una afirmación positiva y acotada sobre CÓMO se
+    // reparte el trabajo, que es lo que impide que vuelva a haber dos verdades
+    // sobre lo que significa un botón.
+    const leer = (rel: string) =>
+      readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/^\s*\/\/.*$/gm, ' ');
+
+    const aviso = leer('../payment-proof/staff-notice.ts');
+    // Lo PROPAGA…
+    expect(aviso).toContain('replyMarkup');
+    // …y no firma nada: sigue siendo puro y sin secretos.
+    expect(aviso).not.toContain('buildCallbackToken');
+    expect(aviso).not.toContain('initialKeyboard');
+    expect(aviso).not.toContain('createHmac');
+    expect(aviso).not.toContain('CALLBACK_SECRET');
+
+    const cableado = leer('../payment-proof/service.ts');
+    // Lo CONSTRUYE, con la fábrica compartida…
+    expect(cableado).toContain('initialKeyboard');
+    expect(cableado).toContain('readCallbackConfig');
+    // …y no con un segundo firmador propio.
+    expect(cableado).not.toContain('buildCallbackToken');
+    expect(cableado).not.toContain('createHmac');
   });
 });

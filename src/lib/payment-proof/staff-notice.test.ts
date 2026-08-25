@@ -1,7 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { TELEGRAM_CAPTION_MAX_CHARS, type TelegramOutcome } from '@/lib/alerts/telegram';
+import {
+  TELEGRAM_CAPTION_MAX_CHARS,
+  type TelegramInlineKeyboard,
+  type TelegramOutcome,
+} from '@/lib/alerts/telegram';
 import { INVOCATION_SAFETY_MARGIN_MS } from '@/lib/orders/notifications/retry-policy';
 import {
   createInvocationDeadline,
@@ -416,13 +420,29 @@ function transporte(...respuestas: TelegramOutcome[]) {
     texto?: string;
     /** Techo que la cadena le pasó a ESTA llamada (5D.9L.2). */
     techo: number;
+    /**
+     * El teclado TAL Y COMO llegó (6D.3.D).
+     *
+     * Se guarda la referencia, no una copia: así se puede comprobar que en los
+     * fallbacks viaja EL MISMO objeto y no uno reconstruido que casualmente se
+     * le parezca.
+     */
+    markup?: TelegramInlineKeyboard;
+    /** Distingue «no vino teclado» de «vino uno vacío». */
+    traeMarkup: boolean;
   }> = [];
   let i = 0;
   const siguiente = (): TelegramOutcome => respuestas[i++] ?? { kind: 'sent' };
 
   const sender: StaffNoticeSender = {
-    async sendText(texto, techo) {
-      llamadas.push({ metodo: 'sendText', texto, techo });
+    async sendText(texto, techo, replyMarkup) {
+      llamadas.push({
+        metodo: 'sendText',
+        texto,
+        techo,
+        markup: replyMarkup,
+        traeMarkup: replyMarkup !== undefined,
+      });
       return siguiente();
     },
     async sendPhoto(input, techo) {
@@ -431,6 +451,10 @@ function transporte(...respuestas: TelegramOutcome[]) {
         caption: input.caption,
         filename: input.filename,
         techo,
+        markup: input.replyMarkup,
+        // `in`, no `!== undefined`: lo que se vigila es que la CLAVE no exista
+        // cuando no hay teclado, que es lo que deja el payload byte a byte.
+        traeMarkup: 'replyMarkup' in input,
       });
       return siguiente();
     },
@@ -440,6 +464,8 @@ function transporte(...respuestas: TelegramOutcome[]) {
         caption: input.caption,
         filename: input.filename,
         techo,
+        markup: input.replyMarkup,
+        traeMarkup: 'replyMarkup' in input,
       });
       return siguiente();
     },
@@ -1121,5 +1147,179 @@ describe('el caption no se descuadra con nombres hostiles', () => {
     );
     expect(texto).toContain('Cliente: Ana Quispe');
     expect(texto).not.toMatch(/[\u2029\u200B]/);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6D.3.D — EL TECLADO VIAJA POR LA CADENA
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * PROPAGACIÓN DEL TECLADO.
+ *
+ * Para este módulo el teclado es OPACO: no lo construye, no lo firma y no mira
+ * dentro. Por eso aquí se usa un literal y no un token real — si estas pruebas
+ * necesitaran firmar algo, sería la señal de que la responsabilidad se coló en
+ * el sitio equivocado.
+ *
+ * Lo que se protege es lo único que este archivo decide: que el teclado llegue
+ * a los TRES intentos, que sea el MISMO, y que sin él la petición no cambie.
+ */
+const TECLADO: TelegramInlineKeyboard = {
+  inlineKeyboard: [
+    [
+      { text: '✅ Confirmar pago', callbackData: 'p1.a.AAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBB' },
+      { text: '❌ Rechazar', callbackData: 'p1.r.AAAAAAAAAAAAAAAAAAAAAA.CCCCCCCCCCCCCCCCCCCCCC' },
+    ],
+  ],
+};
+
+const FOTO = { bytes: BYTES, mimeType: 'image/jpeg' };
+const PDF = { bytes: BYTES, mimeType: 'application/pdf' };
+
+describe('6D.3.D — el teclado llega a los tres intentos', () => {
+  it('una foto lo lleva adjunto', async () => {
+    const t = transporte({ kind: 'sent' });
+    await deliverStaffNotice(t.sender, 'hola', FOTO, PROOF_ID, HOLGADO, TECLADO);
+
+    expect(t.llamadas.map((l) => l.metodo)).toEqual(['sendPhoto']);
+    expect(t.llamadas[0].markup).toBe(TECLADO);
+    expect(t.llamadas[0].caption).toBe('hola');
+  });
+
+  it('un PDF lo lleva adjunto', async () => {
+    const t = transporte({ kind: 'sent' });
+    await deliverStaffNotice(t.sender, 'hola', PDF, PROOF_ID, HOLGADO, TECLADO);
+
+    expect(t.llamadas.map((l) => l.metodo)).toEqual(['sendDocument']);
+    expect(t.llamadas[0].markup).toBe(TECLADO);
+  });
+
+  it('un aviso sin archivo lo lleva en el texto', async () => {
+    const t = transporte({ kind: 'sent' });
+    await deliverStaffNotice(t.sender, 'hola', null, PROOF_ID, HOLGADO, TECLADO);
+
+    expect(t.llamadas.map((l) => l.metodo)).toEqual(['sendText']);
+    expect(t.llamadas[0].markup).toBe(TECLADO);
+    expect(t.llamadas[0].texto).toBe(`hola\n\n${STAFF_NOTICE_NO_FILE}`);
+  });
+
+  it('photo → document conserva EL MISMO objeto, no una copia', async () => {
+    const t = transporte({ kind: 'permanent', code: 'bad_request' }, { kind: 'sent' });
+    await deliverStaffNotice(t.sender, 'hola', FOTO, PROOF_ID, HOLGADO, TECLADO);
+
+    expect(t.llamadas.map((l) => l.metodo)).toEqual(['sendPhoto', 'sendDocument']);
+    // `toBe`, identidad referencial: reconstruir el teclado en cada salto es
+    // exactamente como se acaban mandando botones firmados con otra cosa.
+    expect(t.llamadas[0].markup).toBe(TECLADO);
+    expect(t.llamadas[1].markup).toBe(TECLADO);
+    expect(t.llamadas[1].markup).toBe(t.llamadas[0].markup);
+  });
+
+  it('photo → document → text conserva EL MISMO objeto en los tres', async () => {
+    const t = transporte(
+      { kind: 'permanent', code: 'bad_request' },
+      { kind: 'permanent', code: 'bad_request' },
+      { kind: 'sent' },
+    );
+    await deliverStaffNotice(t.sender, 'hola', FOTO, PROOF_ID, HOLGADO, TECLADO);
+
+    expect(t.llamadas.map((l) => l.metodo)).toEqual(['sendPhoto', 'sendDocument', 'sendText']);
+    for (const l of t.llamadas) expect(l.markup).toBe(TECLADO);
+  });
+
+  it('el orden y el número de intentos NO cambian por llevar teclado', async () => {
+    const respuestas: TelegramOutcome[] = [
+      { kind: 'permanent', code: 'bad_request' },
+      { kind: 'permanent', code: 'bad_request' },
+      { kind: 'sent' },
+    ];
+    const con = transporte(...respuestas);
+    const sin = transporte(...respuestas);
+
+    const rCon = await deliverStaffNotice(con.sender, 'hola', FOTO, PROOF_ID, HOLGADO, TECLADO);
+    const rSin = await deliverStaffNotice(sin.sender, 'hola', FOTO, PROOF_ID, HOLGADO);
+
+    expect(rCon).toEqual(rSin);
+    expect(con.llamadas.map((l) => l.metodo)).toEqual(sin.llamadas.map((l) => l.metodo));
+    expect(con.llamadas.map((l) => l.techo)).toEqual(sin.llamadas.map((l) => l.techo));
+  });
+});
+
+describe('6D.3.D — sin teclado, la petición es la de siempre', () => {
+  it('el adjunto NO lleva la clave `replyMarkup`', async () => {
+    // No basta con que valga `undefined`: el transporte mira `!== undefined`
+    // para decidir si serializa, y una clave presente cambiaría el FormData.
+    const t = transporte({ kind: 'sent' });
+    await deliverStaffNotice(t.sender, 'hola', FOTO, PROOF_ID, HOLGADO);
+
+    expect(t.llamadas[0].traeMarkup).toBe(false);
+    expect(t.llamadas[0].markup).toBeUndefined();
+  });
+
+  it('`sendText` recibe `undefined`, no un teclado vacío', async () => {
+    const t = transporte({ kind: 'sent' });
+    await deliverStaffNotice(t.sender, 'hola', null, PROOF_ID, HOLGADO);
+
+    expect(t.llamadas[0].traeMarkup).toBe(false);
+    expect(t.llamadas[0].markup).toBeUndefined();
+  });
+
+  it('tampoco en los fallbacks', async () => {
+    const t = transporte(
+      { kind: 'permanent', code: 'bad_request' },
+      { kind: 'permanent', code: 'bad_request' },
+      { kind: 'sent' },
+    );
+    await deliverStaffNotice(t.sender, 'hola', FOTO, PROOF_ID, HOLGADO);
+
+    expect(t.llamadas.map((l) => l.traeMarkup)).toEqual([false, false, false]);
+  });
+});
+
+describe('6D.3.D — el caption no cambia ni un byte por llevar botones', () => {
+  const casos: Array<[string, StaffProofFacts, StaffProofOrder | null]> = [
+    ['asociado', hechos(), pedido()],
+    ['tardío con episodio', hechos({ notifyLateAttempt: true }), pedido()],
+    [
+      'revisión manual sin episodio',
+      hechos({ matchMethod: 'unresolved', attemptId: null }),
+      null,
+    ],
+  ];
+
+  for (const [nombre, facts, order] of casos) {
+    it(`${nombre}: mismo texto se mande con teclado o sin él`, async () => {
+      const texto = buildStaffProofMessage(facts, order, AHORA);
+
+      const con = transporte({ kind: 'sent' });
+      const sin = transporte({ kind: 'sent' });
+      await deliverStaffNotice(con.sender, texto, FOTO, PROOF_ID, HOLGADO, TECLADO);
+      await deliverStaffNotice(sin.sender, texto, FOTO, PROOF_ID, HOLGADO);
+
+      // Idéntico carácter a carácter: el único cambio observable es el teclado.
+      expect(con.llamadas[0].caption).toBe(sin.llamadas[0].caption);
+      expect(con.llamadas[0].caption).toBe(texto);
+      expect(con.llamadas[0].filename).toBe(sin.llamadas[0].filename);
+    });
+  }
+
+  it('el texto de respaldo tampoco cambia', async () => {
+    const con = transporte({ kind: 'sent' });
+    const sin = transporte({ kind: 'sent' });
+    await deliverStaffNotice(con.sender, 'hola', null, PROOF_ID, HOLGADO, TECLADO);
+    await deliverStaffNotice(sin.sender, 'hola', null, PROOF_ID, HOLGADO);
+
+    expect(con.llamadas[0].texto).toBe(sin.llamadas[0].texto);
+  });
+
+  it('el aviso sigue sin `parse_mode`: para Telegram esto es literal', () => {
+    // Sin comentarios: el JSDoc explica precisamente que NO se manda
+    // `parse_mode`, y buscarlo ahí haría fallar el test por decir la verdad.
+    const fuente = readFileSync(fileURLToPath(new URL('./staff-notice.ts', import.meta.url)), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/^\s*\/\/.*$/gm, ' ');
+    expect(fuente).not.toContain('parse_mode');
+    expect(buildStaffProofMessage(hechos(), pedido(), AHORA)).not.toMatch(/[*_`]\w/);
   });
 });

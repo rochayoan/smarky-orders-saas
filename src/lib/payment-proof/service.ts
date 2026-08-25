@@ -40,6 +40,9 @@ import {
 } from './late-notice';
 import { createSupabasePaymentProofRepository } from './repository';
 import { createTelegramMediaSender, TELEGRAM_MEDIA_TIMEOUT_MS } from '@/lib/alerts/telegram';
+import type { TelegramInlineKeyboard } from '@/lib/alerts/telegram';
+import { readCallbackConfig, type CallbackConfig } from '@/lib/telegram/callback-config';
+import { initialKeyboard } from '@/lib/telegram/decision-flow';
 import {
   createInvocationDeadline,
   orderSummaryTimeoutMs,
@@ -118,6 +121,34 @@ function downloadPort(): PaymentProofDownloadPort {
   };
 }
 
+/**
+ * ¿Lleva botones este aviso? (Fase 6D.3.D) — PURA, sin entorno y sin red.
+ *
+ * ── Por qué `attemptId` y NO `kind === 'associated'` ────────────────────────
+ *
+ * Porque son cosas distintas y confundirlas quitaría botones a pagos que sí se
+ * pueden decidir. Un comprobante que llega tarde pero identificado sale con
+ * formato de revisión manual —`notifyLateAttempt` fuerza `manual_review`— y aun
+ * así tiene un episodio real detrás. Lo que hace decidible a un aviso es que
+ * exista el intento, no cómo se titule el mensaje.
+ *
+ * No abre ninguna consulta: `attemptId` ya viene en los hechos del intake.
+ *
+ * Devuelve `null` —y por tanto ningún botón— en cuanto falte cualquier cosa:
+ * sin episodio, sin configuración completa, o con un `attemptId` que no sea un
+ * UUID canónico. Nunca lanza: un aviso sin botones es infinitamente mejor que
+ * una captura rota por un teclado.
+ */
+export function staffNoticeKeyboard(
+  attemptId: string | null,
+  config: CallbackConfig | null,
+): TelegramInlineKeyboard | null {
+  if (attemptId === null || config === null) return null;
+  // El teclado y su firma salen de `decision-flow`, el mismo módulo que lee el
+  // webhook. Un segundo formato o un segundo firmador aquí serían dos verdades
+  // sobre lo que significa un botón.
+  return initialKeyboard(attemptId, config.callbackSecret);
+}
 
 /**
  * Notificador del MOSTRADOR por Telegram (Fase 6D.2F.5D.9L.2) — server-only.
@@ -155,6 +186,15 @@ export function createStaffProofNotice(): StaffProofNoticePort | undefined {
   }
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return undefined;
 
+  // Una sola vez, al construir el puerto: `readCallbackConfig` es pura y no
+  // toca red, pero validar cinco variables por cada comprobante sería trabajo
+  // repetido para un resultado que no puede cambiar dentro de la invocación.
+  //
+  // `null` aquí NO impide avisar. Significa exactamente una cosa: el aviso sale
+  // como salía antes de esta fase, sin botones. Por eso se lee aparte de las
+  // dos credenciales de arriba, que sí son condición para avisar.
+  const callbackConfig = readCallbackConfig(env);
+
   const sender = createTelegramMediaSender({
     botToken: env.TELEGRAM_BOT_TOKEN,
     chatId: env.TELEGRAM_CHAT_ID,
@@ -183,10 +223,22 @@ export function createStaffProofNotice(): StaffProofNoticePort | undefined {
 
       const texto = buildStaffProofMessage(facts, resumen.value, Date.now());
 
+      // El teclado se construye UNA vez, con datos que ya están en memoria: el
+      // `attemptId` viene en los hechos y el secreto en la configuración leída
+      // arriba. Cero consultas, cero descargas, cero escrituras.
+      const teclado = staffNoticeKeyboard(facts.attemptId, callbackConfig);
+
       // La cadena de degradación vive en el módulo puro y está probada allí:
       // aquí solo se le da un transporte real y el mismo deadline, que ella
       // revalida antes de cada POST.
-      const entrega = await deliverStaffNotice(sender, texto, file, facts.proofId, deadline);
+      const entrega = await deliverStaffNotice(
+        sender,
+        texto,
+        file,
+        facts.proofId,
+        deadline,
+        teclado ?? undefined,
+      );
 
       // Observabilidad sin nada que pueda filtrar: ni teléfono, ni chat_id, ni
       // token, ni storage key, ni el texto, ni los bytes. El `proof_id` es
@@ -198,6 +250,9 @@ export function createStaffProofNotice(): StaffProofNoticePort | undefined {
         via: entrega.via,
         attempts: entrega.attempts,
         result: entrega.outcome.kind,
+        // Un booleano, nunca el teclado ni el token. Es lo que permite ver en
+        // producción si esta fase está inerte sin mirar las variables.
+        buttons: teclado !== null,
       });
     },
   };
