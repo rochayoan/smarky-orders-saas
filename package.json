@@ -12,7 +12,8 @@
     "smoke:r2": "vitest run --config vitest.eval.config.ts evals/r2-storage.eval.ts",
     "smoke:payment-proof-repo": "vitest run --config vitest.eval.config.ts evals/payment-proof-repository.eval.ts",
     "eval:payment-attempts": "vitest run --config vitest.eval.config.ts evals/payment-attempts-concurrency.eval.ts",
-    "eval:payment-bridge": "vitest run --config vitest.eval.config.ts evals/payment-attempts-bridge.eval.ts"
+    "eval:payment-bridge": "vitest run --config vitest.eval.config.ts evals/payment-attempts-bridge.eval.ts",
+    "eval:delivery-tariff": "vitest run --config vitest.eval.config.ts evals/delivery-tariff-v2.eval.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1114.0",
