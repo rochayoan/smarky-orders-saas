@@ -655,3 +655,82 @@ describe('saneado y textos', () => {
     }
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LA UBICACIÓN SOBREVIVE A LA DECISIÓN
+//
+// El bloque `📍` es nuevo en el caption. Esto fija que decidir sobre el
+// comprobante NO se lo lleva por delante: el recorte solo suelta líneas de
+// producto, y el ancla de la decisión sigue siendo `Estado:`.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('el bloque de ubicación frente al flujo de decisión', () => {
+  const CON_UBICACION = [
+    '🧾 Comprobante recibido',
+    '',
+    'Pedido: ORD-000042',
+    'Cliente: Juan García',
+    'Modalidad: Delivery',
+    'Productos:',
+    '• 1 × Doble o Nada — Bs 32,00',
+    'Envío: Bs 10,00',
+    'Total: Bs 42,00',
+    '',
+    '📍 Ubicación del delivery:',
+    'https://www.google.com/maps/search/?api=1&query=-17.8405,-63.1818',
+    '',
+    'Estado: Pendiente de revisión',
+    'Hora: 25/08/2026, 14:30',
+    '',
+    '💬 Abrir chat: https://wa.me/59171234567',
+  ].join('\n');
+
+  it('confirmar el pago conserva la ubicación intacta', () => {
+    const nuevo = applyDecisionToCaption(CON_UBICACION, describeOutcome(ganado(), AHORA));
+    expect(nuevo).toContain('📍 Ubicación del delivery:');
+    expect(nuevo).toContain('https://www.google.com/maps/search/?api=1&query=-17.8405,-63.1818');
+    // Y el estado sí se sustituyó en su sitio.
+    expect(nuevo).not.toContain('Estado: Pendiente de revisión');
+  });
+
+  it('reintentar la decisión no duplica la ubicación', () => {
+    const d = describeOutcome(ganado(), AHORA);
+    const una = applyDecisionToCaption(CON_UBICACION, d);
+    const dos = applyDecisionToCaption(una, d);
+    expect(dos).toBe(una);
+    expect(dos.split('\n').filter((l) => l.startsWith('📍'))).toHaveLength(1);
+  });
+
+  it('el enlace del mapa NO se confunde con el enlace de chat del final', () => {
+    const nuevo = applyDecisionToCaption(CON_UBICACION, describeOutcome(ganado(), AHORA));
+    const lineas = nuevo.split('\n');
+    const ultima = [...lineas].reverse().find((l) => l !== '') as string;
+    expect(ultima.startsWith('💬')).toBe(true);
+  });
+
+  it('cuando hay que recortar, se sueltan PRODUCTOS y no la ubicación', () => {
+    const muchos = [
+      '🧾 Comprobante recibido',
+      '',
+      'Pedido: ORD-000042',
+      'Modalidad: Delivery',
+      'Productos:',
+      ...Array.from({ length: 60 }, (_, i) => `• 1 × Producto larguísimo número ${i} — Bs 32,00`),
+      'Total: Bs 109,00',
+      '',
+      '📍 Ubicación del delivery:',
+      'https://www.google.com/maps/search/?api=1&query=-17.8405,-63.1818',
+      '',
+      'Estado: Pendiente de revisión',
+      'Hora: 25/08/2026, 14:30',
+      '',
+      '💬 Abrir chat: https://wa.me/59171234567',
+    ].join('\n');
+
+    const nuevo = applyDecisionToCaption(muchos, describeOutcome(ganado(), AHORA));
+    expect(nuevo.length).toBeLessThanOrEqual(TELEGRAM_CAPTION_MAX_CHARS);
+    expect(nuevo).toContain('📍 Ubicación del delivery:');
+    expect(nuevo).toContain('https://www.google.com/maps/search/?api=1&query=-17.8405,-63.1818');
+    expect(nuevo).toContain('💬 Abrir chat: https://wa.me/59171234567');
+  });
+});

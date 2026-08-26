@@ -81,3 +81,74 @@ export function singleLine(value: string, maxLength = 120): string {
   const limpio = value.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
   return limpio.length <= maxLength ? limpio : `${limpio.slice(0, maxLength - 1)}…`;
 }
+
+// ── UBICACIÓN DE ENTREGA ────────────────────────────────────────────────────
+
+/**
+ * Etiqueta del bloque de ubicación.
+ *
+ * Dice «del delivery», NO «ubicación actual»: es el punto de entrega que el
+ * cliente registró al hacer el pedido, no dónde está esa persona ahora. La
+ * diferencia importa para quien reparte, que sale hacia ahí horas después.
+ */
+export const DELIVERY_LOCATION_LABEL = '📍 Ubicación del delivery:';
+
+/** Rangos geográficos válidos. Fuera de ellos el enlace no señalaría a la Tierra. */
+const LAT_ABS_MAX = 90;
+const LNG_ABS_MAX = 180;
+
+/**
+ * Decimales con los que se escribe cada coordenada.
+ *
+ * Siete decimales son ~1 cm: más precisión de la que da un GPS de teléfono. Se
+ * fija un número EXACTO de decimales, en vez de volcar el número tal cual,
+ * porque `String(0.0000001)` produce `1e-7` y Google Maps no interpreta la
+ * notación exponencial: abriría el mapa en un punto equivocado sin dar error.
+ */
+const COORD_DECIMALS = 7;
+
+/** `-16.5` → `'-16.5'`; `1e-7` → `'0.0000001'`. Nunca notación exponencial. */
+function formatCoord(value: number): string {
+  const fijo = value.toFixed(COORD_DECIMALS);
+  // Se sueltan los ceros de cola por legibilidad; `toFixed` siempre deja punto,
+  // así que el punto huérfano se va con ellos.
+  const limpio = fijo.replace(/\.?0+$/, '');
+  // `-0` sale de `(-0.00000001).toFixed(7)`: es válido pero se lee como error.
+  return limpio === '-0' || limpio === '' ? '0' : limpio;
+}
+
+/**
+ * Enlace de Google Maps al punto de entrega, o `null` si no se puede confiar.
+ *
+ * Valida ANTES de construir: una coordenada ausente, no numérica, no finita o
+ * fuera de rango no se pega cruda en el mensaje. Devolver `null` —y no una URL
+ * a medias— es lo que permite a quien llama omitir la línea entera en vez de
+ * mandar un enlace que abre el mapa en cualquier parte.
+ */
+export function googleMapsLocationLink(latitude: unknown, longitude: unknown): string | null {
+  if (typeof latitude !== 'number' || typeof longitude !== 'number') return null;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  if (Math.abs(latitude) > LAT_ABS_MAX || Math.abs(longitude) > LNG_ABS_MAX) return null;
+  return `https://www.google.com/maps/search/?api=1&query=${formatCoord(latitude)},${formatCoord(longitude)}`;
+}
+
+/**
+ * El bloque de ubicación listo para insertar en un aviso, o `[]` si no procede.
+ *
+ * ÚNICO sitio donde vive la regla: la ubicación solo acompaña a un pedido
+ * `delivery`. En un pedido para recoger no hay nada que entregar a domicilio y
+ * la línea sobra; aunque el pedido arrastre coordenadas de un intento anterior,
+ * aquí no salen.
+ *
+ * Devuelve un array —vacío o de dos líneas— para que quien llama lo esparza con
+ * `...` en su lista de líneas y no tenga que decidir nada.
+ */
+export function deliveryLocationLines(input: {
+  deliveryType: string;
+  latitude: unknown;
+  longitude: unknown;
+}): string[] {
+  if (input.deliveryType !== 'delivery') return [];
+  const enlace = googleMapsLocationLink(input.latitude, input.longitude);
+  return enlace === null ? [] : [DELIVERY_LOCATION_LABEL, enlace];
+}

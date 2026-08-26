@@ -13,6 +13,7 @@ import type {
   DeliveryQuoteStatus,
 } from '@/types';
 import { deliveryQuoteView, type DeliveryStateView } from './delivery-state';
+import { canQuoteManually } from './manual-quote';
 import type { RawProofRow } from './proof-view';
 import {
   toOrderPaymentView,
@@ -100,6 +101,14 @@ export interface OrderDetailItem {
 
 /** Vista de detalle: incluye contacto operativo, nunca campos técnicos. */
 export interface OrderDetail {
+  /**
+   * ¿Se puede poner la tarifa a mano en este pedido? (Subfase C)
+   *
+   * Lo decide `canQuoteManually` con las MISMAS cinco condiciones que exige la
+   * RPC. Se resuelve en el servidor y viaja ya resuelto para que la UI no tenga
+   * que reimplementar la regla —y no pueda desincronizarse de ella—.
+   */
+  canQuoteManually: boolean;
   orderNumber: string;
   createdAt: string;
   updatedAt: string;
@@ -223,6 +232,13 @@ export function toOrderDetail(
     confirmedAt: row.confirmed_at,
     status: row.status,
     deliveryType: row.delivery_type,
+    canQuoteManually: canQuoteManually({
+      deliveryType: row.delivery_type,
+      deliveryPricing: row.delivery_pricing,
+      deliveryQuoteStatus: row.delivery_quote_status,
+      deliveryDistanceMeters: row.delivery_distance_meters,
+      status: row.status,
+    }),
     items: items.map((it) => ({
       name: it.product_name_snapshot,
       quantity: it.quantity,

@@ -1,5 +1,6 @@
 import { deliveryTypeLabel, formatMoney } from '@/lib/dashboard/format';
 import {
+  deliveryLocationLines,
   formatBoliviaTime,
   singleLine,
   whatsappChatLink,
@@ -91,6 +92,13 @@ export interface StaffProofOrder {
   deliveryType: DeliveryType;
   deliveryAmount: number;
   totalAmount: number;
+  /**
+   * Punto de entrega registrado en el pedido, tal cual está guardado. Llega en
+   * el MISMO embed que el resto del resumen, así que la línea de ubicación no
+   * cuesta ninguna consulta extra ni una segunda medición de distancia.
+   */
+  deliveryLatitude: number | null;
+  deliveryLongitude: number | null;
   /**
    * Las líneas del pedido. OBLIGATORIO y posiblemente vacío, no opcional: quien
    * lee el resumen siempre sabe si hay productos o no, y un campo que se puede
@@ -308,6 +316,14 @@ export function itemLines(items: readonly StaffProofOrderItem[]): string[] {
   return lineas;
 }
 
+/**
+ * Antepone una línea en blanco a un bloque, o devuelve `[]` si el bloque lo
+ * está. Así un bloque omitido no deja un hueco doble en el aviso.
+ */
+function conSeparador(bloque: readonly string[]): string[] {
+  return bloque.length === 0 ? [] : ['', ...bloque, ''];
+}
+
 export function buildStaffProofMessage(
   facts: StaffProofFacts,
   order: StaffProofOrder | null,
@@ -334,6 +350,17 @@ export function buildStaffProofMessage(
             ? [`Envío: ${formatMoney(order.deliveryAmount)}`]
             : []),
           `Total: ${formatMoney(order.totalAmount)}`,
+          // Dónde hay que llevarlo. Solo en delivery y solo si las coordenadas
+          // guardadas son fiables; el bloque se omite entero en cualquier otro
+          // caso y el aviso sale igual. Son las MISMAS coordenadas del pedido:
+          // ni se vuelve a medir la distancia ni se geocodifica nada.
+          ...conSeparador(
+            deliveryLocationLines({
+              deliveryType: order.deliveryType,
+              latitude: order.deliveryLatitude,
+              longitude: order.deliveryLongitude,
+            }),
+          ),
           'Estado: Pendiente de revisión',
           hora,
         ]

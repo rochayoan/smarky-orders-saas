@@ -148,15 +148,40 @@ export function migraciones(): Array<{ nombre: string; sql: string }> {
 }
 
 /**
+ * Prefijo de la migración MÁS ALTA del repositorio, leído de la carpeta.
+ *
+ * Antes de la Subfase C el default de `prepararEsquema` era el literal '0024' y
+ * su docstring afirmaba «sigue a la migración más alta». Al entrar 0025 esa
+ * afirmación dejó de ser cierta sin que nada se pusiera en rojo: las llamadas
+ * sin cutoff seguían preparando un esquema una migración por detrás, en verde y
+ * en silencio. Justamente el falso verde que las tres puertas existen para
+ * impedir, colado por la puerta de al lado.
+ *
+ * Derivarlo de `readdirSync` cierra la clase entera de fallo: la próxima
+ * migración lo mueve sola y nadie tiene que acordarse de tocar un número.
+ */
+export function ultimoCutoff(): string {
+  const todas = migraciones();
+  if (todas.length === 0) {
+    throw new Error('ultimoCutoff: no hay migraciones en supabase/migrations.');
+  }
+  // `migraciones()` ya viene ordenada por nombre y los prefijos son numéricos de
+  // ancho fijo, así que el orden lexicográfico y el numérico coinciden.
+  return todas[todas.length - 1].nombre.slice(0, 4);
+}
+
+/**
  * Deja la base con las migraciones aplicadas hasta `hasta`, INCLUSIVE.
  *
  * Se aplica el esquema entero y no solo las últimas: las nuevas dependen de
  * `orders`, `order_notifications` y `payment_proofs`, y probarlas sobre un
  * esquema recortado a mano probaría un esquema que no existe en ningún sitio.
  *
- * El default sigue a la migración más alta del repositorio (5D.9N: 0024). Que
- * apunte a la última es lo que sostiene la premisa de los evals: lo que
- * interrogan después es la definición que GANA, no la de un archivo concreto.
+ * El default sigue a la migración más alta del repositorio, y ahora lo hace DE
+ * VERDAD: sale de `ultimoCutoff()`, que lee la carpeta. Que apunte a la última
+ * es lo que sostiene la premisa de los evals —lo que interrogan después es la
+ * definición que GANA, no la de un archivo concreto—, y mientras fue un literal
+ * esa premisa se rompía sola con cada migración nueva.
  *
  * `hasta` permite parar antes —el catch-up de 0023 se ejercita aparte, sobre
  * una base que todavía tiene el puente; y el caso de los pedidos cash
@@ -177,7 +202,12 @@ export function migraciones(): Array<{ nombre: string; sql: string }> {
  * Ningún mensaje incluye la URL ni las credenciales: solo prefijos y nombres
  * de archivo.
  */
-export async function prepararEsquema(url: string, hasta = '0024'): Promise<void> {
+export async function prepararEsquema(
+  url: string,
+  // Se evalúa en CADA llamada, así que una migración nueva mueve el default sin
+  // que nadie toque este archivo. Un cutoff explícito lo sigue ganando siempre.
+  hasta: string = ultimoCutoff(),
+): Promise<void> {
   // ── Puerta 1: el destino, ANTES de abrir la conexión ──────────────────────
   //
   // Aplicar 23 migraciones es escribir. La misma lista blanca de host y puerto

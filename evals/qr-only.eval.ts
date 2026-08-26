@@ -214,7 +214,7 @@ beforeAll(async () => {
   if (!disponible) return;
 
   const url = await crearBase(BASE);
-  await prepararEsquema(url); // cadena completa, 0024 incluida
+  await prepararEsquema(url); // cadena completa vigente, incluida la migración más alta
   pool = crearPool(url);
 
   // La base de los pedidos históricos se queda EN 0023 por ahora: el caso 7

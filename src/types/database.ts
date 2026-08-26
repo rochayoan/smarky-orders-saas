@@ -57,14 +57,26 @@ export const DELIVERY_PRICINGS = ['dynamic'] as const;
 export type DeliveryPricing = (typeof DELIVERY_PRICINGS)[number];
 
 /**
- * Estado de la cotización de envío dinámico (Fase 6D.2B). Nullable SIN default:
+ * Estado de la cotización de envío dinámico (Subfase C). Nullable SIN default:
  *   - `'pending'`         → delivery dinámico esperando ubicación/cotización;
  *   - `'quoted'`          → cotización aplicada (distancia + costo escritos);
- *   - `'failed'`          → fallo técnico de Mapbox (reintentable);
- *   - `'out_of_coverage'` → distancia > 18 km (resolución manual);
+ *   - `'failed'`          → fallo técnico del proveedor de rutas (reintentable);
+ *   - `'pending_manual'`  → distancia > 16 km: SÍ se reparte, el precio lo pone
+ *                           una persona desde el dashboard. El pedido sigue
+ *                           vivo y el QR NO se envía hasta aplicar la tarifa;
+ *   - `'out_of_coverage'` → HISTÓRICO. Lo escribían las RPC v1 por distancia
+ *                           (> 18 km). El flujo v2 ya no lo produce y la RPC v2
+ *                           lo rechaza; se conserva por los pedidos que ya lo
+ *                           llevan y porque sigue en el CHECK de la tabla;
  *   - `null`              → no aplica (pickup / legacy / Flow).
  */
-export const DELIVERY_QUOTE_STATUSES = ['pending', 'quoted', 'failed', 'out_of_coverage'] as const;
+export const DELIVERY_QUOTE_STATUSES = [
+  'pending',
+  'quoted',
+  'failed',
+  'pending_manual',
+  'out_of_coverage',
+] as const;
 export type DeliveryQuoteStatus = (typeof DELIVERY_QUOTE_STATUSES)[number];
 
 export const ORDER_STATUSES = [

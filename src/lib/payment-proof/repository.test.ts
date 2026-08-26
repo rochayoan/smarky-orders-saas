@@ -214,6 +214,8 @@ const PEDIDO_EMBEBIDO = {
     delivery_type: 'delivery',
     delivery_amount: 10,
     total_amount: 95.5,
+    delivery_latitude: -16.5,
+    delivery_longitude: -68.15,
     items: [
       { product_name_snapshot: 'Silpancho', quantity: 1, subtotal: 42 },
       { product_name_snapshot: 'Coca 2L', quantity: 2, subtotal: 20 },
@@ -236,6 +238,8 @@ describe('5D.9L.2 — readOrderSummary acota su propio tiempo', () => {
       deliveryType: 'delivery',
       deliveryAmount: 10,
       totalAmount: 95.5,
+      deliveryLatitude: -16.5,
+      deliveryLongitude: -68.15,
       items: [
         { name: 'Silpancho', quantity: 1, subtotal: 42 },
         { name: 'Coca 2L', quantity: 2, subtotal: 20 },
@@ -434,5 +438,69 @@ describe('readOrderSummary — líneas del pedido', () => {
       { name: 'Silpancho', quantity: 2, subtotal: 84 },
       { name: 'Sin subtotal', quantity: 1, subtotal: 0 },
     ]);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LAS COORDENADAS DEL PEDIDO, EN LA MISMA IDA
+//
+// El aviso al mostrador necesita el punto de entrega. Lo que se protege aquí
+// es que ese dato NO cueste una consulta extra: viaja en el embed que ya se
+// hacía, así que no toca el presupuesto de la notificación (5D.9L.2).
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('readOrderSummary — el punto de entrega', () => {
+  it('pide las coordenadas dentro del MISMO embed, sin viajes nuevos', () => {
+    const f = supabaseFalso({ data: PEDIDO_EMBEBIDO });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    void repo.readOrderSummary('proof-1');
+
+    expect(f.registro.selects).toHaveLength(1);
+    const select = f.registro.selects[0];
+    expect(select).toContain('delivery_latitude');
+    expect(select).toContain('delivery_longitude');
+    // Dentro del paréntesis de `orders`, y por delante del embed de items para
+    // que el cierre `) )` siga siendo el del pedido.
+    expect(select.indexOf('delivery_latitude')).toBeGreaterThan(select.indexOf('order:orders ('));
+    expect(select.indexOf('delivery_latitude')).toBeLessThan(select.indexOf('items:order_items'));
+    expect(select.trimEnd().endsWith(') )')).toBe(true);
+    // Y sigue siendo UNA tabla, sin escrituras.
+    expect(f.registro.tablas).toEqual(['payment_proofs']);
+    expect(f.registro.escrituras).toEqual([]);
+  });
+
+  it('lo que no sea un número se descarta en vez de llegar al aviso', async () => {
+    const f = supabaseFalso({
+      data: {
+        order: {
+          ...PEDIDO_EMBEBIDO.order,
+          delivery_latitude: '-16.5',
+          delivery_longitude: null,
+        },
+      },
+    });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    const r = await repo.readOrderSummary('proof-1');
+
+    expect(r?.deliveryLatitude).toBeNull();
+    expect(r?.deliveryLongitude).toBeNull();
+    // El resto del resumen llega igual.
+    expect(r?.orderNumber).toBe('ORD-000039');
+  });
+
+  it('un pedido sin las columnas no rompe la lectura', async () => {
+    const sinCoords = { ...PEDIDO_EMBEBIDO.order } as Record<string, unknown>;
+    delete sinCoords.delivery_latitude;
+    delete sinCoords.delivery_longitude;
+    const f = supabaseFalso({ data: { order: sinCoords } });
+    const repo = createSupabasePaymentProofRepository(f.client as never);
+
+    const r = await repo.readOrderSummary('proof-1');
+
+    expect(r?.deliveryLatitude).toBeNull();
+    expect(r?.deliveryLongitude).toBeNull();
+    expect(r?.totalAmount).toBe(95.5);
   });
 });

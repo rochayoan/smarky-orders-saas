@@ -3,8 +3,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { getServerEnv } from '@/lib/env/env';
 import { getKapsoClient } from '@/lib/kapso/client';
-import { OUT_OF_COVERAGE_TEXT } from '@/lib/kapso/messages';
+import { PENDING_MANUAL_TEXT } from '@/lib/kapso/messages';
 import { createTelegramAlertSender } from '@/lib/alerts/telegram';
+import { buildPendingManualAlert } from '@/lib/notifications/pending-manual-alert';
 import {
   createKapsoNotificationSender,
   createSupabaseNotificationStore,
@@ -15,25 +16,39 @@ import { getDeliveryConfig } from './config';
 import { getDistanceByRoad, type MapboxDistanceResult } from './mapbox';
 import {
   quoteDynamicOrder,
+  type PendingManualAlert,
   type QuoteApplyResult,
   type QuoteMarkResult,
+  type QuoteMarkStatus,
   type QuoteOrchestratorDeps,
   type QuoteOrderRow,
   type QuoteOutcome,
 } from './quote-order';
 
 /**
- * Wiring server-only del orquestador de cotización (Fase 6D.2C).
+ * Wiring server-only del orquestador de cotización (Subfase C).
  *
  * Ensambla las dependencias reales (Supabase + Mapbox + Kapso + Telegram) para
  * `quoteDynamicOrder`. El token de Mapbox NUNCA se registra: solo lo usa
  * `getDistanceByRoad` internamente. El origen de la ruta (RESTAURANT_LAT/LNG) y
  * el timeout salen de `getDeliveryConfig()`.
+ *
+ * == CUTOVER v2 =============================================================
+ *
+ * Este módulo es el ÚNICO punto del código productivo que nombra las RPC de
+ * cotización, y desde la Subfase C habla exclusivamente con la pareja v2:
+ *
+ *   apply_delivery_quote_v2        (tarifa de 16 bandas, techo 16 000 m)
+ *   mark_delivery_quote_result_v2  (destinos 'failed' y 'pending_manual')
+ *
+ * Las v1 —`apply_delivery_quote` y `mark_delivery_quote_result`— siguen
+ * existiendo en la base intactas, pero ya no se invocan desde aquí. Hay una
+ * prueba arquitectónica que falla si vuelven a aparecer en código productivo.
  */
 
 const QUOTE_ORDER_SELECT =
   'id, order_number, delivery_type, status, delivery_pricing, delivery_quote_status, ' +
-  'delivery_latitude, delivery_longitude, customer_phone, ' +
+  'delivery_latitude, delivery_longitude, customer_phone, customer_name, subtotal_amount, ' +
   'menu_session:menu_sessions!orders_menu_session_id_fk ( phone_number_id )';
 
 function unwrapToOne(value: unknown): Record<string, unknown> | null {
@@ -45,6 +60,16 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/** `numeric` de Postgres llega como string por PostgREST; se normaliza o se descarta. */
+function asFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 /** Resultados válidos de apply/mark; cualquier otro se degrada a 'error' (no confirma). */
@@ -76,6 +101,7 @@ export function createQuoteOrchestratorDeps(
   const kapso = getKapsoClient();
   const store = createSupabaseNotificationStore(supabase);
   const sender = createKapsoNotificationSender(kapso);
+  const alert = buildAlert();
 
   return {
     async loadForQuote(orderId: string): Promise<QuoteOrderRow | null> {
@@ -103,6 +129,8 @@ export function createQuoteOrchestratorDeps(
         delivery_longitude: (row.delivery_longitude as number | null) ?? null,
         customer_phone: String(row.customer_phone ?? ''),
         phone_number_id: phoneNumberId,
+        customer_name: typeof row.customer_name === 'string' ? row.customer_name : null,
+        subtotal_amount: asFiniteNumber(row.subtotal_amount),
       };
     },
 
@@ -118,19 +146,23 @@ export function createQuoteOrchestratorDeps(
     },
 
     async applyQuote(orderId, distanceMeters, deliveryAmount): Promise<QuoteApplyResult> {
-      const { data, error } = await supabase.rpc('apply_delivery_quote', {
+      const { data, error } = await supabase.rpc('apply_delivery_quote_v2', {
         p_order_id: orderId,
         p_distance_meters: distanceMeters,
         p_delivery_amount: deliveryAmount,
       });
-      // Un RAISE de la RPC (estado no cotizable, money guard) llega como error:
-      // se degrada a 'error' → el orquestador no confirma nada.
+      // Un RAISE de la RPC (estado no cotizable, money guard, distancia > 16 km)
+      // llega como error: se degrada a 'error' → el orquestador no confirma nada.
       if (error) return { result: 'error' };
       return { result: parseQuoteResult(data) };
     },
 
-    async markQuoteResult(orderId, status, distanceMeters): Promise<QuoteMarkResult> {
-      const { data, error } = await supabase.rpc('mark_delivery_quote_result', {
+    async markQuoteResult(
+      orderId,
+      status: QuoteMarkStatus,
+      distanceMeters,
+    ): Promise<QuoteMarkResult> {
+      const { data, error } = await supabase.rpc('mark_delivery_quote_result_v2', {
         p_order_id: orderId,
         p_status: status,
         p_distance_meters: distanceMeters,
@@ -139,12 +171,31 @@ export function createQuoteOrchestratorDeps(
       return { result: parseQuoteResult(data) };
     },
 
-    async sendOutOfCoverageMessage(order: QuoteOrderRow): Promise<void> {
+    async sendPendingManualMessage(order: QuoteOrderRow): Promise<void> {
       // Texto directo best-effort: NO crea fila en order_notifications ni amplía
-      // notification_type. El orquestador solo lo llama en la transición real.
-      await kapso.sendText(order.customer_phone, OUT_OF_COVERAGE_TEXT, {
+      // notification_type. Sin imagen y sin QR — el total todavía no existe. El
+      // orquestador solo lo llama en la transición real a pending_manual.
+      await kapso.sendText(order.customer_phone, PENDING_MANUAL_TEXT, {
         phoneNumberId: order.phone_number_id || undefined,
       });
+    },
+
+    async alertPendingManual(input: PendingManualAlert): Promise<void> {
+      // Sin Telegram configurado no hay alerta, y eso no es un fallo: el pedido
+      // ya está en pending_manual y visible en el dashboard.
+      if (!alert) return;
+      await alert(
+        buildPendingManualAlert({
+          orderNumber: input.orderNumber,
+          customerName: input.customerName,
+          customerPhone: input.customerPhone,
+          distanceMeters: input.distanceMeters,
+          subtotalAmount: input.subtotalAmount,
+          deliveryType: input.deliveryType,
+          latitude: input.latitude,
+          longitude: input.longitude,
+        }),
+      );
     },
 
     async dispatchConfirmation(orderId: string): Promise<void> {
@@ -153,7 +204,7 @@ export function createQuoteOrchestratorDeps(
       await dispatchSingleNotification(store, sender, orderId, 'confirmation');
     },
 
-    alert: buildAlert(),
+    alert,
   };
 }
 

@@ -76,6 +76,8 @@ function pedido(over: Partial<StaffProofOrder> = {}): StaffProofOrder {
     deliveryType: 'delivery',
     deliveryAmount: 10,
     totalAmount: 52,
+    deliveryLatitude: -16.5,
+    deliveryLongitude: -68.15,
     items: [{ name: 'Silpancho', quantity: 1, subtotal: 42 }],
     ...over,
   };
@@ -100,6 +102,10 @@ describe('5D.9L.2 — el mensaje del caso asociado', () => {
         '• 1 × Silpancho — Bs 42,00',
         'Envío: Bs 10,00',
         'Total: Bs 52,00',
+        '',
+        '📍 Ubicación del delivery:',
+        'https://www.google.com/maps/search/?api=1&query=-16.5,-68.15',
+        '',
         'Estado: Pendiente de revisión',
         'Hora: 19:19',
         '',
@@ -1321,5 +1327,101 @@ describe('6D.3.D — el caption no cambia ni un byte por llevar botones', () => 
       .replace(/^\s*\/\/.*$/gm, ' ');
     expect(fuente).not.toContain('parse_mode');
     expect(buildStaffProofMessage(hechos(), pedido(), AHORA)).not.toMatch(/[*_`]\w/);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LA UBICACIÓN DE ENTREGA EN EL AVISO DE COMPROBANTE
+//
+// Reutiliza el MISMO formateador que la alerta de cotización pendiente, y las
+// mismas coordenadas que ya viajaban en el embed del resumen: ni una consulta
+// más, ni una segunda medición de distancia.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('la ubicación de entrega en el aviso de comprobante', () => {
+  it('un DELIVERY lleva la etiqueta y el enlace clicable', () => {
+    const texto = buildStaffProofMessage(hechos(), pedido(), AHORA);
+    expect(texto).toContain('📍 Ubicación del delivery:');
+    expect(texto).toContain('https://www.google.com/maps/search/?api=1&query=-16.5,-68.15');
+  });
+
+  it('un pedido para RECOGER no lleva ubicación', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ deliveryType: 'pickup', deliveryAmount: 0 }),
+      AHORA,
+    );
+    expect(texto).toContain('Modalidad: Recojo');
+    expect(texto).not.toContain('📍');
+    expect(texto).not.toContain('google.com/maps');
+  });
+
+  it('un delivery SIN coordenadas avisa igual, solo que sin la línea', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ deliveryLatitude: null, deliveryLongitude: null }),
+      AHORA,
+    );
+    expect(texto).not.toContain('📍');
+    expect(texto).toContain('Pedido: ORD-000039');
+    expect(texto).toContain('Total: Bs 52,00');
+    expect(texto).toContain('Estado: Pendiente de revisión');
+    expect(texto).toContain('💬 Abrir chat:');
+  });
+
+  it('coordenadas inválidas se omiten sin romper el aviso', () => {
+    for (const coords of [
+      { deliveryLatitude: 91, deliveryLongitude: -68.15 },
+      { deliveryLatitude: -16.5, deliveryLongitude: 181 },
+      { deliveryLatitude: NaN, deliveryLongitude: NaN },
+      { deliveryLatitude: -16.5, deliveryLongitude: null },
+    ]) {
+      const texto = buildStaffProofMessage(hechos(), pedido(coords), AHORA);
+      expect(texto, JSON.stringify(coords)).not.toContain('google.com/maps');
+      expect(texto, JSON.stringify(coords)).toContain('Estado: Pendiente de revisión');
+    }
+  });
+
+  it('acepta los límites geográficos exactos', () => {
+    const texto = buildStaffProofMessage(
+      hechos(),
+      pedido({ deliveryLatitude: 90, deliveryLongitude: -180 }),
+      AHORA,
+    );
+    expect(texto).toContain('query=90,-180');
+  });
+
+  it('la ubicación NO desplaza al enlace de chat del final', () => {
+    const lineas = buildStaffProofMessage(hechos(), pedido(), AHORA).split('\n');
+    const ultima = [...lineas].reverse().find((l) => l !== '') as string;
+    expect(ultima.startsWith('💬')).toBe(true);
+  });
+
+  it('el aviso de REVISIÓN MANUAL no publica ubicación', () => {
+    // Sin pedido asociado no hay modalidad ni coordenadas de las que fiarse.
+    const texto = buildStaffProofMessage(
+      hechos({ matchMethod: 'unresolved', routingException: 'signal_conflict', attemptId: null }),
+      null,
+      AHORA,
+    );
+    expect(texto).toContain('Comprobante para revisión manual');
+    expect(texto).not.toContain('📍');
+  });
+
+  it('no añade botones ni callback_data al texto', () => {
+    const texto = buildStaffProofMessage(hechos(), pedido(), AHORA);
+    expect(texto).not.toContain('callback_data');
+    expect(texto).not.toContain('reply_markup');
+  });
+
+  it('no deja huecos dobles ni con ubicación ni sin ella', () => {
+    expect(buildStaffProofMessage(hechos(), pedido(), AHORA)).not.toContain('\n\n\n');
+    expect(
+      buildStaffProofMessage(
+        hechos(),
+        pedido({ deliveryLatitude: null, deliveryLongitude: null }),
+        AHORA,
+      ),
+    ).not.toContain('\n\n\n');
   });
 });

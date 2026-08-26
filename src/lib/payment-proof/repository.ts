@@ -266,6 +266,13 @@ export interface ProofOrderSummary {
   deliveryType: DeliveryType;
   deliveryAmount: number;
   totalAmount: number;
+  /**
+   * Punto de entrega ya guardado en el pedido. Viaja en el MISMO embed que el
+   * resto del resumen: no añade ni una consulta al presupuesto del aviso.
+   * `null` en pedidos para recoger y en deliveries que aún no tienen GPS.
+   */
+  deliveryLatitude: number | null;
+  deliveryLongitude: number | null;
   /** Vacío si el pedido no tiene líneas o si el embed no las trajo. */
   items: ProofOrderItem[];
 }
@@ -730,6 +737,7 @@ export function createSupabasePaymentProofRepository(
         .from('payment_proofs')
         .select(
           'order:orders ( order_number, customer_name, delivery_type, delivery_amount, total_amount, ' +
+            'delivery_latitude, delivery_longitude, ' +
             'items:order_items ( product_name_snapshot, quantity, subtotal ) )',
         )
         .eq('id', proofId);
@@ -764,6 +772,8 @@ export function createSupabasePaymentProofRepository(
         delivery_type: DeliveryType;
         delivery_amount: number | null;
         total_amount: number | null;
+        delivery_latitude?: unknown;
+        delivery_longitude?: unknown;
         items?: unknown;
       } | null;
 
@@ -777,6 +787,11 @@ export function createSupabasePaymentProofRepository(
         deliveryType: pedido.delivery_type,
         deliveryAmount: Number(pedido.delivery_amount ?? 0),
         totalAmount: Number(pedido.total_amount ?? 0),
+        // `double precision` llega como número JSON; lo que no lo sea se
+        // descarta aquí y el aviso sale sin la línea de ubicación.
+        deliveryLatitude: typeof pedido.delivery_latitude === 'number' ? pedido.delivery_latitude : null,
+        deliveryLongitude:
+          typeof pedido.delivery_longitude === 'number' ? pedido.delivery_longitude : null,
         items: toProofItems(pedido.items),
       };
     },

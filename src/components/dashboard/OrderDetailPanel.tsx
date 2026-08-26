@@ -8,6 +8,7 @@ import { googleMapsUrl } from '@/lib/dashboard/geo';
 import { paymentMethodMeta } from '@/lib/dashboard/payment';
 import { StatusBadge } from './StatusBadge';
 import { DeliveryStateChip } from './DeliveryStateChip';
+import { ManualQuoteControl } from './ManualQuoteControl';
 import { PaymentSection } from './PaymentSection';
 import { formatMoney, formatTime, formatDate, deliveryTypeLabel, formatCustomerName, formatPhone, formatDistanceKm } from '@/lib/dashboard/format';
 import { updateOrderStatusAction, type UpdateActionResult } from '@/app/dashboard/actions';
@@ -172,8 +173,14 @@ export function OrderDetailPanel({
                 const st = detail.deliveryState; // null en legacy → bloque igual que antes.
                 const showReceived =
                   st != null && (st.key === 'awaiting_location' || st.key === 'quoting' || st.key === 'failed');
+                // La distancia es lo que JUSTIFICA la tarifa manual, así que en
+                // pending_manual se muestra siempre: sin ella, el personal no
+                // tiene con qué decidir el importe.
                 const showDistance =
-                  distanceLabel != null && (st?.key === 'quoted' || st?.key === 'out_of_coverage');
+                  distanceLabel != null &&
+                  (st?.key === 'quoted' ||
+                    st?.key === 'out_of_coverage' ||
+                    st?.key === 'pending_manual');
                 return (
                   <div>
                     <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Entrega</h3>
@@ -204,6 +211,20 @@ export function OrderDetailPanel({
                         <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
                           Revisar manualmente
                         </p>
+                      )}
+                      {/*
+                        La visibilidad la decidió el SERVIDOR con las mismas cinco
+                        condiciones que exige la RPC. La UI no reimplementa la
+                        regla: solo obedece el flag, así que no puede
+                        desincronizarse y ofrecer un botón que solo puede fallar.
+                      */}
+                      {detail.canQuoteManually && (
+                        <ManualQuoteControl
+                          orderNumber={detail.orderNumber}
+                          subtotal={detail.subtotal}
+                          currency={detail.currency}
+                          onApplied={load}
+                        />
                       )}
                     </div>
                   </div>

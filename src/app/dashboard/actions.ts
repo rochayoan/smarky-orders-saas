@@ -30,6 +30,8 @@ import {
   type AttemptReviewFailure,
 } from '@/lib/dashboard/attempt-review';
 import { decidePaymentAttempt } from '@/lib/payment-proof/decide-attempt';
+import { parseManualAmount } from '@/lib/dashboard/manual-quote';
+import { createManualQuotePort } from '@/lib/dashboard/manual-quote-service';
 import type { PaymentProofReviewStatus } from '@/types/database';
 
 export interface LoginState {
@@ -274,5 +276,98 @@ export async function listProofCandidatesAction(
     return { ok: true, candidates };
   } catch {
     return { ok: false };
+  }
+}
+
+/**
+ * Numero de pedido, el MISMO patron que usa `updateOrderStatusAction`.
+ *
+ * La accion entra por numero y no por uuid porque el detalle del dashboard no
+ * expone `orders.id`: hay un invariante de saneamiento que lo prohibe, y el
+ * identificador interno se resuelve en el servidor.
+ */
+const ORDER_NUMBER_PATTERN = /^[A-Za-z0-9-]{1,40}$/;
+
+export type ManualQuoteActionResult =
+  | {
+      ok: true;
+      outcome: 'applied' | 'already_applied';
+      orderNumber: string;
+      deliveryAmount: number;
+      totalAmount: number;
+    }
+  | { ok: false; reason: 'conflict'; deliveryAmount: number; totalAmount: number }
+  | { ok: false; reason: 'not_found' | 'unauthorized' | 'invalid_amount' | 'error' };
+
+/**
+ * Aplica la tarifa de delivery que pone una persona (Subfase C).
+ *
+ * Valida sesion y monto en el SERVIDOR y delega en `apply_manual_delivery_quote`.
+ * NO hace UPDATE sobre `orders`: el total lo recalcula la base desde el subtotal
+ * y la transicion a `quoted`/`confirmed` es atomica bajo `for update`.
+ *
+ * Los tres desenlaces se tratan distinto a proposito:
+ *
+ *   applied         la tarifa acaba de ganar  → se dispara el QR;
+ *   already_applied ya estaba aplicada IGUAL  → se dispara el QR igualmente,
+ *                   porque es el caso de reanudacion: si el proceso murio entre
+ *                   el commit y el despacho, este segundo intento es lo unico
+ *                   que puede completarlo. La idempotencia de
+ *                   order_notifications impide que salga un segundo QR;
+ *   conflict        otro monto ya gano        → NO se envia nada y NO se pisa.
+ *                   Se devuelve el importe ganador para que el personal vea con
+ *                   que se resolvio, en vez de un error mudo.
+ *
+ * Un fallo del envio NO revierte la tarifa: ya esta persistida, y el episodio
+ * queda recuperable por la reconciliacion existente.
+ */
+export async function applyManualDeliveryQuoteAction(
+  orderNumber: string,
+  amount: unknown,
+): Promise<ManualQuoteActionResult> {
+  if (!(await hasValidSession())) return { ok: false, reason: 'unauthorized' };
+  if (typeof orderNumber !== 'string' || !ORDER_NUMBER_PATTERN.test(orderNumber)) {
+    return { ok: false, reason: 'not_found' };
+  }
+
+  const parsed = parseManualAmount(amount);
+  if (!parsed.ok) return { ok: false, reason: 'invalid_amount' };
+
+  try {
+    const port = createManualQuotePort();
+    const result = await port.applyManualQuote(orderNumber, parsed.amount);
+
+    if (result.outcome === 'applied' || result.outcome === 'already_applied') {
+      // El uuid sale del sobre de la RPC, no del navegador.
+      // Best-effort: si el despacho falla, la tarifa NO se revierte.
+      try {
+        await port.dispatchConfirmation(result.data.orderId);
+      } catch {
+        // La reconciliacion existente recoge el episodio pendiente.
+      }
+      revalidatePath('/dashboard');
+      return {
+        ok: true,
+        outcome: result.outcome,
+        orderNumber: result.data.orderNumber,
+        deliveryAmount: result.data.deliveryAmount,
+        totalAmount: result.data.totalAmount,
+      };
+    }
+
+    if (result.outcome === 'conflict') {
+      // Ni se envia QR ni se sobrescribe: solo se muestra el estado real.
+      revalidatePath('/dashboard');
+      return {
+        ok: false,
+        reason: 'conflict',
+        deliveryAmount: result.data.deliveryAmount,
+        totalAmount: result.data.totalAmount,
+      };
+    }
+
+    return { ok: false, reason: result.outcome };
+  } catch {
+    return { ok: false, reason: 'error' };
   }
 }

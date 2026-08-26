@@ -17,6 +17,7 @@ export type DeliveryStateKey =
   | 'awaiting_location'
   | 'quoting'
   | 'failed'
+  | 'pending_manual'
   | 'out_of_coverage'
   | 'quoted';
 
@@ -44,6 +45,7 @@ export interface DeliveryStateInput {
  *   pending  + sin GPS → awaiting_location ("Esperando ubicación", amber)
  *   pending  + con GPS → quoting           ("Calculando envío",    blue)
  *   failed             → failed            ("Error al calcular envío", red)
+ *   pending_manual     → pending_manual    ("Delivery pendiente de cotización", amber)
  *   out_of_coverage    → out_of_coverage   ("Fuera de cobertura",  red)
  *   quoted             → quoted            ("Envío cotizado",      green)
  */
@@ -55,6 +57,14 @@ export function deliveryQuoteView(input: DeliveryStateInput): DeliveryStateView 
   switch (input.deliveryQuoteStatus) {
     case 'failed':
       return { key: 'failed', label: 'Error al calcular envío', tone: 'red' };
+    case 'pending_manual':
+      // Ámbar, no rojo: NO es un error ni un rechazo. El pedido está vivo y
+      // espera una acción del personal, igual que "Esperando ubicación".
+      return {
+        key: 'pending_manual',
+        label: 'Delivery pendiente de cotización',
+        tone: 'amber',
+      };
     case 'out_of_coverage':
       return { key: 'out_of_coverage', label: 'Fuera de cobertura', tone: 'red' };
     case 'quoted':

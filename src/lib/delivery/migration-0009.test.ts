@@ -132,31 +132,54 @@ describe('runtime activa create_order_web_v3 (6D.2C)', () => {
   });
 });
 
-describe('paridad de tarifario: fee.ts (flujo) ↔ fórmula defensiva SQL (money guard)', () => {
-  // Réplica en JS de la aritmética entera de apply_delivery_quote.
+/**
+ * Tarifario HISTÓRICO de la v1 (0009).
+ *
+ * Hasta la Subfase C este bloque comparaba `feeForMeters` con la fórmula del
+ * money guard de `apply_delivery_quote`, porque el flujo llamaba a esa RPC. Tras
+ * el cutover el flujo habla con `apply_delivery_quote_v2` y `fee.ts` contiene la
+ * tarifa de 16 bandas, así que esa paridad dejó de existir — y sostenerla habría
+ * significado congelar `fee.ts` en el contrato viejo.
+ *
+ * Lo que sigue vigente, y es lo que se prueba aquí, es que la RPC v1 conserva SU
+ * fórmula: 0009 no se toca, y los pedidos históricos cotizados con ella siguen
+ * explicándose por estos importes. La paridad del flujo VIVO —`fee.ts` ↔ tabla
+ * de 0025— vive en `migration-0025.test.ts`.
+ */
+describe('tarifario HISTÓRICO v1 (0009) — se documenta, ya no gobierna el flujo', () => {
+  // Réplica en JS de la aritmética entera de apply_delivery_quote (v1).
   function sqlExpected(m: number): number {
     if (m <= 3000) return 10;
     const steps = Math.trunc((m - 3000 + 999) / 1000); // ceil por división entera
     return 10 + steps * 2;
   }
 
-  it('coinciden para todo el rango cotizable [0, 18000]', () => {
-    for (let m = 0; m <= 18000; m++) {
-      const fee = feeForMeters(m);
-      expect(fee.ok).toBe(true);
-      if (fee.ok) expect(fee.amount).toBe(sqlExpected(m));
-    }
-  });
-
-  it('coinciden en los bordes obligatorios del negocio', () => {
+  it('la fórmula v1 sigue dando los importes con los que se cotizó el histórico', () => {
     const borders: Array<[number, number]> = [
       [3000, 10], [3001, 12], [4000, 12], [4001, 14], [5000, 14], [5001, 16],
       [7600, 20], [10000, 24], [10001, 26], [12300, 30], [17000, 38], [17001, 40], [18000, 40],
     ];
     for (const [m, bs] of borders) {
-      expect(sqlExpected(m)).toBe(bs);
-      const fee = feeForMeters(m);
-      expect(fee.ok && fee.amount).toBe(bs);
+      expect(sqlExpected(m), `${m} m`).toBe(bs);
+    }
+  });
+
+  it('la v1 y la v2 son tarifarios DISTINTOS: por eso se versionaron las RPC', () => {
+    // Si alguien "unificara" ambas tarifas, este test lo delata: el cutover
+    // existe precisamente porque los importes cambian.
+    const distintos = [4000, 8000, 12000, 16000].filter((m) => {
+      const v2 = feeForMeters(m);
+      return v2.ok && v2.amount !== sqlExpected(m);
+    });
+    expect(distintos.length).toBeGreaterThan(0);
+  });
+
+  it('la v2 ya no cotiza automáticamente donde la v1 sí lo hacía (16001–18000)', () => {
+    for (const m of [16001, 17000, 18000]) {
+      expect(sqlExpected(m)).toBeGreaterThan(0); // la v1 le ponía precio
+      const v2 = feeForMeters(m);
+      expect(v2.ok, `${m} m`).toBe(false); // la v2 lo manda a cotización manual
+      if (!v2.ok) expect(v2.reason).toBe('manual_quote');
     }
   });
 });

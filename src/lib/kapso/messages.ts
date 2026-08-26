@@ -105,6 +105,29 @@ export const OUT_OF_COVERAGE_TEXT =
   'Escríbenos y coordinamos una alternativa para tu pedido.';
 
 /**
+ * Texto para el cliente cuando su delivery supera el techo automático de 16 km
+ * y pasa a `pending_manual` (Subfase C).
+ *
+ * Lo que este copy NO hace, y es deliberado en cada punto:
+ *   - no afirma que el pedido esté confirmado —todavía no lo está—;
+ *   - no muestra un total, porque el delivery aún no tiene precio;
+ *   - no adjunta el QR ni ninguna imagen: pagar antes de saber el total sería
+ *     cobrar un importe que nadie ha calculado;
+ *   - no pide volver a compartir la ubicación (la tenemos, y es correcta);
+ *   - dice explícitamente que NO hace falta crear otro pedido, que es la
+ *     reacción natural de quien no recibe el QR y cree que algo falló.
+ *
+ * Se envía como texto directo best-effort y UNA sola vez, únicamente cuando
+ * `mark_delivery_quote_result_v2` confirma la transición real a
+ * `pending_manual` (`applied`). Un reenvío del webhook devuelve
+ * `already_applied` y no vuelve a escribir.
+ */
+export const PENDING_MANUAL_TEXT =
+  'Estamos verificando el costo del delivery para tu ubicación. ' +
+  'Enseguida te confirmaremos el total y te enviaremos el QR para pagar. ' +
+  'No necesitas crear otro pedido.';
+
+/**
  * Payload de un mensaje de imagen por enlace (formato Kapso/WhatsApp Cloud).
  *
  * `imageUrl` debe ser una URL pública https. `caption` viaja verbatim como pie
