@@ -91,7 +91,7 @@ export function buildTextPayload(toDigits: string, text: string) {
  * `http://localhost:3000`, inaccesible desde el teléfono. Fuente única: si
  * cambia el dominio del deployment, cambiar aquí.
  */
-export const PAYMENT_QR_URL = 'https://la-fija-orders.vercel.app/payment/qr.png';
+export const PAYMENT_QR_URL = 'https://la-fija-orders.vercel.app/payment/qrfija.png';
 
 /**
  * Texto para el cliente cuando su ubicación queda FUERA de la zona de delivery

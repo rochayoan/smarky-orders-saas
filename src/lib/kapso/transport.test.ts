@@ -567,7 +567,7 @@ describe('createKapsoTransport.sendImage (6D.1)', () => {
 
     const res = await client.sendImage(
       '59170000001',
-      'https://la-fija-orders.vercel.app/payment/qr.png',
+      'https://la-fija-orders.vercel.app/payment/qrfija.png',
       'Pedido ORD-000042: paga con QR',
     );
     expect(res).toEqual({ ok: true, wamid: 'wamid.IMG_1' });
@@ -579,7 +579,7 @@ describe('createKapsoTransport.sendImage (6D.1)', () => {
       to: '59170000001',
       type: 'image',
       image: {
-        link: 'https://la-fija-orders.vercel.app/payment/qr.png',
+        link: 'https://la-fija-orders.vercel.app/payment/qrfija.png',
         caption: 'Pedido ORD-000042: paga con QR',
       },
     });
