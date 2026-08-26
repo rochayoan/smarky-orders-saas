@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { TelegramMembership } from '@/lib/alerts/telegram';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import {
+  TELEGRAM_CALLBACK_TIMEOUT_MS,
+  TELEGRAM_MEDIA_TIMEOUT_MS,
+  type TelegramMembership,
+} from '@/lib/alerts/telegram';
+import { PAYMENT_PROOF_MAX_DURATION_SECONDS } from '@/lib/payment-proof/notice-budget';
 
 /**
  * LA RUTA DEL WEBHOOK DE CALLBACKS (6D.3.C, ampliada en 6D.3.E).
@@ -32,6 +39,17 @@ const ATTEMPT = 'bbbbbbbb-2222-4333-8444-555555555555';
 const llamadas: string[] = [];
 
 /**
+ * RELOJ CONTROLABLE (6D.3.E.1).
+ *
+ * La ruta construye su deadline con `Date.now()`, así que moverlo desde aquí es
+ * lo que permite simular que una operación tardó y observar cómo ENCOGE el
+ * techo de la siguiente. Nada de `vi.useFakeTimers()`: interferiría con los
+ * temporizadores reales de los transportes.
+ */
+const BASE_RELOJ = 1_800_000_000_000;
+let ahora = BASE_RELOJ;
+
+/**
  * La firma va en el GENÉRICO, no en la implementación.
  *
  * Sin firma, `mock.calls` es una tupla vacía para TypeScript y `calls[0][0]` no
@@ -41,19 +59,28 @@ const llamadas: string[] = [];
  */
 type RespuestaTelegram = Promise<{ kind: string; code?: string }>;
 
-const answerCallbackQuery = vi.fn<(input: unknown) => RespuestaTelegram>(async () => {
+/**
+ * Firma con el TECHO opcional (6D.3.E.1).
+ *
+ * Los cuatro emisores aceptan `timeoutMs` como segundo argumento desde 6D.3.A.
+ * Declararlo aquí es lo que permite afirmar sobre él en las pruebas: sin esto,
+ * `mock.calls[0][1]` no existe para TypeScript y solo se ve en `tsc`.
+ */
+type EmisorTelegram = (input: unknown, timeoutMs?: number) => RespuestaTelegram;
+
+const answerCallbackQuery = vi.fn<EmisorTelegram>(async () => {
   llamadas.push('answer');
   return { kind: 'sent' };
 });
-const editMessageCaption = vi.fn<(input: unknown) => RespuestaTelegram>(async () => {
+const editMessageCaption = vi.fn<EmisorTelegram>(async () => {
   llamadas.push('editCaption');
   return { kind: 'sent' };
 });
-const editMessageText = vi.fn<(input: unknown) => RespuestaTelegram>(async () => {
+const editMessageText = vi.fn<EmisorTelegram>(async () => {
   llamadas.push('editText');
   return { kind: 'sent' };
 });
-const editMessageReplyMarkup = vi.fn<(input: unknown) => RespuestaTelegram>(async () => {
+const editMessageReplyMarkup = vi.fn<EmisorTelegram>(async () => {
   llamadas.push('editMarkup');
   return { kind: 'sent' };
 });
@@ -88,11 +115,13 @@ const usuariosVerificados: number[] = [];
 /** Las configuraciones con las que se construyó el verificador. */
 const configsVerificador: Array<{ botToken: string; chatId: string }> = [];
 
-const check = vi.fn<(userId: number) => Promise<TelegramMembership>>(async (userId) => {
-  llamadas.push('member');
-  usuariosVerificados.push(userId);
-  return colaMembresia.length > 0 ? (colaMembresia.shift() as TelegramMembership) : MIEMBRO;
-});
+const check = vi.fn<(userId: number, timeoutMs?: number) => Promise<TelegramMembership>>(
+  async (userId) => {
+    llamadas.push('member');
+    usuariosVerificados.push(userId);
+    return colaMembresia.length > 0 ? (colaMembresia.shift() as TelegramMembership) : MIEMBRO;
+  },
+);
 
 const crearVerificador = vi.fn((config: { botToken: string; chatId: string }) => {
   configsVerificador.push(config);
@@ -223,8 +252,28 @@ function peticion(secreto: string | null, cuerpo: unknown, rompe = false) {
   };
 }
 
+/**
+ * El ACK, comprobado en dos mitades (6D.3.E.1).
+ *
+ * El objeto es EXACTO: si cambia un campo, falla. El segundo argumento es el
+ * techo derivado del deadline, y de él se afirma lo que de verdad importa —que
+ * existe, que es positivo y que NUNCA supera el techo de la fase—, no un número
+ * concreto que dependería del reloj y convertiría la prueba en frágil.
+ */
+function ackCon(indice: number, esperado: Record<string, unknown>) {
+  const llamada = answerCallbackQuery.mock.calls[indice];
+  expect(llamada?.[0]).toEqual(esperado);
+
+  const techo = llamada?.[1] as number;
+  expect(typeof techo).toBe('number');
+  expect(techo).toBeGreaterThan(0);
+  expect(techo).toBeLessThanOrEqual(TELEGRAM_CALLBACK_TIMEOUT_MS);
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  ahora = BASE_RELOJ;
+  vi.spyOn(Date, 'now').mockImplementation(() => ahora);
   llamadas.length = 0;
   logs.length = 0;
   colaMembresia = [];
@@ -586,7 +635,7 @@ describe('quien ya NO está en el grupo', () => {
 
       // Se responde UNA vez, con modal.
       expect(answerCallbackQuery, veredicto.reason).toHaveBeenCalledTimes(1);
-      expect(answerCallbackQuery, veredicto.reason).toHaveBeenCalledWith({
+      ackCon(0, {
         callbackQueryId: '4382145677238913245',
         text: ACK_NO_ES_MIEMBRO,
         showAlert: true,
@@ -673,7 +722,7 @@ describe('cuando NO se pudo verificar: fail closed', () => {
     await POST(req);
 
     expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
-    expect(answerCallbackQuery).toHaveBeenCalledWith({
+    ackCon(0, {
       callbackQueryId: '4382145677238913245',
       text: ACK_SIN_VERIFICAR,
       showAlert: true,
@@ -752,7 +801,16 @@ describe('el grupo entero decide, y el grupo actual', () => {
     expect((await POST(segundo.peticion)).status).toBe(200);
 
     expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
-    expect(decidePaymentAttempt).toHaveBeenCalledWith({ attemptId: ATTEMPT, decision: 'accepted' });
+    const entrada = decidePaymentAttempt.mock.calls[0][0] as {
+      attemptId: string;
+      decision: string;
+      deadline?: { at: number; now(): number };
+    };
+    expect(entrada.attemptId).toBe(ATTEMPT);
+    expect(entrada.decision).toBe('accepted');
+    // El presupuesto viaja al flujo compartido, y es un deadline de verdad.
+    expect(typeof entrada.deadline?.at).toBe('number');
+    expect(typeof entrada.deadline?.now).toBe('function');
     expect(usuariosVerificados).toEqual([USER_OTRO, USER_OTRO]);
   });
 
@@ -790,7 +848,7 @@ describe('el grupo entero decide, y el grupo actual', () => {
     // que lo para es la membresía, comprobada otra vez.
     expect(decidePaymentAttempt).not.toHaveBeenCalled();
     expect(editMessageCaption).not.toHaveBeenCalled();
-    expect(answerCallbackQuery).toHaveBeenLastCalledWith({
+    ackCon(answerCallbackQuery.mock.calls.length - 1, {
       callbackQueryId: '4382145677238913245',
       text: ACK_NO_ES_MIEMBRO,
       showAlert: true,
@@ -848,10 +906,7 @@ describe('el grupo entero decide, y el grupo actual', () => {
 
     expect(llamadas).toEqual(['member', 'answer', 'decide', 'editCaption']);
     expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
-    expect(answerCallbackQuery).toHaveBeenCalledWith({
-      callbackQueryId: '4382145677238913245',
-      text: ACK_PROCESANDO,
-    });
+    ackCon(0, { callbackQueryId: '4382145677238913245', text: ACK_PROCESANDO });
     expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
   });
 });
@@ -927,7 +982,7 @@ describe('segundo toque: el ACK va PRIMERO', () => {
     expect(answerCallbackQuery).toHaveBeenCalledTimes(1);
     expect(answerCallbackQuery.mock.calls[0][0]).toMatchObject({ text: ACK_PROCESANDO });
     expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
-    expect(decidePaymentAttempt).toHaveBeenCalledWith({
+    expect(decidePaymentAttempt.mock.calls[0][0]).toMatchObject({
       attemptId: ATTEMPT,
       decision: 'accepted',
     });
@@ -944,7 +999,7 @@ describe('segundo toque: el ACK va PRIMERO', () => {
   it('`R` decide `rejected`', async () => {
     const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('R') }));
     await POST(req);
-    expect(decidePaymentAttempt).toHaveBeenCalledWith({
+    expect(decidePaymentAttempt.mock.calls[0][0]).toMatchObject({
       attemptId: ATTEMPT,
       decision: 'rejected',
     });
@@ -1161,7 +1216,7 @@ describe('caption, texto y mensaje sin cuerpo', () => {
     const r = await POST(req);
 
     expect(r.status).toBe(200);
-    expect(answerCallbackQuery).toHaveBeenCalledWith({
+    ackCon(0, {
       callbackQueryId: '4382145677238913245',
       text: ACK_SIN_CUERPO,
       showAlert: true,
@@ -1302,6 +1357,170 @@ describe('logs — lo que puede salir y lo que no', () => {
 
     expect(logs.find((l) => l.mensaje === 'telegram_callback')?.campos?.outcome).toBe(
       'accepted_repeated',
+    );
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 7 · EL PRESUPUESTO DE LA INVOCACIÓN (6D.3.E.1)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('6D.3.E.1 · el límite de la ruta', () => {
+  const fuente = () =>
+    readFileSync(fileURLToPath(new URL('./route.ts', import.meta.url)), 'utf8');
+
+  it('declara maxDuration = 60, como LITERAL', () => {
+    // Literal y no una constante importada: Next analiza la configuración de
+    // segmento de forma estática y un valor importado podría no aplicarse.
+    expect(fuente()).toMatch(/^export const maxDuration = 60;$/m);
+  });
+
+  it('coincide con el presupuesto compartido del proyecto', () => {
+    expect(PAYMENT_PROOF_MAX_DURATION_SECONDS).toBe(60);
+    expect(fuente()).toContain(`export const maxDuration = ${PAYMENT_PROOF_MAX_DURATION_SECONDS};`);
+  });
+
+  it('ya NO declara los 15 s que desbordaban', () => {
+    expect(fuente()).not.toContain('export const maxDuration = 15;');
+  });
+});
+
+describe('6D.3.E.1 · UN solo deadline, compartido', () => {
+  it('el que recibe el flujo compartido nace al empezar la invocación', async () => {
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    await POST(req);
+
+    const entrada = decidePaymentAttempt.mock.calls[0][0] as {
+      deadline?: { at: number; now(): number };
+    };
+    // 60 s exactos desde el instante en que arrancó el handler.
+    expect(entrada.deadline?.at).toBe(BASE_RELOJ + 60_000);
+  });
+
+  it('todas las operaciones beben del MISMO reloj: al avanzar, todas encogen', async () => {
+    // La membresía es lo primero, así que ve el presupuesto entero. Después se
+    // simula que la RPC tarda 50 s y la edición ya solo puede usar el remanente.
+    decidePaymentAttempt.mockImplementationOnce(async () => {
+      llamadas.push('decide');
+      ahora += 50_000;
+      return {
+        ok: true,
+        reviewStatus: 'accepted',
+        reviewedAt: '2026-08-25T18:29:00.000Z',
+        repeated: false,
+        notification: 'sent',
+      } as never;
+    });
+
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    await POST(req);
+
+    const techoMembresia = check.mock.calls[0][1] as number;
+    const techoEdicion = editMessageCaption.mock.calls[0][1] as number;
+
+    expect(techoMembresia).toBe(3_000);
+    // 55 000 − 50 000 − 250 de colchón.
+    expect(techoEdicion).toBe(4_750);
+    expect(techoEdicion).toBeLessThan(techoMembresia + 5_000);
+  });
+
+  it('cada operación de Telegram recibe un techo positivo y acotado', async () => {
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('a') }));
+    await POST(req);
+
+    for (const [nombre, techo] of [
+      ['ack', answerCallbackQuery.mock.calls[0][1]],
+      ['markup', editMessageReplyMarkup.mock.calls[0][1]],
+    ] as const) {
+      expect(typeof techo, nombre).toBe('number');
+      expect(techo as number, nombre).toBeGreaterThan(0);
+      expect(techo as number, nombre).toBeLessThanOrEqual(TELEGRAM_CALLBACK_TIMEOUT_MS);
+    }
+  });
+});
+
+describe('6D.3.E.1 · sin presupuesto no se inicia nada', () => {
+  it('la edición se OMITE si la decisión se comió la invocación', async () => {
+    decidePaymentAttempt.mockImplementationOnce(async () => {
+      llamadas.push('decide');
+      ahora += 58_000; // pasado el margen de seguridad
+      return {
+        ok: true,
+        reviewStatus: 'accepted',
+        reviewedAt: '2026-08-25T18:29:00.000Z',
+        repeated: false,
+        notification: 'sent',
+      } as never;
+    });
+
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    const r = await POST(req);
+
+    // La decisión YA está escrita: no se revierte ni se reintenta.
+    expect(r.status).toBe(200);
+    expect(decidePaymentAttempt).toHaveBeenCalledTimes(1);
+    // Pero no se empieza una edición que la plataforma cortaría a medias.
+    expect(editMessageCaption).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+    expect(logs.find((l) => l.mensaje === 'telegram_callback')?.campos?.transport).toBe(
+      'no_budget',
+    );
+  });
+
+  it('el RESPALDO se omite cuando la edición permanente agotó el remanente', async () => {
+    editMessageCaption.mockImplementationOnce(async () => {
+      llamadas.push('editCaption');
+      ahora += 56_000;
+      return { kind: 'permanent', code: 'http_400' };
+    });
+
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    await POST(req);
+
+    expect(editMessageCaption).toHaveBeenCalledTimes(1);
+    // El respaldo es la última operación y la primera en caer.
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it('con remanente, el respaldo SÍ sale y lleva su propio techo', async () => {
+    editMessageCaption.mockImplementationOnce(async () => {
+      llamadas.push('editCaption');
+      return { kind: 'permanent', code: 'http_400' };
+    });
+
+    const { peticion: req } = peticion(SECRETO_HEADER, update({ data: token('A') }));
+    await POST(req);
+
+    expect(sendText).toHaveBeenCalledTimes(1);
+    const techo = sendText.mock.calls[0][1] as number;
+    expect(techo).toBeGreaterThan(0);
+    expect(techo).toBeLessThanOrEqual(TELEGRAM_MEDIA_TIMEOUT_MS);
+  });
+
+  it('la membresía sin presupuesto NO autoriza: sale por `unverified`', async () => {
+    // No preguntar nunca puede significar «adelante».
+    //
+    // El reloj se mueve DENTRO de `json()`, que es lo primero que corre después
+    // de crear el deadline: adelantarlo antes de la petición solo desplazaría la
+    // base y el presupuesto seguiría entero.
+    const cuerpo = update({ data: token('A') });
+    const req = {
+      headers: {
+        get: (h: string) => (h === 'X-Telegram-Bot-Api-Secret-Token' ? SECRETO_HEADER : null),
+      },
+      json: async () => {
+        ahora += 58_000;
+        return cuerpo;
+      },
+    } as unknown as Request;
+
+    const r = await POST(req);
+
+    expect(r.status).toBe(200);
+    expect(check).not.toHaveBeenCalled();
+    expect(decidePaymentAttempt).not.toHaveBeenCalled();
+    expect(logs.find((l) => l.mensaje === 'telegram_callback_denied')?.campos?.reason).toBe(
+      'unverified_no_budget',
     );
   });
 });

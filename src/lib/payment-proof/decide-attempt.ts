@@ -8,6 +8,7 @@ import {
 } from '@/lib/dashboard/attempt-review';
 import { createSupabaseAttemptReviewPort } from '@/lib/dashboard/proofs-data-source';
 import type { PaymentProofReviewStatus } from '@/types/database';
+import type { InvocationDeadline } from './notice-budget';
 import {
   createPaymentProofAcceptedNotice,
   createPaymentProofRejectedNotice,
@@ -121,11 +122,33 @@ export type DecideAttemptOutcome =
 export async function decidePaymentAttempt(input: {
   attemptId: string;
   decision: AttemptDecision;
+  /**
+   * Presupuesto de la invocación (Fase 6D.3.E.1). OPCIONAL, y hoy solo lo pasa
+   * el webhook de Telegram.
+   *
+   * Ausente = comportamiento idéntico al anterior a esta subfase, que es lo que
+   * conserva el panel byte a byte: sus dos llamadas siguen siendo
+   * `decidePaymentAttempt({ attemptId, decision })`.
+   *
+   * Acota EXCLUSIVAMENTE lo que viene DESPUÉS del CAS: el aviso al cliente y
+   * las dos escrituras de historial. La RPC nunca lo ve — ver abajo.
+   */
+  deadline?: InvocationDeadline;
 }): Promise<DecideAttemptOutcome> {
   try {
     const outcome = await reviewPaymentAttempt(
       { attemptId: input.attemptId, decision: input.decision },
       {
+        // SIN presupuesto y SIN `AbortSignal`, deliberadamente (6D.3.E.1).
+        //
+        // Cancelar la petición HTTP de la RPC no demuestra que PostgreSQL haya
+        // revertido: un COMMIT ya confirmado cuya respuesta se pierde quedaría
+        // como decisión escrita que este código interpreta como fallo, sin
+        // WhatsApp y sin forma de recuperar —la rama `repeated` del RPC ni
+        // siquiera devuelve el teléfono—. Un techo aquí convertiría una
+        // ventana rara en una rutinaria disparada por reloj.
+        //
+        // Hay un guardián en `decide-attempt.test.ts` que impide reintroducirlo.
         port: createSupabaseAttemptReviewPort(),
         clock: () => new Date(),
         // El teléfono sale de la fila que el CAS ganó, entra aquí y aquí muere:
@@ -134,9 +157,9 @@ export async function decidePaymentAttempt(input: {
         // Las fábricas se construyen DENTRO de cada lambda y no antes, así que
         // la decisión que no toca no abre cliente de Supabase ni de Kapso.
         notifyAccepted: (customerPhone) =>
-          createPaymentProofAcceptedNotice().notify(customerPhone),
+          createPaymentProofAcceptedNotice(input.deadline).notify(customerPhone),
         notifyRejected: (customerPhone) =>
-          createPaymentProofRejectedNotice().notify(customerPhone),
+          createPaymentProofRejectedNotice(input.deadline).notify(customerPhone),
       },
     );
 

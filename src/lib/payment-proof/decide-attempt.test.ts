@@ -18,8 +18,16 @@ const decide = vi.fn();
 const crearPuerto = vi.fn(() => ({ decide }));
 const notifyAccepted = vi.fn<(phone: string) => Promise<'sent' | 'failed'>>();
 const notifyRejected = vi.fn<(phone: string) => Promise<'sent' | 'failed'>>();
-const crearNotificadorAceptado = vi.fn(() => ({ notify: notifyAccepted }));
-const crearNotificadorRechazado = vi.fn(() => ({ notify: notifyRejected }));
+/** Captura el deadline con el que se construye cada notificador. */
+const deadlinesDelAviso: unknown[] = [];
+const crearNotificadorAceptado = vi.fn((d?: unknown) => {
+  deadlinesDelAviso.push(d);
+  return { notify: notifyAccepted };
+});
+const crearNotificadorRechazado = vi.fn((d?: unknown) => {
+  deadlinesDelAviso.push(d);
+  return { notify: notifyRejected };
+});
 
 const TELEFONO = '59170000001';
 const ATTEMPT_ID = 'bbbbbbbb-2222-4333-8444-555555555555';
@@ -32,14 +40,15 @@ vi.mock('@/lib/dashboard/proofs-data-source', async (original) => ({
 
 // Server-only y toca Supabase, Kapso y R2 al construirse: se sustituye entero.
 vi.mock('@/lib/payment-proof/service', () => ({
-  createPaymentProofAcceptedNotice: () => crearNotificadorAceptado(),
-  createPaymentProofRejectedNotice: () => crearNotificadorRechazado(),
+  createPaymentProofAcceptedNotice: (d?: unknown) => crearNotificadorAceptado(d),
+  createPaymentProofRejectedNotice: (d?: unknown) => crearNotificadorRechazado(d),
 }));
 
 const { decidePaymentAttempt } = await import('./decide-attempt');
 
 beforeEach(() => {
   vi.clearAllMocks();
+  deadlinesDelAviso.length = 0;
   decide.mockResolvedValue({ outcome: 'won', customerPhone: TELEFONO, reviewedAt: REVISADO });
   notifyAccepted.mockResolvedValue('sent');
   notifyRejected.mockResolvedValue('sent');
@@ -373,5 +382,109 @@ describe('6D.3.B — el panel y el futuro webhook comparten el flujo', () => {
     // que tiene su propio cable trampa buscándolos por todo `src/`.
     expect(src).not.toMatch(/from '@\/lib\/alerts\//);
     expect(src).not.toMatch(/callback_query|reply_markup/);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6D.3.E.1 · EL PRESUPUESTO OPCIONAL
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('6D.3.E.1 — el deadline viaja al aviso, NUNCA al CAS', () => {
+  const RELOJ = { at: 9_999_999, now: () => 0 };
+
+  it('sin deadline, el panel llama exactamente como antes', async () => {
+    await decidePaymentAttempt({ attemptId: ATTEMPT_ID, decision: 'accepted' });
+
+    // El notificador se construye SIN presupuesto: comportamiento previo intacto.
+    expect(crearNotificadorAceptado).toHaveBeenCalledWith(undefined);
+    // Y el puerto del CAS se construye sin argumentos, como siempre.
+    expect(crearPuerto).toHaveBeenCalledWith();
+  });
+
+  it('con deadline, llega AL NOTIFICADOR y no al puerto del CAS', async () => {
+    await decidePaymentAttempt({
+      attemptId: ATTEMPT_ID,
+      decision: 'accepted',
+      deadline: RELOJ,
+    });
+
+    expect(crearNotificadorAceptado).toHaveBeenCalledWith(RELOJ);
+    expect(deadlinesDelAviso).toEqual([RELOJ]);
+
+    // La prueba que sostiene toda la subfase: el puerto que ejecuta la RPC se
+    // construye SIN nada. Ni signal, ni techo, ni deadline.
+    expect(crearPuerto).toHaveBeenCalledWith();
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(decide.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ attemptId: ATTEMPT_ID, decision: 'accepted' }),
+    );
+  });
+
+  it('el rechazo propaga igual', async () => {
+    decide.mockResolvedValue({ outcome: 'won', customerPhone: TELEFONO, reviewedAt: REVISADO });
+    await decidePaymentAttempt({
+      attemptId: ATTEMPT_ID,
+      decision: 'rejected',
+      deadline: RELOJ,
+    });
+
+    expect(crearNotificadorRechazado).toHaveBeenCalledWith(RELOJ);
+    expect(crearPuerto).toHaveBeenCalledWith();
+  });
+
+  it('lo que recibe `decide` no lleva ninguna llave de cancelacion', async () => {
+    await decidePaymentAttempt({
+      attemptId: ATTEMPT_ID,
+      decision: 'accepted',
+      deadline: RELOJ,
+    });
+
+    const entrada = decide.mock.calls[0][0] as Record<string, unknown>;
+    expect(Object.keys(entrada).sort()).toEqual(['attemptId', 'decision', 'reviewedAt']);
+    for (const prohibido of ['signal', 'abortSignal', 'timeoutMs', 'deadline']) {
+      expect(entrada, prohibido).not.toHaveProperty(prohibido);
+    }
+  });
+
+  it('una decision REPETIDA no vuelve a avisar, con o sin deadline', async () => {
+    decide.mockResolvedValue({
+      outcome: 'repeated',
+      reviewStatus: 'accepted',
+      reviewedAt: REVISADO,
+    });
+
+    const r = await decidePaymentAttempt({
+      attemptId: ATTEMPT_ID,
+      decision: 'accepted',
+      deadline: RELOJ,
+    });
+
+    expect(r).toEqual({
+      ok: true,
+      reviewStatus: 'accepted',
+      reviewedAt: REVISADO,
+      repeated: true,
+      notification: undefined,
+    });
+    expect(notifyAccepted).not.toHaveBeenCalled();
+  });
+
+  it('un aviso fallido NO revierte la decision', async () => {
+    notifyAccepted.mockResolvedValue('failed');
+
+    const r = await decidePaymentAttempt({
+      attemptId: ATTEMPT_ID,
+      decision: 'accepted',
+      deadline: RELOJ,
+    });
+
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.reviewStatus).toBe('accepted');
+      expect(r.notification).toBe('failed');
+    }
+    // Y no se reintenta.
+    expect(notifyAccepted).toHaveBeenCalledTimes(1);
+    expect(decide).toHaveBeenCalledTimes(1);
   });
 });

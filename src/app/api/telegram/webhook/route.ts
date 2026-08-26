@@ -5,13 +5,21 @@ import {
   createTelegramCallbackSender,
   createTelegramMediaSender,
   createTelegramMembershipChecker,
+  TELEGRAM_CALLBACK_TIMEOUT_MS,
   TELEGRAM_CAPTION_MAX_CHARS,
   TELEGRAM_KEYBOARD_REMOVED,
+  TELEGRAM_MEDIA_TIMEOUT_MS,
+  TELEGRAM_MEMBERSHIP_TIMEOUT_MS,
   type TelegramCallbackSender,
   type TelegramMembership,
   type TelegramOutcome,
 } from '@/lib/alerts/telegram';
 import { decidePaymentAttempt } from '@/lib/payment-proof/decide-attempt';
+import { telegramOpBudgetMs } from '@/lib/payment-proof/decision-budget';
+import {
+  createInvocationDeadline,
+  type InvocationDeadline,
+} from '@/lib/payment-proof/notice-budget';
 import { readCallbackConfig, type CallbackConfig } from '@/lib/telegram/callback-config';
 import { parseCallbackToken, type CallbackAction } from '@/lib/telegram/callback-token';
 import { parseCallbackUpdate, type TelegramCallback } from '@/lib/telegram/callback-update';
@@ -69,6 +77,39 @@ import {
  * `decidePaymentAttempt`, el mismo flujo que usa el panel desde 6D.3.B. El CAS,
  * la idempotencia y los avisos de WhatsApp viven ahí y no se replican aquí.
  *
+ * ── El presupuesto de la invocación (6D.3.E.1) ──────────────────────────────
+ *
+ * Un deadline ABSOLUTO se fija al entrar y viaja por toda la cadena. Cada
+ * operación pide su techo como el menor entre el suyo propio y lo que quede, y
+ * cuando no queda NO se inicia — empezar algo que la plataforma cortaría a
+ * medias no es mejor que no empezarlo.
+ *
+ * Prioridad tras ganar el CAS, y en este orden:
+ *
+ *   1 la decisión, ya persistida
+ *   2 el aviso al cliente por WhatsApp   ← lo primero que se protege
+ *   3 el historial del aviso              ← auxiliar: se omite si no cabe
+ *   4 la edición del mensaje de Telegram
+ *   5 el respaldo de la edición           ← lo primero que se cae
+ *
+ * ── Lo que esto NO garantiza, dicho sin adornos ─────────────────────────────
+ *
+ * `maxDuration = 60` elimina el desbordamiento DETERMINISTA que tenía la ruta
+ * con 15 s, y nada más. En concreto:
+ *
+ *   · La RPC `decide_payment_attempt` sigue SIN techo, a propósito. Cancelarla
+ *     no demuestra que PostgreSQL revirtiera, y una decisión confirmada leída
+ *     como fallo es peor que una invocación larga.
+ *   · Si esa RPC se cuelga más allá del runtime, la plataforma puede terminar
+ *     la invocación igualmente. Este límite es de infraestructura, no de
+ *     consistencia.
+ *   · NO hay entrega durable del WhatsApp. Si el proceso muere entre el CAS y
+ *     el envío, el cliente no se entera y un nuevo clic sale por `repeated`,
+ *     que ni siquiera devuelve el teléfono. Eso exigiría una outbox por intento
+ *     escrita en la misma transacción del CAS, y es una fase aparte.
+ *
+ * Aquí NO se afirma que toda ejecución posible termine antes de 60 s.
+ *
  * ── Por qué casi todo responde 200 ──────────────────────────────────────────
  *
  * Telegram reintenta los updates que no reciben 2xx y acaba deshabilitando un
@@ -80,7 +121,18 @@ import {
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 15;
+/**
+ * LITERAL, no la constante importada (Fase 6D.3.E.1).
+ *
+ * Next analiza la configuración de segmento de forma ESTÁTICA: un valor
+ * importado puede no ser analizable y quedarse sin aplicar en silencio, que es
+ * el peor de los desenlaces posibles para un límite de tiempo. Las otras siete
+ * rutas del proyecto declaran el literal por el mismo motivo.
+ *
+ * Que coincida con `PAYMENT_PROOF_MAX_DURATION_SECONDS` lo garantiza una prueba,
+ * no la vista.
+ */
+export const maxDuration = 60;
 
 /** Nombre del header que Telegram añade cuando `setWebhook` lleva `secret_token`. */
 const HEADER_SECRETO = 'X-Telegram-Bot-Api-Secret-Token';
@@ -123,17 +175,49 @@ function clasificar(outcome: TelegramOutcome): string {
 async function verificarMembresia(
   config: CallbackConfig,
   telegramUserId: number,
+  deadline: InvocationDeadline,
 ): Promise<TelegramMembership> {
+  // Sin presupuesto no se pregunta, y no preguntar NO autoriza: sale por la
+  // misma rama `unverified` que un timeout de red.
+  const techo = telegramOpBudgetMs(deadline, TELEGRAM_MEMBERSHIP_TIMEOUT_MS);
+  if (techo === null) return { kind: 'unverified', code: 'no_budget' };
+
   const verificador = createTelegramMembershipChecker({
     botToken: config.botToken,
     chatId: config.chatId,
   });
 
   try {
-    return await verificador.check(telegramUserId);
+    return await verificador.check(telegramUserId, techo);
   } catch {
     return { kind: 'unverified', code: 'threw' };
   }
+}
+
+/**
+ * Responde el callback dentro del presupuesto. Como MUCHO una vez por rama.
+ *
+ * `null` = no quedaba tiempo útil y NO se llamó al transporte. Se distingue de
+ * `skipped` por transporte para que el log diga cuál de las dos cosas pasó.
+ */
+async function responderCallback(
+  sender: TelegramCallbackSender,
+  callback: TelegramCallback,
+  deadline: InvocationDeadline,
+  input: { text?: string; showAlert?: boolean } = {},
+): Promise<TelegramOutcome | null> {
+  const techo = telegramOpBudgetMs(deadline, TELEGRAM_CALLBACK_TIMEOUT_MS);
+  if (techo === null) return null;
+
+  return sender.answerCallbackQuery(
+    { callbackQueryId: callback.callbackQueryId, ...input },
+    techo,
+  );
+}
+
+/** Etiqueta del transporte, distinguiendo «no había presupuesto». */
+function clasificarOpcional(outcome: TelegramOutcome | null): string {
+  return outcome === null ? 'no_budget' : outcome.kind;
 }
 
 /**
@@ -149,7 +233,14 @@ async function mostrarResultado(
   cuerpo: string,
   display: ReturnType<typeof describeOutcome>,
   attemptId: string,
-): Promise<TelegramOutcome> {
+  deadline: InvocationDeadline,
+): Promise<TelegramOutcome | null> {
+  // Sin presupuesto no se edita. La decisión YA está escrita: lo que se pierde
+  // es que el grupo la vea, y empezar una edición que la plataforma cortaría a
+  // medias no la haría más visible.
+  const techo = telegramOpBudgetMs(deadline, TELEGRAM_CALLBACK_TIMEOUT_MS);
+  if (techo === null) return null;
+
   const esCaption = callback.messageKind === 'caption';
   const max = esCaption ? TELEGRAM_CAPTION_MAX_CHARS : TELEGRAM_TEXT_MAX_CHARS;
   const nuevo = applyDecisionToCaption(cuerpo, display, max);
@@ -157,28 +248,33 @@ async function mostrarResultado(
     keyboardAfterOutcome(display, attemptId, config.callbackSecret) ?? TELEGRAM_KEYBOARD_REMOVED;
 
   const resultado = esCaption
-    ? await sender.editMessageCaption({
-        messageId: callback.messageId,
-        caption: nuevo,
-        replyMarkup: teclado,
-      })
-    : await sender.editMessageText({
-        messageId: callback.messageId,
-        text: nuevo,
-        replyMarkup: teclado,
-      });
+    ? await sender.editMessageCaption(
+        { messageId: callback.messageId, caption: nuevo, replyMarkup: teclado },
+        techo,
+      )
+    : await sender.editMessageText(
+        { messageId: callback.messageId, text: nuevo, replyMarkup: teclado },
+        techo,
+      );
 
   // Rechazo PERMANENTE y verificado: la edición no ocurrió y no va a ocurrir.
   // Un mensaje nuevo y corto es lo único que evita que una decisión tomada
   // quede invisible en el grupo. No lleva teléfono, ni callback_data, ni nada
   // del cuerpo original más allá del estado.
   if (resultado.kind === 'permanent') {
+    // El respaldo es la ÚLTIMA operación de la cadena y la primera en caer
+    // cuando falta presupuesto. Se revalida AQUÍ y no al principio: el tiempo
+    // que gastó la edición fallida es justo el que ya no tiene el respaldo.
+    const techoRespaldo = telegramOpBudgetMs(deadline, TELEGRAM_MEDIA_TIMEOUT_MS);
+    if (techoRespaldo === null) return resultado;
+
     const respaldo = createTelegramMediaSender({
       botToken: config.botToken,
       chatId: config.chatId,
     });
     await respaldo.sendText(
       `No se pudo actualizar el aviso anterior.\nEstado: ${display.estado}`,
+      techoRespaldo,
     );
     return resultado;
   }
@@ -203,18 +299,18 @@ async function ejecutar(
   callback: TelegramCallback,
   action: CallbackAction,
   attemptId: string,
+  deadline: InvocationDeadline,
 ): Promise<{ outcome: string; transport: string }> {
   // Sin cuerpo no hay dónde enseñar el resultado, y una decisión que nadie ve
   // es peor que una decisión no tomada. Se corta en la puerta, para TODAS las
   // acciones: permitir el primer toque y bloquear el segundo dejaría a quien
   // atiende atrapado en un teclado que no lleva a ninguna parte.
   if (callback.messageKind === 'inaccessible') {
-    const r = await sender.answerCallbackQuery({
-      callbackQueryId: callback.callbackQueryId,
+    const r = await responderCallback(sender, callback, deadline, {
       text: ACK_SIN_CUERPO,
       showAlert: true,
     });
-    return { outcome: 'message_unusable', transport: clasificar(r) };
+    return { outcome: 'message_unusable', transport: clasificarOpcional(r) };
   }
 
   const paso = stepForAction(action);
@@ -225,21 +321,26 @@ async function ejecutar(
   // Ni una consulta a la base, ni un WhatsApp. Es lo que hace que pulsar sin
   // querer no cueste nada.
   if (paso === 'prompt' || paso === 'back') {
-    const ack = await sender.answerCallbackQuery({
-      callbackQueryId: callback.callbackQueryId,
-    });
+    const ack = await responderCallback(sender, callback, deadline);
 
     const teclado =
       paso === 'back' || decision === null
         ? initialKeyboard(attemptId, config.callbackSecret)
         : confirmKeyboard(decision, attemptId, config.callbackSecret);
 
-    if (teclado === null) return { outcome: 'keyboard_unavailable', transport: clasificar(ack) };
+    if (teclado === null) {
+      return { outcome: 'keyboard_unavailable', transport: clasificarOpcional(ack) };
+    }
 
-    const r = await sender.editMessageReplyMarkup({
-      messageId: callback.messageId,
-      replyMarkup: teclado,
-    });
+    const techo = telegramOpBudgetMs(deadline, TELEGRAM_CALLBACK_TIMEOUT_MS);
+    if (techo === null) {
+      return { outcome: paso === 'back' ? 'back' : 'prompt', transport: 'no_budget' };
+    }
+
+    const r = await sender.editMessageReplyMarkup(
+      { messageId: callback.messageId, replyMarkup: teclado },
+      techo,
+    );
     return { outcome: paso === 'back' ? 'back' : 'prompt', transport: clasificar(r) };
   }
 
@@ -248,14 +349,14 @@ async function ejecutar(
 
   // El ACK va ANTES de tocar la base: la ventana de Telegram para responder es
   // corta y la decisión puede tardar lo que tarde Kapso.
-  await sender.answerCallbackQuery({
-    callbackQueryId: callback.callbackQueryId,
-    text: ACK_PROCESANDO,
-  });
+  await responderCallback(sender, callback, deadline, { text: ACK_PROCESANDO });
 
   // UNA sola vez. Sin reintento: repetir un CAS es decisión de la persona, y
   // si esta llamada fallara, el siguiente intento sale por `repeated`.
-  const outcome = await decidePaymentAttempt({ attemptId, decision });
+  //
+  // El `deadline` NO acota esta llamada: viaja para lo que viene DESPUÉS del
+  // CAS —el aviso al cliente y el historial—. La RPC en sí no se cancela nunca.
+  const outcome = await decidePaymentAttempt({ attemptId, decision, deadline });
 
   const display = describeOutcome(outcome, Date.now());
   const transporte = await mostrarResultado(
@@ -265,6 +366,7 @@ async function ejecutar(
     callback.messageBody ?? '',
     display,
     attemptId,
+    deadline,
   );
 
   const etiqueta = outcome.ok
@@ -273,10 +375,21 @@ async function ejecutar(
       }`
     : outcome.reason;
 
-  return { outcome: etiqueta, transport: clasificar(transporte) };
+  return { outcome: etiqueta, transport: clasificarOpcional(transporte) };
 }
 
 export async function POST(request: Request): Promise<Response> {
+  // ── 0 · EL RELOJ, una sola vez (Fase 6D.3.E.1) ────────────────────────────
+  //
+  // Un deadline ABSOLUTO fijado aquí dentro, nunca en el ámbito del módulo: uno
+  // de módulo se congelaría en el arranque de la lambda y las invocaciones
+  // siguientes lo verían vencido desde el primer milisegundo.
+  //
+  // Se crea antes que nada y se pasa entero hacia abajo. No hay un segundo
+  // reloj en ningún punto de la cadena: cada operación pregunta a este cuánto
+  // queda, y por eso la cuenta no puede mentir en el caso lento.
+  const deadline = createInvocationDeadline(Date.now());
+
   // ── 1 · Configuración ─────────────────────────────────────────────────────
   let config: CallbackConfig | null = null;
   try {
@@ -355,9 +468,8 @@ export async function POST(request: Request): Promise<Response> {
       // cierto sea cual sea el motivo.
       let transport = 'skipped';
       try {
-        transport = clasificar(
-          await sender.answerCallbackQuery({
-            callbackQueryId: callback.callbackQueryId,
+        transport = clasificarOpcional(
+          await responderCallback(sender, callback, deadline, {
             text: ACK_ACCION_INVALIDA,
             showAlert: true,
           }),
@@ -385,7 +497,7 @@ export async function POST(request: Request): Promise<Response> {
     // función entera: alguien expulsado entre el primer toque y el segundo
     // encuentra la puerta cerrada en el segundo, que es justo el hueco que una
     // comprobación hecha una sola vez dejaría abierto.
-    const membresia = await verificarMembresia(config, callback.telegramUserId);
+    const membresia = await verificarMembresia(config, callback.telegramUserId, deadline);
     if (membresia.kind !== 'member') {
       // Un fallo de verificación NO dice que la persona esté fuera: dice que no
       // lo sabemos. Los dos textos son distintos porque los dos hechos lo son, y
@@ -394,9 +506,8 @@ export async function POST(request: Request): Promise<Response> {
 
       let transport = 'skipped';
       try {
-        transport = clasificar(
-          await sender.answerCallbackQuery({
-            callbackQueryId: callback.callbackQueryId,
+        transport = clasificarOpcional(
+          await responderCallback(sender, callback, deadline, {
             text: texto,
             showAlert: true,
           }),
@@ -429,6 +540,7 @@ export async function POST(request: Request): Promise<Response> {
       callback,
       token.action,
       token.attemptId,
+      deadline,
     );
 
     log.info('telegram_callback', {

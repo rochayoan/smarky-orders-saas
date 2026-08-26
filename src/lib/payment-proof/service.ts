@@ -9,6 +9,11 @@ import { getKapsoClient } from '@/lib/kapso/client';
 import { createAgentStore } from '@/lib/agent/memory/repository';
 import { getConversationPauseState, isPauseActive } from '@/lib/agent/control/pause-gate';
 import {
+  memoryWriteBudgetMs,
+  noticeSendBudgetMs,
+} from './decision-budget';
+import { createBudgetedNoticeClient } from './notice-store';
+import {
   PAYMENT_ACCEPTED_NOTICE_TEXT,
   sendPaymentAcceptedNotice,
   type AcceptedNoticeMemoryPort,
@@ -440,27 +445,89 @@ export function createPaymentProofAck(): PaymentProofAckPort {
  * por el que «responder». El transporte cae a `KAPSO_PHONE_NUMBER_ID`, que es
  * su valor por defecto documentado y el número del negocio.
  */
+/**
+ * El almacén de historial de un aviso (Fase 6D.3.E.1).
+ *
+ * SIN deadline —el panel— devuelve EXACTAMENTE el cliente de siempre: mismo
+ * singleton, mismo comportamiento, mismo diff vacío. El presupuesto solo existe
+ * cuando alguien lo pasa, y hoy solo lo pasa el webhook de Telegram.
+ */
+function noticeStore(deadline: InvocationDeadline | undefined) {
+  return createAgentStore(
+    deadline === undefined
+      ? getSupabaseAdmin()
+      : createBudgetedNoticeClient(() => memoryWriteBudgetMs(deadline)),
+  );
+}
+
+/**
+ * Manda el aviso al cliente, como MUCHO una vez.
+ *
+ * Sin deadline se llama igual que siempre. Con deadline, el techo es el menor
+ * entre el de Kapso y lo que quede de invocación, y un `null` significa que NO
+ * se inicia la petición: se devuelve el mismo desenlace observable que un envío
+ * fallido —el grupo verá la advertencia ya diseñada— sin tocar la red.
+ *
+ * No hay reintento en ninguna rama. Kapso no ofrece clave de idempotencia, así
+ * que repetir un envío ambiguo es arriesgar un segundo WhatsApp sobre dinero.
+ */
+async function enviarAviso(
+  customerPhone: string,
+  text: string,
+  deadline: InvocationDeadline | undefined,
+): Promise<{ ok: boolean; wamid: string | null }> {
+  if (deadline !== undefined) {
+    const techo = noticeSendBudgetMs(deadline);
+    if (techo === null) return { ok: false, wamid: null };
+
+    const conTecho = await getKapsoClient().sendText(customerPhone, text, {
+      timeoutMs: techo,
+    });
+    return conTecho.ok ? { ok: true, wamid: conTecho.wamid } : { ok: false, wamid: null };
+  }
+
+  const res = await getKapsoClient().sendText(customerPhone, text);
+  return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, wamid: null };
+}
+
+/**
+ * ¿Queda presupuesto para UNA escritura auxiliar más?
+ *
+ * Se pregunta antes de cada una, no una vez: lo que gastó la primera es lo que
+ * ya no tiene la segunda. Sin deadline siempre hay presupuesto, que es el
+ * comportamiento del panel.
+ */
+function hayPresupuestoDeMemoria(deadline: InvocationDeadline | undefined): boolean {
+  return deadline === undefined || memoryWriteBudgetMs(deadline) !== null;
+}
+
 export interface PaymentProofAcceptedNoticePort {
   notify(customerPhone: string): Promise<AcceptedNoticeOutcome>;
 }
 
-export function createPaymentProofAcceptedNotice(): PaymentProofAcceptedNoticePort {
-  const store = createAgentStore(getSupabaseAdmin());
+export function createPaymentProofAcceptedNotice(
+  deadline?: InvocationDeadline,
+): PaymentProofAcceptedNoticePort {
+  const store = noticeStore(deadline);
 
   const send: AcceptedNoticeSendPort = {
-    async send({ customerPhone, text }) {
-      const res = await getKapsoClient().sendText(customerPhone, text);
-      return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, wamid: null };
-    },
+    send: ({ customerPhone, text }) => enviarAviso(customerPhone, text, deadline),
   };
 
   const memory: AcceptedNoticeMemoryPort = {
     async record({ customerPhone, providerMessageId, sentAt }) {
+      // El aviso YA salió. Estas dos escrituras son historial: si no caben, se
+      // omiten en silencio y el desenlace sigue siendo `sent`.
+      if (!hayPresupuestoDeMemoria(deadline)) return;
+
       const conversation = await store.upsertConversation({
         customerPhone,
         providerConversationId: null,
         providerPhoneNumberId: null,
       });
+
+      // Se revalida: lo que gastó el `upsert` es lo que ya no tiene el `insert`.
+      if (!hayPresupuestoDeMemoria(deadline)) return;
 
       await store.insertMessage({
         agentConversationId: conversation.id,
@@ -510,23 +577,27 @@ export interface PaymentProofRejectedNoticePort {
   notify(customerPhone: string): Promise<RejectedNoticeOutcome>;
 }
 
-export function createPaymentProofRejectedNotice(): PaymentProofRejectedNoticePort {
-  const store = createAgentStore(getSupabaseAdmin());
+export function createPaymentProofRejectedNotice(
+  deadline?: InvocationDeadline,
+): PaymentProofRejectedNoticePort {
+  const store = noticeStore(deadline);
 
   const send: RejectedNoticeSendPort = {
-    async send({ customerPhone, text }) {
-      const res = await getKapsoClient().sendText(customerPhone, text);
-      return res.ok ? { ok: true, wamid: res.wamid } : { ok: false, wamid: null };
-    },
+    send: ({ customerPhone, text }) => enviarAviso(customerPhone, text, deadline),
   };
 
   const memory: RejectedNoticeMemoryPort = {
     async record({ customerPhone, providerMessageId, sentAt }) {
+      // Mismo criterio que el gemelo: el aviso ya salió, esto es historial.
+      if (!hayPresupuestoDeMemoria(deadline)) return;
+
       const conversation = await store.upsertConversation({
         customerPhone,
         providerConversationId: null,
         providerPhoneNumberId: null,
       });
+
+      if (!hayPresupuestoDeMemoria(deadline)) return;
 
       await store.insertMessage({
         agentConversationId: conversation.id,
