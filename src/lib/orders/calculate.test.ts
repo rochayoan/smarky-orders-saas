@@ -112,3 +112,112 @@ describe('formatting helpers', () => {
     expect(buildSummaryLines(calc)).toEqual(['2x La Fija — Bs. 44']);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TOTALES CON EL CATÁLOGO DE 0026
+//
+// `calculateOrder` NO conoce precios: los recibe en `menuItems`, que el
+// servidor resuelve desde `menu_items` con `findActiveByCodes`. Lo que se
+// protege aquí es la aritmética sobre los precios nuevos y, sobre todo, que el
+// importe salga del catálogo y jamás de lo que mande el teléfono.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('0026 — totales con las hamburguesas nuevas', () => {
+  const catalogo: MenuItem[] = [
+    menuItem({ code: 'la_fija', name: 'La Fija', price: 25 }),
+    menuItem({ code: 'doble_o_nada', name: 'Doble o Nada', price: 35 }),
+    menuItem({ code: 'hat_trick', name: 'Hat Trick', price: 45 }),
+    menuItem({ code: 'hamburguesa_pina', name: 'Hamburguesa de piña', price: 30 }),
+    menuItem({ code: 'hamburguesa_tocino_bbq', name: 'Hamburguesa de tocino BBQ', price: 30 }),
+    menuItem({ code: 'lomito_jackpot', name: 'Lomito Jackpot', price: 30 }),
+    menuItem({ code: 'porcion_papas', name: 'Porción de papas', price: 10, category: 'extra' }),
+  ];
+
+  it('una Hamburguesa de piña suma Bs 30', () => {
+    const r = calculateOrder(catalogo, { hamburguesa_pina: 1 }, 'pickup');
+    expect(r.subtotal_amount).toBe(30);
+    expect(r.total_amount).toBe(30);
+    expect(r.lines).toHaveLength(1);
+    expect(r.lines[0].unit_price_snapshot).toBe(30);
+    expect(r.lines[0].product_name_snapshot).toBe('Hamburguesa de piña');
+  });
+
+  it('una Hamburguesa de tocino BBQ suma Bs 30', () => {
+    const r = calculateOrder(catalogo, { hamburguesa_tocino_bbq: 1 }, 'pickup');
+    expect(r.subtotal_amount).toBe(30);
+    expect(r.lines[0].product_name_snapshot).toBe('Hamburguesa de tocino BBQ');
+  });
+
+  it('una de cada una suma Bs 60', () => {
+    const r = calculateOrder(
+      catalogo,
+      { hamburguesa_pina: 1, hamburguesa_tocino_bbq: 1 },
+      'pickup',
+    );
+    expect(r.subtotal_amount).toBe(60);
+    expect(r.total_amount).toBe(60);
+  });
+
+  it('las cantidades múltiples multiplican bien', () => {
+    expect(calculateOrder(catalogo, { hamburguesa_pina: 3 }, 'pickup').subtotal_amount).toBe(90);
+    expect(
+      calculateOrder(catalogo, { hamburguesa_tocino_bbq: 2 }, 'pickup').subtotal_amount,
+    ).toBe(60);
+    expect(
+      calculateOrder(catalogo, { hamburguesa_pina: 2, hamburguesa_tocino_bbq: 3 }, 'pickup')
+        .subtotal_amount,
+    ).toBe(150);
+  });
+
+  it('los cuatro precios actualizados dan los totales nuevos', () => {
+    expect(calculateOrder(catalogo, { la_fija: 1 }, 'pickup').subtotal_amount).toBe(25);
+    expect(calculateOrder(catalogo, { doble_o_nada: 1 }, 'pickup').subtotal_amount).toBe(35);
+    expect(calculateOrder(catalogo, { hat_trick: 1 }, 'pickup').subtotal_amount).toBe(45);
+    expect(calculateOrder(catalogo, { lomito_jackpot: 1 }, 'pickup').subtotal_amount).toBe(30);
+  });
+
+  it('`Porción de papas` sigue costando lo mismo', () => {
+    expect(calculateOrder(catalogo, { porcion_papas: 1 }, 'pickup').subtotal_amount).toBe(10);
+  });
+
+  it('el precio sale del CATÁLOGO, nunca de lo que mande el cliente', () => {
+    // Un cliente que "pide" la piña a 1 Bs no cambia nada: `quantitiesByCode`
+    // solo lleva cantidades, y el importe se toma de `menuItems`.
+    const r = calculateOrder(catalogo, { hamburguesa_pina: 1 }, 'pickup');
+    expect(r.lines[0].unit_price_snapshot).toBe(30);
+    // Y si el catálogo dijera otro precio, mandaría el catálogo.
+    const otro = calculateOrder(
+      [menuItem({ code: 'hamburguesa_pina', name: 'Hamburguesa de piña', price: 30 })],
+      { hamburguesa_pina: 1 },
+      'pickup',
+    );
+    expect(otro.subtotal_amount).toBe(30);
+  });
+
+  it('un código que no está en el catálogo no entra en el pedido', () => {
+    expect(() => calculateOrder(catalogo, { hamburguesa_de_humo: 2 }, 'pickup')).toThrow(
+      OrderValidationError,
+    );
+  });
+
+  it('en delivery el envío NO lo pone esta función: se suma después', () => {
+    const recojo = calculateOrder(catalogo, { hamburguesa_pina: 1 }, 'pickup');
+    const envio = calculateOrder(catalogo, { hamburguesa_pina: 1 }, 'delivery');
+    // El subtotal es idéntico; el delivery dinámico lo aplica
+    // `apply_delivery_quote_v2` más tarde, cuando ya hay distancia.
+    expect(envio.subtotal_amount).toBe(recojo.subtotal_amount);
+    expect(envio.delivery_amount).toBe(0);
+    expect(envio.total_amount).toBe(30);
+  });
+
+  it('el resumen del Flow muestra el nombre con ñ y BBQ en mayúsculas', () => {
+    const r = calculateOrder(
+      catalogo,
+      { hamburguesa_pina: 1, hamburguesa_tocino_bbq: 2 },
+      'pickup',
+    );
+    const lineas = buildSummaryLines(r);
+    expect(lineas).toContain('1x Hamburguesa de piña — Bs. 30');
+    expect(lineas).toContain('2x Hamburguesa de tocino BBQ — Bs. 60');
+  });
+});

@@ -44,6 +44,8 @@ const PRODUCT_DESCRIPTIONS: Record<string, string> = {
   la_fija: 'Hamburguesa simple de carne, queso y salsa de la casa.',
   doble_o_nada: 'Doble carne, doble queso. Para el que viene con hambre.',
   hat_trick: 'Triple carne, triple queso. El pedido de los valientes.',
+  hamburguesa_pina: 'Carne, queso, lechuga, tomate, salsa y piña.',
+  hamburguesa_tocino_bbq: 'Carne, queso, lechuga, tomate, salsa, tocino y BBQ.',
   lomito_jackpot: 'Lomito jugoso con verduras frescas y salsa especial.',
   gaseosa_2l: 'Botella de 2 litros para compartir.',
   gaseosa_personal: 'Botella personal bien helada.',
@@ -62,7 +64,7 @@ export function productDescription(code: string): string | null {
 /**
  * Foto de cada producto, mapeada por `code`.
  *
- * Los 9 productos actuales tienen su foto real en `public/menu/` (WebP). El
+ * Los 11 productos actuales tienen su foto real en `public/menu/` (WebP). El
  * `emoji` se conserva como fallback: si una foto falla al cargar, `ProductImage`
  * cae al placeholder (gradiente + emoji) vía `onError`.
  *
@@ -84,6 +86,19 @@ const PRODUCT_IMAGES: Record<string, ProductImage> = {
   la_fija: { src: '/menu/la-fija.webp', file: 'la-fija.webp', emoji: '🍔' },
   doble_o_nada: { src: '/menu/doble-o-nada.webp', file: 'doble-o-nada.webp', emoji: '🍔' },
   hat_trick: { src: '/menu/hat-trick.webp', file: 'hat-trick.webp', emoji: '🍔' },
+  // Los archivos de estas dos llegaron con guion bajo, no con guion medio como
+  // los anteriores. Se respeta el nombre tal cual: `code` y `file` se mapean
+  // aquí explícitamente, así que no tienen por qué coincidir.
+  hamburguesa_pina: {
+    src: '/menu/hamburguesa_pina.webp',
+    file: 'hamburguesa_pina.webp',
+    emoji: '🍔',
+  },
+  hamburguesa_tocino_bbq: {
+    src: '/menu/hamburguesa_tocinobbq.webp',
+    file: 'hamburguesa_tocinobbq.webp',
+    emoji: '🍔',
+  },
   lomito_jackpot: { src: '/menu/lomito-jackpot.webp', file: 'lomito-jackpot.webp', emoji: '🥪' },
   gaseosa_2l: { src: '/menu/gaseosa-2l.webp', file: 'gaseosa-2l.webp', emoji: '🥤' },
   gaseosa_personal: { src: '/menu/gaseosa-personal.webp', file: 'gaseosa-personal.webp', emoji: '🥤' },

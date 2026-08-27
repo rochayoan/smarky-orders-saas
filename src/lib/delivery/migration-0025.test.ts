@@ -303,10 +303,19 @@ describe('0025 — las migraciones anteriores quedan intactas', () => {
       .sort();
 
     // El contrato no es una lista de hashes escrita a mano —que habría que
-    // actualizar cada vez— sino que 0025 es la ÚNICA migración nueva y que
-    // ninguna anterior aparece modificada en el árbol de trabajo.
-    expect(archivos.filter((f) => f.slice(0, 4) > '0024')).toEqual([ARCHIVO]);
-    expect(archivos).toHaveLength(25);
+    // actualizar cada vez— sino que ninguna migración ANTERIOR a 0025 aparece
+    // añadida, borrada ni modificada en el árbol de trabajo.
+    //
+    // Se cuenta el tramo 0001–0024 en vez de exigir que 0025 sea la última: eso
+    // último era cierto cuando se escribió, pero lo rompería cualquier migración
+    // posterior legítima, y entonces el guardián avisaría del cambio equivocado.
+    expect(archivos.filter((f) => f.slice(0, 4) <= '0024')).toHaveLength(24);
+    expect(archivos).toContain(ARCHIVO);
+
+    // Y 0025 existe UNA sola vez y es este archivo. Contar el tramo anterior no
+    // detectaría un duplicado con el mismo prefijo (`0025b_…`), que dejaría dos
+    // definiciones compitiendo; esto sí, y sigue sobreviviendo a 0026 y a 0027.
+    expect(archivos.filter((f) => f.startsWith('0025_'))).toEqual([ARCHIVO]);
 
     // Y que cada una siga siendo un archivo legible y no vacío.
     for (const f of archivos) {

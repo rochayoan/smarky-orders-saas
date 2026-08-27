@@ -190,3 +190,160 @@ describe('groupByCategory', () => {
     expect(groupByCategory([])).toEqual([]);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LAS DOS HAMBURGUESAS NUEVAS (0026)
+//
+// `catalog.ts` NO decide precios ni nombres —eso vive en `menu_items`—, así que
+// lo que se protege aquí es lo único que sí decide: que cada `code` nuevo tenga
+// su copy exacto y apunte a un archivo que EXISTE y es un WebP de verdad. Una
+// ruta mal escrita no da error de compilación: da un 404 silencioso y una
+// tarjeta con placeholder que nadie mira hasta que un cliente lo dice.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('0026 — catálogo presentacional de las hamburguesas nuevas', () => {
+  const NUEVAS = [
+    {
+      code: 'hamburguesa_pina',
+      descripcion: 'Carne, queso, lechuga, tomate, salsa y piña.',
+      src: '/menu/hamburguesa_pina.webp',
+      file: 'hamburguesa_pina.webp',
+    },
+    {
+      code: 'hamburguesa_tocino_bbq',
+      descripcion: 'Carne, queso, lechuga, tomate, salsa, tocino y BBQ.',
+      src: '/menu/hamburguesa_tocinobbq.webp',
+      file: 'hamburguesa_tocinobbq.webp',
+    },
+  ] as const;
+
+  it('cada una tiene su descripción EXACTA', () => {
+    for (const n of NUEVAS) {
+      expect(productDescription(n.code), n.code).toBe(n.descripcion);
+    }
+  });
+
+  it('la descripción no inventa ingredientes que nadie pidió', () => {
+    for (const n of NUEVAS) {
+      const d = productDescription(n.code) ?? '';
+      expect(d.toLowerCase(), n.code).not.toContain('papas');
+      expect(d.toLowerCase(), n.code).not.toContain('combo');
+    }
+  });
+
+  it('cada una apunta a su imagen EXACTA', () => {
+    for (const n of NUEVAS) {
+      const img = productImage({ code: n.code, category: 'plato' });
+      expect(img.src, n.code).toBe(n.src);
+      expect(img.file, n.code).toBe(n.file);
+    }
+  });
+
+  it('no cae al placeholder: `src` no es null', () => {
+    for (const n of NUEVAS) {
+      expect(productImage({ code: n.code, category: 'plato' }).src, n.code).not.toBeNull();
+    }
+  });
+
+  it('los archivos EXISTEN y son WebP válidos', async () => {
+    const { readFileSync, existsSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const { join } = await import('node:path');
+    const publico = fileURLToPath(new URL('../../../public/menu/', import.meta.url));
+
+    for (const n of NUEVAS) {
+      const ruta = join(publico, n.file);
+      expect(existsSync(ruta), n.file).toBe(true);
+
+      // Cabecera RIFF....WEBP: los 4 primeros bytes y los 4 del offset 8.
+      const cabecera = readFileSync(ruta).subarray(0, 12);
+      expect(cabecera.subarray(0, 4).toString('ascii'), n.file).toBe('RIFF');
+      expect(cabecera.subarray(8, 12).toString('ascii'), n.file).toBe('WEBP');
+    }
+  });
+
+  it('la ruta pública coincide con el archivo real, sin renombrar nada', () => {
+    for (const n of NUEVAS) {
+      expect(n.src, n.code).toBe(`/menu/${n.file}`);
+    }
+  });
+
+  it('los dos códigos son distintos entre sí y del extra `tocino`', () => {
+    const codigos = NUEVAS.map((n) => n.code);
+    expect(new Set(codigos).size).toBe(2);
+    expect(codigos).not.toContain('tocino');
+    // Y `tocino` sigue siendo el extra de siempre, no la hamburguesa.
+    expect(productDescription('tocino')).toBe('Porción extra de tocino crocante.');
+    expect(productImage({ code: 'tocino', category: 'extra' }).src).toBe('/menu/tocino.webp');
+  });
+
+  const items: MenuItem[] = [
+    item('doble_o_nada', 'Doble o Nada', 'plato', 35, 2),
+    item('hamburguesa_pina', 'Hamburguesa de piña', 'plato', 30, 4),
+    item('hamburguesa_tocino_bbq', 'Hamburguesa de tocino BBQ', 'plato', 30, 5),
+    item('tocino', 'Tocino', 'extra', 8, 9),
+  ];
+  const buscar = (q: string) => filterMenuItems(items, 'all', q).map((i) => i.code);
+
+  it('el buscador las encuentra con y sin ñ, y con BBQ en cualquier caja', () => {
+    // Piña, con y sin acento, en cualquier caja.
+    for (const q of ['Hamburguesa de piña', 'Hamburguesa de pina', 'PIÑA', 'piña', 'pina']) {
+      expect(buscar(q), q).toContain('hamburguesa_pina');
+    }
+    // BBQ en mayúsculas y minúsculas.
+    for (const q of ['Hamburguesa de tocino BBQ', 'hamburguesa de tocino bbq', 'BBQ', 'bbq']) {
+      expect(buscar(q), q).toContain('hamburguesa_tocino_bbq');
+    }
+  });
+
+  /**
+   * El nombre completo encuentra el producto, que es lo que esta fase promete.
+   *
+   * `filterMenuItems` compara por SUBCADENA (`haystack.includes(needle)`), así
+   * que hoy una consulta que se salta una palabra interior —«hamburguesa piña»,
+   * sin el «de»— no encuentra nada. Es un límite PREEXISTENTE, anterior a 0026:
+   * «doble nada» tampoco encuentra «Doble o Nada».
+   *
+   * Se deja anotado aquí, pero NO se convierte en aserción: exigir que esas
+   * búsquedas sigan fallando pondría en rojo a quien mejorase el emparejador a
+   * tokens, que es justo lo contrario de lo que interesa. Lo que sí se fija es
+   * el comportamiento deseado, y ese seguiría cumpliéndose con un emparejador
+   * mejor. NO afecta al agente de WhatsApp: aquél no usa esta función — lee
+   * nombres y precios con `get_menu_items` y resuelve la frase el modelo.
+   */
+  it('el nombre completo encuentra el producto', () => {
+    expect(buscar('hamburguesa de piña')).toContain('hamburguesa_pina');
+    expect(buscar('hamburguesa de tocino bbq')).toContain('hamburguesa_tocino_bbq');
+    expect(buscar('doble o nada')).toContain('doble_o_nada');
+  });
+
+  it('buscar «tocino» NO devuelve solo el extra: distingue los dos productos', () => {
+    const codigos = buscar('tocino');
+    // Ambos contienen la palabra; lo que importa es que la hamburguesa no
+    // desaparezca ni suplante al extra.
+    expect(codigos).toContain('hamburguesa_tocino_bbq');
+    expect(codigos).toContain('tocino');
+    // Y filtrando por categoría se separan sin ambigüedad.
+    expect(filterMenuItems(items, 'plato', 'tocino').map((i) => i.code)).toEqual([
+      'hamburguesa_tocino_bbq',
+    ]);
+    expect(filterMenuItems(items, 'extra', 'tocino').map((i) => i.code)).toEqual(['tocino']);
+  });
+
+  it('no se tocó el copy ni la imagen de ningún producto anterior', () => {
+    const previos: Record<string, [string, string]> = {
+      la_fija: ['Hamburguesa simple de carne, queso y salsa de la casa.', '/menu/la-fija.webp'],
+      doble_o_nada: ['Doble carne, doble queso. Para el que viene con hambre.', '/menu/doble-o-nada.webp'],
+      hat_trick: ['Triple carne, triple queso. El pedido de los valientes.', '/menu/hat-trick.webp'],
+      lomito_jackpot: ['Lomito jugoso con verduras frescas y salsa especial.', '/menu/lomito-jackpot.webp'],
+      porcion_papas: ['Papas fritas doradas con sal.', '/menu/porcion-papas.webp'],
+      gaseosa_2l: ['Botella de 2 litros para compartir.', '/menu/gaseosa-2l.webp'],
+      gaseosa_personal: ['Botella personal bien helada.', '/menu/gaseosa-personal.webp'],
+      gaseosa_pequena: ['Vaso pequeño para acompañar.', '/menu/gaseosa-peque.webp'],
+    };
+    for (const [code, [desc, src]] of Object.entries(previos)) {
+      expect(productDescription(code), code).toBe(desc);
+      expect(productImage({ code, category: 'plato' }).src, code).toBe(src);
+    }
+  });
+});
