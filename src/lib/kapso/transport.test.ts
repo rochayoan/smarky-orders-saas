@@ -182,7 +182,7 @@ describe('createKapsoTransport.sendMenuCtaUrl (Fase 5.2A)', () => {
   });
 
   it('los textos son EXACTAMENTE los pedidos', () => {
-    expect(MENU_CTA_BODY_TEXT).toBe('🍔 Mira nuestro menú, elige tus productos y arma tu pedido.');
+    expect(MENU_CTA_BODY_TEXT).toBe('🍔 Armá tu pedido acá: elegís tus productos y el delivery se te cotiza automáticamente, sin compromiso.');
     expect(MENU_CTA_BUTTON_TEXT).toBe('Ver menú');
     expect(MENU_URL).toBe('https://la-fija-orders.vercel.app/menu');
     expect(MENU_COVER_URL).toBe('https://la-fija-orders.vercel.app/menu/menu-cover.jpeg');

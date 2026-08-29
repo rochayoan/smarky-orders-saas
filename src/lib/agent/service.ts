@@ -16,14 +16,17 @@ import { handleHumanTakeover, humanTakeoverPauseMinutes } from './control/takeov
 import { resolveExpiredPause } from './control/pause-expiry';
 import { resumeAgentConversation } from './control/resume';
 import { persistCustomerInbound } from './memory/persist-inbound';
-import { runAgentTurn, type AgentReadReceiptPort } from './core/run';
+import { runAgentTurn, type AgentHandoffAlertPort, type AgentReadReceiptPort } from './core/run';
 import { createOpenAiModel, OPENAI_DEFAULT_MODEL } from './openai/adapter';
 import { createKapsoMediaResolver } from '@/lib/kapso/media-resolver';
 import {
+  guardHandoffPauseMinutes,
   guardPauseMinutes,
   parseGuardMode,
   type AgentGuardConfig,
 } from '@/lib/agent/guard/config';
+import { createTelegramAlertSender } from '@/lib/alerts/telegram';
+import { buildHandoffAlertMessage } from './control/handoff-alert';
 import { LA_FIJA_MAX_OUTPUT_TOKENS, LA_FIJA_SYSTEM_PROMPT } from './business/prompt';
 import {
   parseAccessMode,
@@ -103,6 +106,10 @@ export function createAgentChannel(): AgentChannelPort {
           // Conversation Guard (6D.2F.6). El modo llega ya interpretado: el
           // core no lee el entorno, igual que no lo lee para el prompt.
           guard: readGuardConfig(),
+          // Aviso al equipo cuando el Guard escala a una persona (6D.2F.7).
+          // `undefined` si Telegram no está configurado: el handoff ocurre
+          // igual, solo que sin avisar.
+          handoffAlert: createHandoffAlertPort(),
         },
         burst,
       );
@@ -201,6 +208,42 @@ function readGuardConfig(): AgentGuardConfig {
   return {
     mode: parseGuardMode(env.AI_GUARD_MODE),
     pauseMinutes: guardPauseMinutes(env.AI_GUARD_PAUSE_MINUTES),
+    // La pausa de HANDOFF es otra cosa que la de bucle: ver la cabecera de
+    // `DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES`.
+    handoffPauseMinutes: guardHandoffPauseMinutes(env.AI_GUARD_HANDOFF_PAUSE_MINUTES),
+  };
+}
+
+/**
+ * Puerto del aviso de handoff, respaldado por el MISMO Telegram que las alertas
+ * de pedidos (Fase 6D.2F.7).
+ *
+ * Sin token o sin chat devuelve `undefined`, y entonces el core ni lo llama:
+ * eso es preferible a un puerto que siempre falla en silencio, porque hace
+ * visible en el cableado que el aviso no existe en ese entorno.
+ *
+ * `notify` NUNCA lanza y NUNCA mira el resultado del envío. Un aviso perdido es
+ * un aviso perdido; la pausa ya está escrita y el evento de control también,
+ * que es lo que de verdad protege al cliente.
+ */
+function createHandoffAlertPort(): AgentHandoffAlertPort | undefined {
+  const env = getServerEnv();
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return undefined;
+
+  const sender = createTelegramAlertSender({
+    botToken: env.TELEGRAM_BOT_TOKEN,
+    chatId: env.TELEGRAM_CHAT_ID,
+  });
+
+  return {
+    async notify(input) {
+      try {
+        await sender.send(buildHandoffAlertMessage(input));
+      } catch {
+        // Sin `error.message`: puede traer detalle técnico del cliente HTTP.
+        log.warn('agent.handoff_alert_failed');
+      }
+    },
   };
 }
 

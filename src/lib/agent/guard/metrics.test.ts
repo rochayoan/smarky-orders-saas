@@ -248,3 +248,163 @@ describe('guardRunsWindowStart', () => {
     expect(guardRunsWindowStart(AHORA)).toBe('2026-08-18T11:30:00.000Z');
   });
 });
+
+// ── Señales de HANDOFF (Fase 6D.2F.7) ───────────────────────────────────────
+
+/** Una fila de automatismo, tal como la escribe `createMenuAutomationMemory`. */
+function menuEnviado(minutosAtras = 0): ContextMessage {
+  return {
+    actor: 'automation',
+    role: 'assistant',
+    // El texto REAL del CTA, que es lo que se persiste. Las métricas no deben
+    // mirarlo: si lo miraran, cambiar el copy pondría el contador a cero.
+    content: '🍔 Armá tu pedido acá: elegís tus productos…',
+    contentType: 'interactive',
+    messageTimestamp: hace(minutosAtras),
+    automationAction: 'send_menu',
+  };
+}
+
+describe('computeGuardMetrics — menuSends', () => {
+  it('cuenta los envíos del menú por su ACCIÓN, no por su texto', () => {
+    const history = [cliente('hola', 9), menuEnviado(8), cliente('quiero una triple', 5), menuEnviado(4)];
+    const m = computeGuardMetrics({
+      history,
+      runs: [],
+      currentRunId: 'r',
+      nowIso: AHORA,
+      historyLimit: 24,
+      runsLimit: GUARD_RUNS_LIMIT,
+    });
+    expect(m.menuSends).toBe(2);
+  });
+
+  it('una conversación sin menú cuenta cero', () => {
+    const m = computeGuardMetrics({
+      history: [cliente('hola')],
+      runs: [],
+      currentRunId: 'r',
+      nowIso: AHORA,
+      historyLimit: 24,
+      runsLimit: GUARD_RUNS_LIMIT,
+    });
+    expect(m.menuSends).toBe(0);
+  });
+});
+
+describe('computeGuardMetrics — abusiveMessages', () => {
+  it('cuenta MENSAJES del cliente con agresión, no aciertos', () => {
+    const history = [
+      cliente('hola', 9),
+      cliente('sos una verga y una mierda', 5),
+      ia('¿en qué te ayudo?', 4),
+      cliente('ia pedorra', 3),
+      cliente('puta que no sirve', 2),
+    ];
+    const m = computeGuardMetrics({
+      history,
+      runs: [],
+      currentRunId: 'r',
+      nowIso: AHORA,
+      historyLimit: 24,
+      runsLimit: GUARD_RUNS_LIMIT,
+    });
+    // Dos: el de "verga y mierda" (un mensaje, no dos) y el de "puta".
+    // "ia pedorra" no está en la lista y no cuenta.
+    expect(m.abusiveMessages).toBe(2);
+  });
+
+  it('lo que decimos NOSOTROS nunca cuenta contra el cliente', () => {
+    const m = computeGuardMetrics({
+      history: [ia('no digas mierda', 2), ia('sos una verga', 1)],
+      runs: [],
+      currentRunId: 'r',
+      nowIso: AHORA,
+      historyLimit: 24,
+      runsLimit: GUARD_RUNS_LIMIT,
+    });
+    expect(m.abusiveMessages).toBe(0);
+  });
+});
+
+// ── La ventana de SESIÓN (Fase 6D.2F.7.1) ───────────────────────────────────
+
+describe('las señales de handoff no cruzan días', () => {
+  function metricas(history: ContextMessage[]) {
+    return computeGuardMetrics({
+      history,
+      runs: [],
+      currentRunId: 'r',
+      nowIso: AHORA,
+      historyLimit: 24,
+      runsLimit: GUARD_RUNS_LIMIT,
+    });
+  }
+
+  it('EL CLIENTE FRECUENTE: los menús de ayer no cuentan', () => {
+    // Pidió ayer por la tarde —dos menús— y hoy vuelve a escribir. El tercer
+    // menú es de hoy y es el primero de esta conversación: no es alguien
+    // atascado, es alguien que compra seguido.
+    const AYER = 20 * 60; // veinte horas atrás, dentro de la ventana de contexto
+    const m = metricas([
+      cliente('buenas, quiero pedir', AYER + 5),
+      menuEnviado(AYER + 4),
+      cliente('y para hoy tienen?', AYER + 2),
+      menuEnviado(AYER + 1),
+      cliente('hola', 3),
+      cliente('estan abiertos', 2),
+      cliente('queria pedir', 1),
+      menuEnviado(1),
+    ]);
+
+    expect(m.menuSends).toBe(1);
+  });
+
+  it('tres saludos seguidos no son ninguna señal', () => {
+    // El patrón normalísimo de WhatsApp: se escribe como se habla, a tirones.
+    const m = metricas([
+      cliente('hola', 3),
+      cliente('estan abiertos', 2),
+      cliente('queria pedir', 1),
+    ]);
+
+    expect(m.menuSends).toBe(0);
+    expect(m.abusiveMessages).toBe(0);
+    // Y ni siquiera se repiten entre sí: son tres mensajes distintos.
+    expect(m.customerRepeatRun).toBe(1);
+  });
+
+  it('tres menús en la MISMA media hora sí cuentan: eso es estar atascado', () => {
+    const m = metricas([
+      cliente('quiero una triple', 10),
+      menuEnviado(9),
+      cliente('me la mandas a casa?', 7),
+      menuEnviado(6),
+      cliente('ya te pase la ubicacion', 4),
+      menuEnviado(3),
+    ]);
+
+    expect(m.menuSends).toBe(3);
+  });
+
+  it('un exabrupto de ayer no se suma a uno de hoy', () => {
+    const m = metricas([
+      cliente('que mierda de demora', 20 * 60),
+      cliente('sigue sin llegar, puta', 2),
+    ]);
+
+    expect(m.abusiveMessages).toBe(1);
+  });
+
+  it('una fecha ilegible no cuenta: ante la duda, no se pausa', () => {
+    const roto: ContextMessage = {
+      actor: 'automation',
+      role: 'assistant',
+      content: 'menu',
+      contentType: 'interactive',
+      messageTimestamp: 'no-es-una-fecha',
+      automationAction: 'send_menu',
+    };
+    expect(metricas([roto, roto, roto]).menuSends).toBe(0);
+  });
+});

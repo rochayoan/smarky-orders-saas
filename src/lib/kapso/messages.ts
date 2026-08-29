@@ -156,9 +156,34 @@ export function buildImagePayload(toDigits: string, imageUrl: string, caption: s
 
 // ── CTA URL "Ver menú" (Fase 5.2A) ───────────────────────────────────────
 
-/** Texto del cuerpo del mensaje interactivo con el botón del menú. */
+/**
+ * Texto del cuerpo del mensaje interactivo con el botón del menú.
+ *
+ * Dice tres cosas y las tres importan, porque este texto es lo ÚNICO que el
+ * cliente lee antes de decidir si toca el botón o sigue escribiendo:
+ *
+ *   "armá tu pedido acá"   el botón no es un catálogo para mirar: es donde se
+ *                          toma la orden. La versión anterior ("mira nuestro
+ *                          menú, elige tus productos") sonaba a vitrina, y por
+ *                          eso había clientes que volvían al chat a dictar la
+ *                          hamburguesa y a mandar su ubicación al agente, que
+ *                          no puede hacer nada con ninguna de las dos cosas.
+ *   "el delivery se te     lo PRIMERO que pregunta la gente es cuánto sale el
+ *    cotiza automática-    envío, y el agente no lo sabe ni puede saberlo: la
+ *    mente"                tarifa sale de la distancia real (`lib/delivery`),
+ *                          que solo se calcula dentro del flujo del menú.
+ *                          Decirlo aquí evita la pregunta en vez de tener que
+ *                          contestarla mal.
+ *   "sin compromiso"       ver el precio del envío no es haber pedido nada.
+ *                          Sin esto, preguntar el costo parecía comprometerse.
+ *
+ * Se persiste VERBATIM en `agent_messages` como memoria del automatismo (ver
+ * `createMenuAutomationMemory`), así que cambiarlo cambia también lo que el
+ * agente recuerda haber mandado. Es intencional: el agente debe poder apoyarse
+ * en que el cliente ya leyó esta promesa.
+ */
 export const MENU_CTA_BODY_TEXT =
-  '🍔 Mira nuestro menú, elige tus productos y arma tu pedido.';
+  '🍔 Armá tu pedido acá: elegís tus productos y el delivery se te cotiza automáticamente, sin compromiso.';
 
 /** Etiqueta del botón (WhatsApp la limita a 20 caracteres). */
 export const MENU_CTA_BUTTON_TEXT = 'Ver menú';

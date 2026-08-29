@@ -370,3 +370,40 @@ describe('prompt — el Business Adapter sigue siendo solo texto', () => {
     expect(LA_FIJA_MAX_OUTPUT_TOKENS).toBeLessThanOrEqual(400);
   });
 });
+
+// ── Delivery, botón y provocaciones (Fase 6D.2F.7) ──────────────────────────
+
+describe('prompt — el delivery se cotiza en el menú, no en el chat', () => {
+  it('confirma que hay delivery pero prohíbe estimar el precio', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Sí hay delivery/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no lo estimes, no lo aproximes/);
+  });
+
+  it('la pregunta por el envío se contesta MANDANDO el menú', () => {
+    // Es la corrección del 20-08-2026: ante "precio del delivery" el agente
+    // mandó a preguntarle al equipo un dato que el sistema calcula solo.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/cuánto sale el delivery/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/manda el menú con send_menu/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Nunca le digas que consulte con el equipo por el/);
+  });
+
+  it('una ubicación compartida SIEMPRE llegó', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Jamás contestes que no la recibiste/);
+  });
+
+  it('a la tercera no insiste: ofrece una persona', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/A la tercera, no insistas más/);
+  });
+});
+
+describe('prompt — provocaciones', () => {
+  it('nunca devuelve un insulto ni discute', () => {
+    // El 20-08-2026 el agente contestó "vos no servís" y "sos un pedorro gato".
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Nunca devuelvas un insulto/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no discutes con nadie/);
+  });
+
+  it('no se va de tema aunque le insistan', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No sigas el juego de temas que no son La Fija/);
+  });
+});

@@ -641,7 +641,7 @@ describe('run — contexto enviado al modelo', () => {
     // El fallo de Production del 16-08-2026: el modelo tenía delante el texto
     // exacto del menú —lo guarda la memoria del automatismo— y lo copió como si
     // fuera suyo, sin llamar a send_menu. El cliente vio un CTA sin botón.
-    const CTA = '🍔 Mira nuestro menú, elige tus productos y arma tu pedido.';
+    const CTA = '🍔 Armá tu pedido acá: elegís tus productos y el delivery se te cotiza automáticamente, sin compromiso.';
     store.seedConversation();
     store.history = [
       { actor: 'customer', role: 'user', content: 'q tienen?', contentType: 'text', messageTimestamp: '2026-08-15T11:58:00.000Z' },
@@ -660,7 +660,7 @@ describe('run — contexto enviado al modelo', () => {
 
     const dump = JSON.stringify(model.calls[0]);
     expect(dump).not.toContain(CTA);
-    expect(dump).not.toContain('Mira nuestro menú');
+    expect(dump).not.toContain('Armá tu pedido acá');
     // Y el hecho llega igual: sin esto volvería a ofrecer un menú ya enviado.
     expect(dump).toContain('el sistema envió un menú interactivo al cliente');
   });
@@ -4190,5 +4190,168 @@ describe('run — el falso positivo real de Production no puede volver (6D.2F.6)
     expect(result.result).toBe('replied');
     expect(send.calls).toHaveLength(1);
     expect(store.pauses).toEqual([]);
+  });
+});
+
+// ── HANDOFF A UNA PERSONA (Fase 6D.2F.7) ────────────────────────────────────
+
+/** Un `handoffAlert` de mentira que solo apunta lo que le pidieron. */
+function fakeHandoffAlert(over: { falla?: boolean } = {}) {
+  const calls: { customerPhone: string; rule: string; expiresAt: string }[] = [];
+  return {
+    calls,
+    port: {
+      async notify(input: { customerPhone: string; rule: string; expiresAt: string }) {
+        calls.push(input);
+        if (over.falla === true) throw new Error('telegram caído');
+      },
+    },
+  };
+}
+
+/** Tres envíos del menú y actividad reciente: el cliente que no entiende. */
+function historialDeMenuInsistente(): ContextMessage[] {
+  const menu = (min: number): ContextMessage => ({
+    actor: 'automation',
+    role: 'assistant',
+    content: '🍔 Armá tu pedido acá…',
+    contentType: 'interactive',
+    messageTimestamp: haceMin(min),
+    automationAction: 'send_menu',
+  });
+  return [
+    mensajeHistorial('customer', 'quiero una triple', 10),
+    menu(9),
+    mensajeHistorial('customer', 'me la mandás a casa?', 7),
+    menu(6),
+    mensajeHistorial('customer', 'ya te pasé la ubicación', 4),
+    menu(3),
+  ];
+}
+
+describe('run — el Guard escala a una persona', () => {
+  it('tres menús sin avance: pausa LARGA, no la de bucle', async () => {
+    store.seedConversation();
+    store.history = historialDeMenuInsistente();
+    store.recentRuns = runsReales(3, 2);
+
+    const result = await runAgentTurn(
+      inbound({ content: 'me lo mandás o no' }),
+      deps({ guard: guardCfg({ handoffPauseMinutes: 720 }) }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'guard_paused' });
+    expect(store.pauses[0]).toMatchObject({
+      reason: 'guard.menu_insistence',
+      source: 'system',
+      // 12 h desde el reloj del run, no los 30 min de `pauseMinutes`.
+      pauseExpiresAt: '2026-08-16T00:00:05.000Z',
+    });
+  });
+
+  it('avisa al equipo, con teléfono y sin una palabra del cliente', async () => {
+    store.seedConversation();
+    store.history = historialDeMenuInsistente();
+    store.recentRuns = runsReales(3, 2);
+    const alerta = fakeHandoffAlert();
+
+    await runAgentTurn(
+      inbound({ content: 'me lo mandás o no' }),
+      deps({ guard: guardCfg({ handoffPauseMinutes: 720 }), handoffAlert: alerta.port }),
+    );
+
+    expect(alerta.calls).toEqual([
+      {
+        customerPhone: PHONE,
+        rule: 'guard.menu_insistence',
+        expiresAt: '2026-08-16T00:00:05.000Z',
+      },
+    ]);
+  });
+
+  it('insultos sostenidos: se calla y escala', async () => {
+    store.seedConversation();
+    store.history = [
+      mensajeHistorial('customer', 'esa caca no sirve', 5),
+      mensajeHistorial('ai', 'contame qué necesitás', 4),
+      mensajeHistorial('customer', 'sos una verga', 3),
+      mensajeHistorial('customer', 'ia pelotuda', 2),
+    ];
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'contestá' }),
+      deps({ send: send.send, guard: guardCfg({ handoffPauseMinutes: 720 }) }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'guard_paused' });
+    expect(store.pauses[0].reason).toBe('guard.abuse');
+    // Y sobre todo: NO le contesta nada. Nunca se discute con nadie.
+    expect(send.calls).toHaveLength(0);
+  });
+
+  it('un aviso que falla no impide la pausa: el cliente ya está protegido', async () => {
+    store.seedConversation();
+    store.history = historialDeMenuInsistente();
+    store.recentRuns = runsReales(3, 2);
+    const alerta = fakeHandoffAlert({ falla: true });
+
+    const result = await runAgentTurn(
+      inbound({ content: 'me lo mandás o no' }),
+      deps({ guard: guardCfg({ handoffPauseMinutes: 720 }), handoffAlert: alerta.port }),
+    );
+
+    expect(result).toMatchObject({ result: 'skipped', reason: 'guard_paused' });
+    expect(store.pauses).toHaveLength(1);
+    expect(store.controlEvents[0]).toMatchObject({ metadata: { handoff: true } });
+  });
+
+  it('una regla de BUCLE no avisa a nadie ni alarga la pausa', async () => {
+    store.seedConversation();
+    // Un autorespondedor: el mismo texto una y otra vez.
+    const h: ContextMessage[] = [];
+    for (let i = 10; i > 0; i -= 1) {
+      h.push(
+        i % 2 === 0
+          ? mensajeHistorial('customer', 'estoy fuera de la oficina', i)
+          : mensajeHistorial('ai', `respuesta ${i}`, i),
+      );
+    }
+    store.history = h;
+    store.recentRuns = runsReales(4, 1);
+    const alerta = fakeHandoffAlert();
+
+    await runAgentTurn(
+      inbound({ content: 'estoy fuera de la oficina' }),
+      deps({ guard: guardCfg({ handoffPauseMinutes: 720 }), handoffAlert: alerta.port }),
+    );
+
+    expect(store.pauses[0]).toMatchObject({
+      reason: 'guard.repeat_loop',
+      pauseExpiresAt: '2026-08-15T12:30:05.000Z',
+    });
+    expect(alerta.calls).toEqual([]);
+    expect(store.controlEvents[0]).toMatchObject({ metadata: { handoff: false } });
+  });
+
+  it('en `observe` no se pausa ni se avisa: solo se mide', async () => {
+    store.seedConversation();
+    store.history = historialDeMenuInsistente();
+    store.recentRuns = runsReales(3, 2);
+    const alerta = fakeHandoffAlert();
+    const send = fakeSend();
+
+    const result = await runAgentTurn(
+      inbound({ content: 'me lo mandás o no' }),
+      deps({
+        send: send.send,
+        guard: guardCfg({ mode: 'observe', handoffPauseMinutes: 720 }),
+        handoffAlert: alerta.port,
+      }),
+    );
+
+    expect(result.result).toBe('replied');
+    expect(store.pauses).toEqual([]);
+    expect(alerta.calls).toEqual([]);
   });
 });

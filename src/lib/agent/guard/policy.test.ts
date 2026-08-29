@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { GuardMetrics } from './metrics';
-import { decideGuard, GUARD_THRESHOLDS } from './policy';
+import { decideGuard, isHandoffRule, GUARD_THRESHOLDS } from './policy';
 
 /** Una conversación tranquila: un turno, nada repetido. */
 const CALMA: GuardMetrics = {
@@ -9,6 +9,8 @@ const CALMA: GuardMetrics = {
   customerRepeatRun: 1,
   aiRepeatRun: 0,
   lastAiNormalized: null,
+  menuSends: 0,
+  abusiveMessages: 0,
   historySize: 4,
   saturated: false,
 };
@@ -214,5 +216,67 @@ describe('decideGuard — el falso positivo de bot_loop no puede volver', () => 
       'guard.turn_flood',
       'guard.turn_rate',
     ]);
+  });
+});
+
+// ── HANDOFF (Fase 6D.2F.7) ──────────────────────────────────────────────────
+
+describe('decideGuard — guard.abuse', () => {
+  it('un solo mensaje con una palabra soez NO pausa: puede ser énfasis', () => {
+    expect(decideGuard(con({ abusiveMessages: 1 })).level).toBe('normal');
+  });
+
+  it('dos mensajes agresivos escalan a una persona', () => {
+    expect(decideGuard(con({ abusiveMessages: 2 }))).toEqual({
+      level: 'auto_pause',
+      rule: 'guard.abuse',
+    });
+  });
+
+  it('gana sobre las reglas de bucle aunque las dos apliquen', () => {
+    // Un troll repite el mismo insulto: `repeat_loop` también se cumpliría,
+    // pero el motivo que se escribe tiene que ser el que explica qué pasó.
+    const m = con({ abusiveMessages: 4, customerRepeatRun: 6, turns5m: 5 });
+    expect(decideGuard(m).rule).toBe('guard.abuse');
+  });
+});
+
+describe('decideGuard — guard.menu_insistence', () => {
+  it('tres menús en una sesión activa escalan a una persona', () => {
+    expect(decideGuard(con({ menuSends: 3, turns30m: 3 }))).toEqual({
+      level: 'auto_pause',
+      rule: 'guard.menu_insistence',
+    });
+  });
+
+  it('dos menús no bastan', () => {
+    expect(decideGuard(con({ menuSends: 2, turns30m: 9 })).level).toBe('normal');
+  });
+
+  it('tres menús REPARTIDOS EN EL DÍA no pausan a nadie', () => {
+    // El caso que la conjunción existe para proteger: alguien que pidió al
+    // mediodía, otra vez a la tarde y otra a la noche. Tres envíos, cero prisa.
+    expect(decideGuard(con({ menuSends: 3, turns30m: 1 })).level).toBe('normal');
+  });
+
+  it('cede ante la agresión: el motivo más grave manda', () => {
+    const m = con({ menuSends: 5, turns30m: 6, abusiveMessages: 2 });
+    expect(decideGuard(m).rule).toBe('guard.abuse');
+  });
+});
+
+describe('isHandoffRule', () => {
+  it('solo las dos reglas de handoff', () => {
+    expect(isHandoffRule('guard.abuse')).toBe(true);
+    expect(isHandoffRule('guard.menu_insistence')).toBe(true);
+  });
+
+  it('las de bucle NO son handoff: ahí el agente vuelve solo', () => {
+    expect(isHandoffRule('guard.turn_flood')).toBe(false);
+    expect(isHandoffRule('guard.repeat_loop')).toBe(false);
+    expect(isHandoffRule('guard.turn_rate')).toBe(false);
+    expect(isHandoffRule('guard.customer_repeat')).toBe(false);
+    expect(isHandoffRule('guard.self_repeat')).toBe(false);
+    expect(isHandoffRule(null)).toBe(false);
   });
 });

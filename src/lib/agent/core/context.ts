@@ -165,6 +165,43 @@ export const CUSTOMER_IMAGE_EVENT_LINE =
   'Evento del canal: el cliente envió una imagen. No se puede ver en este turno.';
 
 /**
+ * Lo que el modelo lee cuando el cliente COMPARTIÓ SU UBICACIÓN.
+ *
+ * ── El agujero que cierra (20-08-2026) ──────────────────────────────────────
+ *
+ * Un pin de GPS se persiste con `content_type='location'` y `content = NULL`
+ * —`provenance.ts` no le fabrica texto, y hace bien: unas coordenadas no son
+ * una frase que el cliente escribiera—. Hasta aquí eso significaba que la fila
+ * no se proyectaba en absoluto, así que para el modelo la ubicación NUNCA había
+ * existido.
+ *
+ * En Production se vio lo que produce esa ausencia: el cliente mandó el pin,
+ * dijo "ya te pasé la ubicación", y el agente contestó cuatro veces seguidas
+ * "no recibí la ubicación, por favor enviala otra vez". Desde su ventana era
+ * cierto; para el cliente era el bot llamándole mentiroso mientras el pin ya
+ * estaba en la pantalla. La conversación acabó en insultos, y con razón.
+ *
+ * ── Qué dice la línea, y qué NO ─────────────────────────────────────────────
+ *
+ * Dice que llegó una ubicación —hecho verificable en la fila— y nada más. Las
+ * COORDENADAS no viajan: el agente no puede calcular una tarifa con ellas (eso
+ * es `lib/delivery`, dentro del flujo del menú), así que dárselas solo serviría
+ * para que improvisara una distancia o una zona. Tampoco dice que se haya
+ * registrado para un pedido, porque no se registró: el agente no toma pedidos.
+ *
+ * Rol `system`, como el resto de eventos de canal: no lo dijo nadie, ocurrió.
+ */
+export const CUSTOMER_LOCATION_EVENT_LINE =
+  'Evento del canal: el cliente compartió su ubicación por WhatsApp. ' +
+  'Llegó correctamente, pero aquí no sirve para tomar un pedido ni para cotizar el envío: ' +
+  'eso ocurre dentro del menú. No pidas que la reenvíe ni digas que no llegó.';
+
+/** ¿Es un pin de GPS del cliente? */
+function esUbicacion(message: ContextMessage): boolean {
+  return message.actor === 'customer' && message.contentType === 'location';
+}
+
+/**
  * ¿Una imagen del cliente que llegó SIN caption?
  *
  * Es el único caso que produce evento: con caption ya viaja el texto que el
@@ -262,9 +299,11 @@ export interface WorkingContextOptions {
  * Convierte el historial reciente en mensajes para el modelo.
  *
  * - Conserva el orden CRONOLÓGICO: sin él, el modelo lee la conversación al revés.
- * - Descarta lo que no tiene texto (un pin de GPS, un sticker, un audio sin
- *   transcripción). Nunca se sustituye por un marcador inventado: el modelo no
- *   debe creer que el cliente escribió "[LOCATION]".
+ * - Descarta lo que no tiene texto (un sticker, un audio sin transcripción).
+ *   Nunca se sustituye por un marcador inventado: el modelo no debe creer que
+ *   el cliente escribió "[LOCATION]". Las dos excepciones —una foto histórica
+ *   sin caption y un pin de GPS— entran como EVENTO de canal en rol `system`,
+ *   que es otra cosa: dicen que ocurrió, no fingen que se dijo.
  * - Se queda con los ÚLTIMOS `maxMessages`, no con los primeros: lo reciente es
  *   lo que da sentido al turno actual.
  *
@@ -315,6 +354,9 @@ export function buildWorkingContext(
         // Una foto HISTÓRICA sin caption deja constancia de que existió. Ver
         // `CUSTOMER_IMAGE_EVENT_LINE`.
         if (esImagenSinCaption(m)) return { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE };
+        // Un pin de GPS deja constancia de que llegó. Ver
+        // `CUSTOMER_LOCATION_EVENT_LINE`.
+        if (esUbicacion(m)) return { role: 'system', content: CUSTOMER_LOCATION_EVENT_LINE };
         return null;
       }
       // Salientes escritos por nosotros (`ai`, `human`): sin cambios. El texto
@@ -502,6 +544,10 @@ export function buildSelectionContext(
         // ves en la que te mandé?" no tiene referente y la capacidad se elegiría
         // sobre un mensaje que parece hablar de nada.
         if (esImagenSinCaption(m)) return { role: 'system', content: CUSTOMER_IMAGE_EVENT_LINE };
+        // Y también saber que llegó un pin: "ya te la mandé" no tiene referente
+        // sin esto, y la capacidad se elegiría sobre un mensaje que parece
+        // hablar de nada.
+        if (esUbicacion(m)) return { role: 'system', content: CUSTOMER_LOCATION_EVENT_LINE };
         return null;
       }
       // El último saliente escrito conserva su texto: es lo que resuelve "sí",

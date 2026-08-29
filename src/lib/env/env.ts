@@ -119,6 +119,16 @@ const serverEnvSchema = z.object({
    */
   AI_GUARD_PAUSE_MINUTES: optionalString,
   /**
+   * Minutos que dura la pausa cuando el Guard escala a una PERSONA —agresión
+   * sostenida, o el menú mandado tres veces sin que el pedido avance—.
+   *
+   * Default 720 (doce horas) y no 30: ahí no se está conteniendo un bucle, se
+   * está reconociendo que el agente no puede resolver esa conversación, y
+   * volver a media hora reabre el problema. Mismo criterio de lectura que las
+   * otras dos: cualquier valor imposible cae al default sin lanzar.
+   */
+  AI_GUARD_HANDOFF_PAUSE_MINUTES: optionalString,
+  /**
    * ACK durable del webhook (Fase 6D.2F.5C.1). Solo la cadena 'true' lo
    * enciende; ausente o cualquier otro valor deja el procesamiento EN LÍNEA,
    * que es el comportamiento anterior a 5C.1.

@@ -9,6 +9,7 @@ import {
   toAutomationAction,
   CONTEXT_MAX_MESSAGES,
   CUSTOMER_IMAGE_EVENT_LINE,
+  CUSTOMER_LOCATION_EVENT_LINE,
   CONTEXT_WINDOW_HOURS,
   SELECTION_CONTEXT_MAX_MESSAGES,
   type ContextMessage,
@@ -21,7 +22,7 @@ function texto(content: unknown): string {
 
 
 /** El copy REAL del CTA, tal como se persiste en `agent_messages`. */
-const CTA_LITERAL = '🍔 Mira nuestro menú, elige tus productos y arma tu pedido.';
+const CTA_LITERAL = '🍔 Armá tu pedido acá: elegís tus productos y el delivery se te cotiza automáticamente, sin compromiso.';
 
 /**
  * Ventana de contexto (Fase 6D.2F.3).
@@ -249,7 +250,7 @@ describe('context — automation: el hecho sí, el copy no', () => {
     const dump = JSON.stringify(contexto);
 
     expect(dump).not.toContain(CTA_LITERAL);
-    expect(dump).not.toContain('Mira nuestro menú');
+    expect(dump).not.toContain('Armá tu pedido acá');
     expect(dump).not.toContain('arma tu pedido');
     expect(dump).not.toContain('🍔');
   });
@@ -461,7 +462,7 @@ describe('context — la decisión no ve la prosa que se puede imitar', () => {
       { inboundText: AHORA },
     );
 
-    expect(contexto.some((m) => texto(m.content).includes('Mira nuestro menú'))).toBe(false);
+    expect(contexto.some((m) => texto(m.content).includes('Armá tu pedido acá'))).toBe(false);
     expect(contexto).toContainEqual({
       role: 'system',
       content: 'Evento del canal: el sistema envió un menú interactivo al cliente.',
@@ -1124,5 +1125,51 @@ describe('contexto — imagen historica sin caption (5C.5A)', () => {
     expect(contexto).toHaveLength(CONTEXT_MAX_MESSAGES);
     // Y el ultimo sigue siendo el mas reciente: no se reordena nada.
     expect(texto(contexto[contexto.length - 1].content)).toBe('t29');
+  });
+});
+
+// ── UBICACIÓN DEL CLIENTE (Fase 6D.2F.7) ────────────────────────────────────
+
+/** Un pin de GPS, tal como lo persiste `provenance.ts`: sin texto ninguno. */
+function ubicacion(): ContextMessage {
+  return msg({ contentType: 'location', content: null });
+}
+
+describe('un pin de GPS deja rastro en el contexto', () => {
+  it('la redacción ve que la ubicación LLEGÓ', () => {
+    const ctx = buildWorkingContext([msg({ content: 'para un pedido' }), ubicacion()]);
+    expect(ctx).toEqual([
+      { role: 'user', content: 'para un pedido' },
+      { role: 'system', content: CUSTOMER_LOCATION_EVENT_LINE },
+    ]);
+  });
+
+  it('la decisión también: "ya te la mandé" necesita el referente', () => {
+    const ctx = buildSelectionContext([ubicacion()], { inboundText: 'ya te pasé la ubicación' });
+    expect(ctx).toEqual([
+      { role: 'system', content: CUSTOMER_LOCATION_EVENT_LINE },
+      { role: 'user', content: 'ya te pasé la ubicación' },
+    ]);
+  });
+
+  it('NUNCA viajan las coordenadas', () => {
+    // El agente no puede cotizar con ellas —eso es `lib/delivery`, dentro del
+    // menú—, así que dárselas solo serviría para que improvisara una distancia.
+    const ctx = buildWorkingContext([ubicacion()]);
+    const dump = JSON.stringify(ctx);
+    expect(dump).not.toContain('-17.85');
+    expect(dump).not.toContain('lat');
+  });
+
+  it('el evento va en rol system, nunca en voz del cliente', () => {
+    const [evento] = buildWorkingContext([ubicacion()]);
+    expect(evento.role).toBe('system');
+  });
+
+  it('la línea le prohíbe explícitamente pedir que la reenvíe', () => {
+    // Es el fallo exacto del 20-08-2026: cuatro "no me llegó, mandala otra vez"
+    // seguidos con el pin ya en pantalla.
+    expect(CUSTOMER_LOCATION_EVENT_LINE).toContain('no llegó');
+    expect(CUSTOMER_LOCATION_EVENT_LINE).toContain('reenvíe');
   });
 });

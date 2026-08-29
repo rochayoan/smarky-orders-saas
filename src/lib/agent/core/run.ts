@@ -14,7 +14,7 @@ import {
   normalizeForCompare,
   GUARD_RUNS_LIMIT,
 } from '@/lib/agent/guard/metrics';
-import { decideGuard } from '@/lib/agent/guard/policy';
+import { decideGuard, isHandoffRule } from '@/lib/agent/guard/policy';
 import { evaluateAgentEligibility, type AgentEligibilityConfig } from './eligibility';
 import { isPauseActive } from '@/lib/agent/control/pause-gate';
 import type {
@@ -129,7 +129,37 @@ export interface AgentTurnDeps {
    * entorno y sin tocar el cableado.
    */
   guard?: AgentGuardConfig;
+  /**
+   * Aviso interno cuando una conversación ESCALA A UNA PERSONA (Fase 6D.2F.7).
+   *
+   * Ausente = el handoff sigue ocurriendo exactamente igual —pausa larga y
+   * evento de control— pero sin avisar a nadie. Es el interruptor de apagado, y
+   * su ausencia NO es un error: el registro durable es la fuente de verdad, y
+   * el aviso solo sirve para que alguien llegue antes.
+   */
+  handoffAlert?: AgentHandoffAlertPort;
   now?: () => string;
+}
+
+/**
+ * Puerto del AVISO DE HANDOFF (Fase 6D.2F.7).
+ *
+ * Devuelve `void` y NUNCA lanza: quien lo implemente se traga sus propios
+ * errores. Un Telegram caído no puede impedir la pausa que protege al cliente,
+ * y por eso el core lo llama DESPUÉS de haber escrito la pausa, no antes.
+ *
+ * Lleva el teléfono a propósito, y es lo único que lo lleva en todo el Guard:
+ * un aviso que no dice a QUÉ conversación ir no sirve para nada. Va a un canal
+ * interno del negocio —el mismo que ya recibe los avisos de pedidos— y nunca a
+ * un log. El TEXTO del cliente no viaja: para saber qué pasó está la
+ * conversación, y copiar insultos a un grupo no ayuda a nadie.
+ */
+export interface AgentHandoffAlertPort {
+  notify(input: {
+    customerPhone: string;
+    rule: string;
+    expiresAt: string;
+  }): Promise<void>;
 }
 
 /**
@@ -479,9 +509,12 @@ async function evaluateConversationGuard(params: {
   runId: string;
   /** WAMID del ancla. Es la clave de idempotencia del evento de control. */
   anchorMessageId: string;
+  /** Solo para el aviso de handoff. No entra en ningún log ni en la metadata. */
+  customerPhone: string;
   now: () => string;
 }): Promise<GuardOutcome> {
-  const { history, deps, conversationId, runId, anchorMessageId, now } = params;
+  const { history, deps, conversationId, runId, anchorMessageId, customerPhone, now } =
+    params;
 
   const config = deps.guard;
   if (config === undefined || config.mode === 'off') return GUARD_INACTIVE;
@@ -516,6 +549,8 @@ async function evaluateConversationGuard(params: {
     turns_30m: metrics.turns30m,
     customer_repeat_run: metrics.customerRepeatRun,
     ai_repeat_run: metrics.aiRepeatRun,
+    menu_sends: metrics.menuSends,
+    abusive_messages: metrics.abusiveMessages,
     history_size: metrics.historySize,
     saturated: metrics.saturated,
   });
@@ -541,12 +576,22 @@ async function evaluateConversationGuard(params: {
   }
 
   // ── AUTO_PAUSE ────────────────────────────────────────────────────────────
-  const pauseMinutes = config.pauseMinutes;
+  //
+  // Una regla de HANDOFF pausa LARGO (6D.2F.7): al otro lado hay una persona a
+  // la que el agente no puede ayudar, y volver a hablarle a la media hora
+  // reabre el problema que se acaba de cerrar. Sin `handoffPauseMinutes`
+  // configurado se cae al plazo normal, que es el comportamiento anterior.
+  const handoff = isHandoffRule(decision.rule);
+  const pauseMinutes =
+    handoff && config.handoffPauseMinutes !== undefined
+      ? config.handoffPauseMinutes
+      : config.pauseMinutes;
   const expiresAt = new Date(Date.parse(nowIso) + pauseMinutes * 60_000).toISOString();
 
   log.warn('conversation_guard_auto_pause', {
     runId,
     rule: decision.rule,
+    handoff,
     enforced: enforcing,
     pause_minutes: pauseMinutes,
     expires_at: expiresAt,
@@ -554,6 +599,8 @@ async function evaluateConversationGuard(params: {
     turns_30m: metrics.turns30m,
     customer_repeat_run: metrics.customerRepeatRun,
     ai_repeat_run: metrics.aiRepeatRun,
+    menu_sends: metrics.menuSends,
+    abusive_messages: metrics.abusiveMessages,
   });
 
   if (!enforcing) {
@@ -592,10 +639,28 @@ async function evaluateConversationGuard(params: {
       providerMessageId: anchorMessageId,
       expiresAt,
       // Solo estructura. Nunca texto del cliente ni teléfono.
-      metadata: { trigger: 'conversation_guard' },
+      metadata: { trigger: 'conversation_guard', handoff },
     });
   } catch {
     log.error('conversation_guard_control_event_failed', { runId, rule: decision.rule });
+  }
+
+  // El aviso va AL FINAL y es best-effort: la pausa ya está escrita, así que el
+  // cliente está protegido aunque Telegram no conteste. Al revés —avisar y
+  // luego no poder pausar— dejaría al equipo mirando una conversación en la que
+  // el agente sigue hablando.
+  if (handoff && deps.handoffAlert !== undefined) {
+    try {
+      await deps.handoffAlert.notify({
+        customerPhone,
+        rule: decision.rule ?? 'guard.unknown',
+        expiresAt,
+      });
+    } catch {
+      // Un puerto bien implementado no lanza, pero no se confía en eso: este
+      // catch es lo que garantiza que un aviso no pueda tumbar un turno.
+      log.warn('conversation_guard_handoff_alert_failed', { runId, rule: decision.rule });
+    }
   }
 
   return { containment: false, autoPaused: true, lastAiNormalized: metrics.lastAiNormalized };
@@ -702,6 +767,7 @@ export async function runAgentTurn(
     conversationId: conversation.conversationId,
     runId,
     anchorMessageId: sourceMessageId,
+    customerPhone: message.customerPhone,
     now,
   });
 

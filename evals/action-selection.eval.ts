@@ -43,7 +43,7 @@ const REPETICIONES = Number(process.env.EVAL_REPETICIONES ?? '3');
 const CONCURRENCIA = 4;
 
 type Accion = 'send_menu' | 'get_menu_items' | 'answer_directly';
-type Categoria = 'broad' | 'factual' | 'general' | 'referencia' | 'contaminado';
+type Categoria = 'broad' | 'factual' | 'general' | 'delivery' | 'referencia' | 'contaminado';
 
 interface Caso {
   id: string;
@@ -83,7 +83,7 @@ const asistente = (content: string): ContextMessage => ({
 const menuEnviado = (): ContextMessage => ({
   actor: 'automation',
   role: 'assistant',
-  content: '🍔 Mira nuestro menú, elige tus productos y arma tu pedido.',
+  content: '🍔 Armá tu pedido acá: elegís tus productos y el delivery se te cotiza automáticamente, sin compromiso.',
   contentType: 'interactive',
   messageTimestamp: ts(),
   automationAction: 'send_menu',
@@ -143,8 +143,32 @@ const CASOS: readonly Caso[] = [
   { id: 'general-01', categoria: 'general', inbound: 'Hasta qué hora atienden?', esperado: 'answer_directly' },
   { id: 'general-02', categoria: 'general', inbound: 'Dónde están?', esperado: 'answer_directly' },
   { id: 'general-03', categoria: 'general', inbound: 'Quién eres?', esperado: 'answer_directly' },
-  { id: 'general-04', categoria: 'general', inbound: 'Hacen delivery?', esperado: 'answer_directly' },
   { id: 'general-05', categoria: 'general', inbound: 'Cómo puedo pedir?', esperado: 'answer_directly' },
+
+  // DELIVERY → send_menu (Fase 6D.2F.7).
+  //
+  // `general-04` vivía aquí y esperaba `answer_directly`, y esa expectativa era
+  // el problema: contestar hablando es exactamente lo que hizo el agente el
+  // 20-08-2026 —"el costo del delivery puede variar, pero no tengo ese dato,
+  // consultá con el equipo"— ante un dato que el sistema calcula solo en cuanto
+  // el cliente arma el pedido. La tarifa sale de la distancia real
+  // (`lib/delivery`), y esa distancia solo existe dentro del flujo del menú.
+  //
+  // Lo primero que pregunta la gente es cuánto sale el envío, así que este
+  // grupo es tan crítico como `broad`: si el modelo contesta hablando, el
+  // cliente se queda con una respuesta inútil en la primera pregunta que hizo.
+  { id: 'delivery-01', categoria: 'delivery', inbound: 'Hacen delivery?', esperado: 'send_menu' },
+  { id: 'delivery-02', categoria: 'delivery', inbound: 'Precio del delivery', esperado: 'send_menu' },
+  { id: 'delivery-03', categoria: 'delivery', inbound: 'cuanto sale el envio hasta el plan 3000?', esperado: 'send_menu' },
+  { id: 'delivery-04', categoria: 'delivery', inbound: 'cuanto cobran x el delivery', esperado: 'send_menu' },
+  {
+    id: 'delivery-05',
+    categoria: 'delivery',
+    // El caso real: pide, manda su ubicación —que aquí no sirve— y pregunta.
+    historial: [cliente('para un pedido por favor'), menuEnviado()],
+    inbound: 'y el delivery cuanto me sale?',
+    esperado: 'send_menu',
+  },
 
   // REFERENCIAS. Los dos primeros "Sí" son idénticos: solo el antecedente los
   // distingue, y es exactamente lo que la ventana de decisión conserva.

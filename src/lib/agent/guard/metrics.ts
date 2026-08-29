@@ -1,4 +1,5 @@
 import { isCustomerConversationalText, type ContextMessage } from '@/lib/agent/core/context';
+import { hasAbusiveLanguage } from './abuse';
 import type { AgentRunSummary } from '@/lib/agent/core/types';
 
 /**
@@ -26,6 +27,31 @@ export const GUARD_RUNS_WINDOW_MINUTES = 30;
  * SUBESTIMA, nunca sobreestima: el fallo va hacia NORMAL.
  */
 export const GUARD_RUNS_LIMIT = 64;
+
+/**
+ * Ventana de SESIÓN para las señales de handoff (Fase 6D.2F.7.1).
+ *
+ * ── El falso positivo que esto cierra ───────────────────────────────────────
+ *
+ * `history` llega con la ventana de CONTEXTO: 24 mensajes de las últimas 24
+ * HORAS (`CONTEXT_WINDOW_HOURS`). Eso está bien para que el modelo entienda de
+ * qué se habla, y está MAL para contar insistencia, porque mezcla días.
+ *
+ * El caso concreto, que en La Fija es de los más comunes: un cliente frecuente
+ * pidió ayer por la tarde —dos menús— y hoy vuelve a escribir. Manda "hola",
+ * "están abiertos?" y "quería pedir", se le manda el menú una vez, y de golpe
+ * `menuSends` vale 3 con los dos de ayer dentro. Sumado a tres turnos en media
+ * hora, el Guard lo trataba como a alguien que no entiende el botón y lo pasaba
+ * a una persona. Al mejor cliente.
+ *
+ * Lo mismo con la agresión: un "puta que tardan" de ayer más otro de hoy no son
+ * una andanada, son dos días distintos.
+ *
+ * Media hora, igual que `turns30m`, para que las dos mitades de la regla hablen
+ * exactamente del mismo rato. Alguien atascado con el botón insiste en minutos
+ * —el caso real del 20-08-2026 duró ocho— no a lo largo de un día.
+ */
+export const GUARD_SESSION_WINDOW_MINUTES = 30;
 
 /** Inicio de la ventana de runs, en ISO. */
 export function guardRunsWindowStart(nowIso: string): string {
@@ -109,6 +135,30 @@ export interface GuardMetrics {
   aiRepeatRun: number;
   /** Último texto nuestro, ya normalizado. Es contra lo que compara el anti-eco. */
   lastAiNormalized: string | null;
+  /**
+   * Cuántas veces se le MANDÓ EL MENÚ al cliente en los últimos 30 MINUTOS
+   * (Fases 6D.2F.7 y 6D.2F.7.1).
+   *
+   * Se cuenta sobre filas `actor='automation'` con la acción `send_menu`, que
+   * es la evidencia durable de que el botón salió de verdad — no de que el
+   * modelo dijera que lo mandaba. Es la señal de "ya se le indicó el botón N
+   * veces", y no depende de qué palabras acompañaran a cada envío.
+   *
+   * La ventana es de SESIÓN, no la de contexto: un cliente frecuente acumula
+   * menús a lo largo del día sin que eso signifique nada. Ver
+   * `GUARD_SESSION_WINDOW_MINUTES`.
+   */
+  menuSends: number;
+  /**
+   * Mensajes del cliente con agresión léxica en los últimos 30 MINUTOS (Fases
+   * 6D.2F.7 y 6D.2F.7.1).
+   *
+   * No es una medida de enfado: es cuántos mensajes contienen algún término de
+   * la lista cerrada de `abuse.ts`. Un cliente molesto que no insulta cuenta
+   * cero, y así debe seguir siendo. La ventana de sesión es la que impide que
+   * un exabrupto de ayer se sume a otro de hoy.
+   */
+  abusiveMessages: number;
   /** Cuántos mensajes se miraron. Diagnóstico. */
   historySize: number;
   /**
@@ -186,6 +236,55 @@ function leadingRun(texts: readonly string[]): number {
   return run;
 }
 
+/**
+ * ¿Este mensaje cae dentro de la ventana de sesión?
+ *
+ * Una fecha ilegible NO cuenta. Es la misma dirección que en `countTurns`:
+ * ante la duda se subestima, y subestimar aleja del auto-pause.
+ */
+function enSesion(message: ContextMessage, nowIso: string): boolean {
+  const at = Date.parse(message.messageTimestamp);
+  if (Number.isNaN(at)) return false;
+  return at >= windowStartMs(nowIso, GUARD_SESSION_WINDOW_MINUTES);
+}
+
+/**
+ * Cuántos envíos del menú hay en la ventana.
+ *
+ * Mira `automationAction` y no el texto de la fila: el cuerpo del CTA puede
+ * cambiar —de hecho cambió en 6D.2F.7— y un contador que dependiera de esas
+ * palabras se habría puesto a cero en silencio el día del cambio.
+ */
+function countMenuSends(history: readonly ContextMessage[], nowIso: string): number {
+  let total = 0;
+  for (const m of history) {
+    if (m.actor !== 'automation' || m.automationAction !== 'send_menu') continue;
+    // Los de AYER no cuentan: ver `GUARD_SESSION_WINDOW_MINUTES`.
+    if (!enSesion(m, nowIso)) continue;
+    total += 1;
+  }
+  return total;
+}
+
+/**
+ * Cuántos mensajes del cliente contienen agresión léxica.
+ *
+ * Solo se miran los que cuentan como palabras SUYAS —el mismo filtro que usa
+ * el modelo—, así que una reacción o el copy de Kapso no pueden acusar a nadie
+ * de insultar. Cuenta MENSAJES, no aciertos: cinco insultos en una sola línea
+ * siguen siendo un mensaje, porque lo que la regla quiere medir es insistencia.
+ */
+function countAbusiveMessages(history: readonly ContextMessage[], nowIso: string): number {
+  let total = 0;
+  for (const m of history) {
+    if (m.actor !== 'customer') continue;
+    if (!isCustomerConversationalText(m)) continue;
+    if (!enSesion(m, nowIso)) continue;
+    if (hasAbusiveLanguage(m.content)) total += 1;
+  }
+  return total;
+}
+
 export interface GuardMetricsInput {
   history: readonly ContextMessage[];
   runs: readonly AgentRunSummary[];
@@ -208,6 +307,8 @@ export function computeGuardMetrics(input: GuardMetricsInput): GuardMetrics {
     customerRepeatRun: leadingRun(customerTexts),
     aiRepeatRun: leadingRun(aiTexts),
     lastAiNormalized: aiTexts[0] ?? null,
+    menuSends: countMenuSends(history, nowIso),
+    abusiveMessages: countAbusiveMessages(history, nowIso),
     historySize: history.length,
     saturated: history.length >= input.historyLimit || runs.length >= input.runsLimit,
   };

@@ -13,6 +13,14 @@ import type { GuardMetrics } from './metrics';
  * de esas cosas es medible sin un juicio, y un juicio equivocado aquí silencia
  * a un cliente real.
  *
+ * `guard.abuse` (6D.2F.7) no rompe esa frase, y conviene ver por qué. No mide
+ * "cliente molesto": mide si el texto contiene términos de una lista cerrada
+ * que se puede leer entera y discutir palabra por palabra (`abuse.ts`). "Esto
+ * es un desastre, llevo media hora esperando" sigue sin disparar nada — es un
+ * cliente al que hay que atender, no callar. Lo estructural aquí es el texto
+ * exacto, igual que en `repeat_loop`; lo que se añade es una lista, no un
+ * criterio.
+ *
  * ── Por qué la tasa por minuto NO es una señal ──────────────────────────────
  *
  * Con buffering de 5 s y ~10 s de latencia por turno, un bucle bot↔bot NO es
@@ -65,7 +73,32 @@ export type GuardRule =
   /** El cliente se repite. */
   | 'guard.customer_repeat'
   /** NOSOTROS nos repetimos. Esta regla no es sobre el cliente. */
-  | 'guard.self_repeat';
+  | 'guard.self_repeat'
+  /** Agresión léxica sostenida. HANDOFF: la conversación pasa a una persona. */
+  | 'guard.abuse'
+  /** Se le mandó el botón tres veces y la cosa no avanza. HANDOFF. */
+  | 'guard.menu_insistence';
+
+/**
+ * ── HANDOFF vs. CONTENCIÓN DE BUCLE (Fase 6D.2F.7) ──────────────────────────
+ *
+ * Las cinco reglas originales protegen de un BUCLE: algo se disparó, se calla
+ * media hora y luego el agente vuelve solo, porque lo más probable es que al
+ * otro lado hubiera una máquina o un reenvío accidental.
+ *
+ * Las dos nuevas son otra cosa: hay una persona real que necesita algo que el
+ * agente no le puede dar. Volver a hablarle a la media hora no arregla nada
+ * —seguirá sin entender el botón, o seguirá enfadada— y el agente ya demostró
+ * en esa misma conversación que no es quien puede resolverlo. Por eso su pausa
+ * es LARGA (ver `handoffPauseMinutes`) y por eso avisan al equipo: lo que sigue
+ * es una persona, no un temporizador.
+ *
+ * La lista es explícita y no una propiedad derivada del nombre: que una regla
+ * escale a un humano es una decisión de producto, y tiene que poder leerse.
+ */
+export function isHandoffRule(rule: GuardRule | null): boolean {
+  return rule === 'guard.abuse' || rule === 'guard.menu_insistence';
+}
 
 export interface GuardThresholds {
   turnFlood30m: number;
@@ -74,6 +107,9 @@ export interface GuardThresholds {
   turnRate5m: number;
   customerRepeat: number;
   aiRepeat: number;
+  abuseMessages: number;
+  menuInsistence: number;
+  menuInsistenceTurns30m: number;
 }
 
 /**
@@ -93,6 +129,22 @@ export interface GuardThresholds {
  *   repeatLoop 5 + 4  Cinco idénticos CON actividad sostenida. La segunda mitad
  *                     es la que impide pausar a quien reenvió y se fue.
  *   aiRepeat 2        Sobre nosotros. Ver la nota de autolimitación abajo.
+ *
+ * Y los dos de HANDOFF (6D.2F.7), que no son de bucle sino de "aquí hace falta
+ * una persona":
+ *
+ *   abuseMessages 2      DOS mensajes del cliente con términos de la lista
+ *                        cerrada de `abuse.ts`. Uno solo no basta a propósito:
+ *                        en Bolivia varias de esas palabras se usan como
+ *                        énfasis y no contra nadie ("qué mierda de calor"). Dos
+ *                        ya no es una forma de hablar, es una andanada.
+ *   menuInsistence 3     TRES envíos del menú en la misma ventana de historial.
+ *   + turns30m 3         La conjunción es la que separa al cliente atascado del
+ *                        cliente contento: pedir el menú tres veces a lo largo
+ *                        del día —almuerzo, cena, y otra vez— es normalísimo y
+ *                        no debe pausar nada. Tres veces DENTRO de la misma
+ *                        sesión activa es alguien al que el botón no le está
+ *                        resolviendo el problema.
  */
 export const GUARD_THRESHOLDS: GuardThresholds = {
   turnFlood30m: 40,
@@ -101,6 +153,9 @@ export const GUARD_THRESHOLDS: GuardThresholds = {
   turnRate5m: 10,
   customerRepeat: 3,
   aiRepeat: 2,
+  abuseMessages: 2,
+  menuInsistence: 3,
+  menuInsistenceTurns30m: 3,
 };
 
 export interface GuardDecision {
@@ -125,6 +180,24 @@ export function decideGuard(
   metrics: GuardMetrics,
   thresholds: GuardThresholds = GUARD_THRESHOLDS,
 ): GuardDecision {
+  // ── HANDOFF (6D.2F.7) ─────────────────────────────────────────────────────
+  //
+  // Va PRIMERO, antes que las reglas de bucle, porque cuando las dos podrían
+  // aplicar el motivo importa: las de bucle pausan media hora y el agente
+  // vuelve solo, y aquí volver es justo lo que no debe pasar. La regla que
+  // gana es también la que se escribe en `pause_reason`, así que el orden
+  // decide qué lee después una persona en el dashboard.
+  if (metrics.abusiveMessages >= thresholds.abuseMessages) {
+    return { level: 'auto_pause', rule: 'guard.abuse' };
+  }
+
+  if (
+    metrics.menuSends >= thresholds.menuInsistence &&
+    metrics.turns30m >= thresholds.menuInsistenceTurns30m
+  ) {
+    return { level: 'auto_pause', rule: 'guard.menu_insistence' };
+  }
+
   // ── AUTO_PAUSE ────────────────────────────────────────────────────────────
   if (metrics.turns30m >= thresholds.turnFlood30m) {
     return { level: 'auto_pause', rule: 'guard.turn_flood' };

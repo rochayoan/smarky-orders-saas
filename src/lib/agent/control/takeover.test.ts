@@ -1587,9 +1587,12 @@ describe('takeover — prioridad sobre una pausa del Guard (6D.2F.6)', () => {
   });
 
   it('una pausa del Guard MÁS LARGA no se acorta: cambia el motivo, no el plazo', async () => {
-    // Escenario raro pero posible si alguien configura el Guard por encima del
-    // takeover, o si el mensaje humano llega fuera de orden. Nunca se recorta
-    // la protección: es la misma monotonía que guarda `renewPause`.
+    // Desde el handoff de 6D.2F.7 este NO es un escenario raro: es el caso
+    // NORMAL cada vez que una persona atiende una conversación que el Guard
+    // escaló. Ahí la pausa automática dura 12 h y el takeover humano trae 30
+    // min, así que sin esta monotonía —la misma que guarda `renewPause`—
+    // contestar a mano devolvería el agente a la conversación diez horas y
+    // media antes de tiempo. El motivo cambia; el plazo, jamás se recorta.
     await pausaDelGuard('2025-10-09T18:00:00.000Z');
 
     await route('whatsapp.message.sent', sentPayload(), store);

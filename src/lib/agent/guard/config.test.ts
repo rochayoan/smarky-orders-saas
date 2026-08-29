@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
+  DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES,
   DEFAULT_GUARD_PAUSE_MINUTES,
+  guardHandoffPauseMinutes,
   GUARD_PAUSE_REASON_PREFIX,
   guardPauseMinutes,
   parseGuardMode,
@@ -84,5 +86,27 @@ describe('GUARD_PAUSE_REASON_PREFIX', () => {
       expect(regla.startsWith(GUARD_PAUSE_REASON_PREFIX), regla).toBe(true);
       expect(formato.test(regla), regla).toBe(true);
     }
+  });
+});
+
+describe('guardHandoffPauseMinutes (Fase 6D.2F.7)', () => {
+  it('sin variable, doce horas', () => {
+    expect(guardHandoffPauseMinutes(undefined)).toBe(DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES);
+    expect(DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES).toBe(720);
+  });
+
+  it('un entero válido se respeta', () => {
+    expect(guardHandoffPauseMinutes('240')).toBe(240);
+  });
+
+  it('cualquier basura cae al default sin lanzar', () => {
+    expect(guardHandoffPauseMinutes('')).toBe(DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES);
+    expect(guardHandoffPauseMinutes('12h')).toBe(DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES);
+    expect(guardHandoffPauseMinutes('0')).toBe(DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES);
+    expect(guardHandoffPauseMinutes('99999')).toBe(DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES);
+  });
+
+  it('es MÁS larga que la pausa de bucle: son cosas distintas', () => {
+    expect(DEFAULT_GUARD_HANDOFF_PAUSE_MINUTES).toBeGreaterThan(DEFAULT_GUARD_PAUSE_MINUTES);
   });
 });
