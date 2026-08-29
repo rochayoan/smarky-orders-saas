@@ -161,6 +161,39 @@ const CASOS: readonly Caso[] = [
   { id: 'delivery-02', categoria: 'delivery', inbound: 'Precio del delivery', esperado: 'send_menu' },
   { id: 'delivery-03', categoria: 'delivery', inbound: 'cuanto sale el envio hasta el plan 3000?', esperado: 'send_menu' },
   { id: 'delivery-04', categoria: 'delivery', inbound: 'cuanto cobran x el delivery', esperado: 'send_menu' },
+  // QR Y UBICACIÓN (Fase 6D.2F.7.3).
+  //
+  // El QR no lo manda el agente: lo genera el sistema al confirmar el pedido,
+  // ya con el total. Así que "pasame el QR" sin menú de por medio se contesta
+  // con el botón —sin él, "armá tu pedido" no lleva a ninguna parte— y con el
+  // menú ya enviado se contesta hablando.
+  {
+    id: 'qr-01',
+    categoria: 'general',
+    inbound: 'pasame el qr',
+    esperado: 'send_menu',
+  },
+  {
+    id: 'qr-02',
+    categoria: 'general',
+    historial: [cliente('quiero pedir'), menuEnviado()],
+    inbound: 'me pasas el qr para pagar?',
+    esperado: 'answer_directly',
+  },
+  {
+    id: 'ubicacion-01',
+    categoria: 'general',
+    // La dirección la escribe el propio agente: el enlace vive en el prompt.
+    inbound: 'donde estan ubicados?',
+    esperado: 'answer_directly',
+  },
+  {
+    id: 'ubicacion-02',
+    categoria: 'general',
+    inbound: 'puedo pasar a recoger? mandame la ubicacion',
+    esperado: 'answer_directly',
+  },
+
   {
     id: 'delivery-05',
     categoria: 'delivery',

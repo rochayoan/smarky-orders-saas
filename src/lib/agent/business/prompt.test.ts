@@ -71,8 +71,13 @@ describe('prompt — hechos con respaldo', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
       /Del menú solo puedes decir que se lo mandaste si llamaste a send_menu/,
     );
-    // Lo que sigue sin poder afirmar, porque no tiene forma de hacerlo.
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No digas que enviaste un enlace, un QR ni una ubicación/);
+    // Lo que sigue sin poder afirmar, porque no tiene forma de hacerlo: el QR
+    // lo genera el sistema al confirmar el pedido, no el agente.
+    //
+    // La dirección salió de esta lista en 6D.2F.7.3 y no por relajar nada: el
+    // enlace de Maps va escrito DENTRO de su propio mensaje, así que decirlo no
+    // es afirmar un envío que no ocurrió. La regla anterior habría sido falsa.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No digas que enviaste un QR/);
   });
 
   it('la descripción es copy de vitrina, no una ficha técnica', () => {
@@ -103,7 +108,12 @@ describe('prompt — hechos con respaldo', () => {
     // caso de arriba). Se descuenta de forma LITERAL —las dos horas exactas— en
     // vez de relajar el patrón: así, cualquier OTRA cifra que aparezca sigue
     // poniendo este test en rojo, que es para lo que existe.
-    const sinHorario = LA_FIJA_SYSTEM_PROMPT.replaceAll('18:00', '').replaceAll('23:00', '');
+    const sinHorario = LA_FIJA_SYSTEM_PROMPT.replaceAll('18:00', '')
+      .replaceAll('23:00', '')
+      // El enlace de Maps lleva dígitos dentro del identificador. Se descuenta
+      // entero y literal, igual que las horas: no es un dato del negocio que
+      // pueda quedar desactualizado sin que nadie lo note, es una URL fija.
+      .replaceAll('https://maps.app.goo.gl/RswU1CdCKenA3B76A?g_st=ic', '');
 
     expect(sinHorario).not.toMatch(/\bBs\.?\s*\d/i);
     expect(sinHorario).not.toMatch(/\d+[.,]\d{2}/);
@@ -437,5 +447,45 @@ describe('prompt — provocaciones', () => {
     // que no se puede conversar: cualquier respuesta abierta invita a seguir.
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Ahí NO conversas: reencauzas/);
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Atendemos de/);
+  });
+});
+
+// ── QR y ubicación (Fase 6D.2F.7.3) ─────────────────────────────────────────
+
+describe('prompt — el QR no lo manda el agente', () => {
+  it('explica que el QR sale al confirmar el pedido, con el total', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/TÚ no mandas el QR/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/ya viene con el TOTAL/);
+  });
+
+  it('sin menú en la conversación, primero el botón', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/todavía no le mandaste el menú/);
+  });
+
+  it('prohíbe pasar datos de pago por su cuenta, y dice por qué', () => {
+    // Un pago sin pedido no se puede cruzar con nada: el comprobante cae a
+    // revisión manual sin monto conocido (ver lib/payment-proof/association).
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Nunca le pases un QR ni datos de una cuenta/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/esa plata queda en el aire/);
+  });
+});
+
+describe('prompt — la ubicación', () => {
+  it('lleva el enlace real de Maps, entero', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toContain(
+      'https://maps.app.goo.gl/RswU1CdCKenA3B76A?g_st=ic',
+    );
+  });
+
+  it('exige copiarlo tal cual y prohíbe inventar otro', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/se copia TAL CUAL/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no armes otro enlace de mapas/);
+  });
+
+  it('la vieja regla ya no le prohíbe dar la dirección', () => {
+    // Antes decía "no digas que enviaste un enlace, un QR ni una ubicación", y
+    // eso ahora sería falso para la dirección: el enlace va DENTRO de su texto.
+    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/No digas que enviaste un enlace/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No digas que enviaste un QR/);
   });
 });
