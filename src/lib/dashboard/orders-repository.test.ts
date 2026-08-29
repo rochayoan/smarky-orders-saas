@@ -23,6 +23,12 @@ function row(id: string, over: Partial<RawOrderRow> = {}): RawOrderRow {
     delivery_location_name: null,
     delivery_latitude: null,
     delivery_longitude: null,
+    // Obligatorios en `RawOrderRow` desde el delivery dinámico. El fixture los
+    // había perdido y el typecheck del build fallaba por eso, no por el test:
+    // `null` es la fila legacy, que es justo lo que estos casos representan.
+    delivery_pricing: null,
+    delivery_quote_status: null,
+    delivery_distance_meters: null,
     created_at: '2026-08-06T14:00:00.000Z',
     updated_at: '2026-08-06T14:00:00.000Z',
     confirmed_at: null,
