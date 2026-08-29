@@ -150,6 +150,22 @@ export interface GuardMetrics {
    */
   menuSends: number;
   /**
+   * Mensajes del cliente POSTERIORES al último menú enviado, dentro de la
+   * ventana de sesión (Fase 6D.2F.7.2).
+   *
+   * Es la mitad que faltaba de "no entiende el botón". Tres menús solos no
+   * dicen nada: pueden ser tres momentos en los que el cliente pidió ver la
+   * carta y la vio. Lo que distingue a alguien atascado es que DESPUÉS del
+   * último botón siga escribiendo por chat en vez de usarlo.
+   *
+   * Se cuentan dos y no uno a propósito. Un solo mensaje después del menú es lo
+   * más normal del mundo —"gracias", "ahí veo", "perdón, ya lo abro"—, y el
+   * flujo del 28-08-2026 terminó exactamente así: tres menús en dos minutos, un
+   * cliente que entendió y se disculpó. Con el umbral en uno, ese cliente se
+   * habría quedado sin agente.
+   */
+  customerMessagesAfterLastMenu: number;
+  /**
    * Mensajes del cliente con agresión léxica en los últimos 30 MINUTOS (Fases
    * 6D.2F.7 y 6D.2F.7.1).
    *
@@ -267,6 +283,38 @@ function countMenuSends(history: readonly ContextMessage[], nowIso: string): num
 }
 
 /**
+ * Cuántos mensajes del cliente hay DESPUÉS del último `send_menu`.
+ *
+ * Recorre desde el final y se detiene en el primer menú que encuentra: lo que
+ * queda por encima es lo que el cliente escribió teniendo ya el botón delante.
+ * Si no hay ningún menú en la ventana, no hay nada que contar — la regla que lo
+ * usa exige tres, así que devolver cero aquí no puede pausar a nadie.
+ *
+ * Solo cuenta lo que son palabras suyas de verdad (`isCustomerConversationalText`):
+ * un pin de GPS o una reacción no son insistir, y con el evento de ubicación ya
+ * proyectado, el agente sabe contestar a eso sin volver a mandar el menú.
+ */
+function countCustomerMessagesAfterLastMenu(
+  history: readonly ContextMessage[],
+  nowIso: string,
+): number {
+  let total = 0;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i];
+    if (m.actor === 'automation' && m.automationAction === 'send_menu' && enSesion(m, nowIso)) {
+      return total;
+    }
+    if (m.actor !== 'customer') continue;
+    if (!isCustomerConversationalText(m)) continue;
+    if (!enSesion(m, nowIso)) continue;
+    total += 1;
+  }
+  // Sin menú en la ventana: da igual cuántos mensajes haya, no hay insistencia
+  // que medir.
+  return 0;
+}
+
+/**
  * Cuántos mensajes del cliente contienen agresión léxica.
  *
  * Solo se miran los que cuentan como palabras SUYAS —el mismo filtro que usa
@@ -308,6 +356,7 @@ export function computeGuardMetrics(input: GuardMetricsInput): GuardMetrics {
     aiRepeatRun: leadingRun(aiTexts),
     lastAiNormalized: aiTexts[0] ?? null,
     menuSends: countMenuSends(history, nowIso),
+    customerMessagesAfterLastMenu: countCustomerMessagesAfterLastMenu(history, nowIso),
     abusiveMessages: countAbusiveMessages(history, nowIso),
     historySize: history.length,
     saturated: history.length >= input.historyLimit || runs.length >= input.runsLimit,

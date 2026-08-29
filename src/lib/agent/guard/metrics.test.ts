@@ -408,3 +408,70 @@ describe('las señales de handoff no cruzan días', () => {
     expect(metricas([roto, roto, roto]).menuSends).toBe(0);
   });
 });
+
+describe('computeGuardMetrics — customerMessagesAfterLastMenu (6D.2F.7.2)', () => {
+  function metricas(history: ContextMessage[]) {
+    return computeGuardMetrics({
+      history,
+      runs: [],
+      currentRunId: 'r',
+      nowIso: AHORA,
+      historyLimit: 24,
+      runsLimit: GUARD_RUNS_LIMIT,
+    });
+  }
+
+  it('cuenta solo lo escrito DESPUÉS del último botón', () => {
+    const m = metricas([
+      cliente('quiero dos burguesas', 10),
+      menuEnviado(9),
+      cliente('donde pido?', 8),
+      menuEnviado(7),
+      cliente('no entendi', 6),
+      cliente('me lo mandas por aca?', 5),
+    ]);
+    expect(m.menuSends).toBe(2);
+    expect(m.customerMessagesAfterLastMenu).toBe(2);
+  });
+
+  it('el flujo del 28-08-2026: un solo mensaje después del último botón', () => {
+    const m = metricas([
+      cliente('hola que pasa', 8),
+      menuEnviado(8),
+      cliente('eso es un boton o que', 7),
+      menuEnviado(7),
+      cliente('donde pido', 6),
+      menuEnviado(6),
+      cliente('ahh perdon, ya lo abro', 5),
+    ]);
+    expect(m.menuSends).toBe(3);
+    expect(m.customerMessagesAfterLastMenu).toBe(1);
+  });
+
+  it('sin ningún menú en la ventana no hay insistencia que medir', () => {
+    const m = metricas([cliente('hola', 3), cliente('estan abiertos', 2), cliente('queria pedir', 1)]);
+    expect(m.customerMessagesAfterLastMenu).toBe(0);
+  });
+
+  it('lo que escribió ANTES del menú no cuenta', () => {
+    const m = metricas([
+      cliente('hola', 9),
+      cliente('estan?', 8),
+      cliente('quiero pedir', 7),
+      menuEnviado(6),
+    ]);
+    expect(m.customerMessagesAfterLastMenu).toBe(0);
+  });
+
+  it('un pin de GPS después del menú no es insistir', () => {
+    const ubicacion: ContextMessage = {
+      actor: 'customer',
+      role: 'user',
+      content: null,
+      contentType: 'location',
+      messageTimestamp: hace(2),
+    };
+    const m = metricas([menuEnviado(4), ubicacion, ubicacion]);
+    expect(m.customerMessagesAfterLastMenu).toBe(0);
+  });
+});

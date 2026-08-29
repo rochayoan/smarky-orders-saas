@@ -21,8 +21,19 @@ import { LA_FIJA_MAX_OUTPUT_TOKENS, LA_FIJA_SYSTEM_PROMPT } from './prompt';
 describe('prompt — hechos con respaldo', () => {
   it('prohíbe inventar los datos duros del negocio', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
-      /No inventes productos, precios, promociones, horarios ni tiempos de entrega/,
+      /No inventes productos, precios, promociones ni tiempos de entrega/,
     );
+  });
+
+  it('el horario SÍ lo sabe, y es el único que puede decir (6D.2F.7.2)', () => {
+    // Es el único dato del negocio que vive en el prompt, y entró por una
+    // decisión explícita: se le pide que reencauce los desvíos con algo útil
+    // ("armá tu pedido en el botón, atendemos de 18:00 a 23:00"), y eso exige
+    // saber el horario. No abre la puerta a más datos duros: la regla que le
+    // sigue le prohíbe deducir cualquier otro.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/El horario es de 18:00 a 23:00/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Es el único horario que conoces/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no inventes otros/);
   });
 
   it('manda consultar la herramienta en vez de contestar de memoria (6D.2F.5B)', () => {
@@ -83,15 +94,22 @@ describe('prompt — hechos con respaldo', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/lo que no menciona no es lo que no lleva/);
   });
 
-  it('NO contiene datos del negocio: ni precios, ni catálogo, ni horarios', () => {
+  it('NO contiene datos del negocio: ni precios ni catálogo', () => {
     // Guarda contra la tentación de "ayudar" pegando el menú aquí. Un dato
     // dentro del prompt parecería grounded sin serlo, y quedaría congelado en
     // el commit mientras el negocio cambia.
-    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/\bBs\.?\s*\d/i);
-    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/\d+[.,]\d{2}/);
-    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/\d+\s*(bs|bolivianos)\b/i);
-    // Ninguna cifra suelta: en el texto los números van en palabras.
-    expect(LA_FIJA_SYSTEM_PROMPT).not.toMatch(/\d/);
+    //
+    // El horario es la ÚNICA excepción y entró por decisión explícita (ver el
+    // caso de arriba). Se descuenta de forma LITERAL —las dos horas exactas— en
+    // vez de relajar el patrón: así, cualquier OTRA cifra que aparezca sigue
+    // poniendo este test en rojo, que es para lo que existe.
+    const sinHorario = LA_FIJA_SYSTEM_PROMPT.replaceAll('18:00', '').replaceAll('23:00', '');
+
+    expect(sinHorario).not.toMatch(/\bBs\.?\s*\d/i);
+    expect(sinHorario).not.toMatch(/\d+[.,]\d{2}/);
+    expect(sinHorario).not.toMatch(/\d+\s*(bs|bolivianos)\b/i);
+    // Ninguna otra cifra suelta: en el texto los números van en palabras.
+    expect(sinHorario).not.toMatch(/\d/);
   });
 });
 
@@ -391,8 +409,15 @@ describe('prompt — el delivery se cotiza en el menú, no en el chat', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Jamás contestes que no la recibiste/);
   });
 
-  it('a la tercera no insiste: ofrece una persona', () => {
-    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/A la tercera, no insistas más/);
+  it('el botón se REENVÍA en vez de explicarse con más palabras', () => {
+    // El 28-08-2026 el cliente preguntó "eso es un botón o qué" y recibió una
+    // explicación SIN botón: el botón quedó arriba y se perdió.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/pregunte CÓMO o DÓNDE se pide/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Reenviarlo NO es pesado/);
+  });
+
+  it('si con el botón delante sigue sin poder, ofrece una persona', () => {
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/puede ayudarle a cerrar el pedido/);
   });
 });
 
@@ -405,5 +430,12 @@ describe('prompt — provocaciones', () => {
 
   it('no se va de tema aunque le insistan', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/No sigas el juego de temas que no son La Fija/);
+  });
+
+  it('ante un tema ajeno reencauza en UNA frase, sin opinar', () => {
+    // El comentario del 28-08-2026 sobre un país es justo el material con el
+    // que no se puede conversar: cualquier respuesta abierta invita a seguir.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Ahí NO conversas: reencauzas/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Atendemos de/);
   });
 });

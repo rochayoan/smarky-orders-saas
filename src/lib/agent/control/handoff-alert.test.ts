@@ -15,10 +15,13 @@ describe('buildHandoffAlertMessage', () => {
   });
 
   it('traduce el motivo a algo que una persona pueda leer', () => {
-    expect(buildHandoffAlertMessage(BASE)).toContain('no entiende cómo usar el botón');
-    expect(buildHandoffAlertMessage({ ...BASE, rule: 'guard.abuse' })).toContain(
-      'Mensajes agresivos',
-    );
+    const insistencia = buildHandoffAlertMessage(BASE);
+    expect(insistencia).toContain('Cliente no sabe armar su pedido');
+    expect(insistencia).toContain('sigue escribiendo por chat');
+
+    const agresion = buildHandoffAlertMessage({ ...BASE, rule: 'guard.abuse' });
+    expect(agresion).toContain('agresión');
+    expect(agresion).toContain('Mensajes agresivos');
   });
 
   it('un motivo desconocido se muestra tal cual, sin inventar explicación', () => {

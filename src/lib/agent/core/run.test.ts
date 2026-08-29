@@ -4209,7 +4209,14 @@ function fakeHandoffAlert(over: { falla?: boolean } = {}) {
   };
 }
 
-/** Tres envíos del menú y actividad reciente: el cliente que no entiende. */
+/**
+ * Tres botones y, después del último, el cliente sigue escribiendo por chat.
+ *
+ * Las dos mitades hacen falta desde 6D.2F.7.2: tres menús solos son una
+ * conversación normal —el botón se reenvía a propósito cuando preguntan dónde
+ * se pide—, y lo que dice "no le sirve" es que después de tenerlo delante siga
+ * dictando el pedido por aquí.
+ */
 function historialDeMenuInsistente(): ContextMessage[] {
   const menu = (min: number): ContextMessage => ({
     actor: 'automation',
@@ -4226,6 +4233,9 @@ function historialDeMenuInsistente(): ContextMessage[] {
     menu(6),
     mensajeHistorial('customer', 'ya te pasé la ubicación', 4),
     menu(3),
+    // Con el botón delante, sigue por chat. Esta es la mitad que decide.
+    mensajeHistorial('customer', 'me la mandás o no', 2),
+    mensajeHistorial('customer', 'contestá pues', 1),
   ];
 }
 

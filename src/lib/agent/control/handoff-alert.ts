@@ -32,8 +32,14 @@ import { whatsappChatLink } from '@/lib/notifications/telegram-format';
 /** Cómo se le cuenta cada regla a una persona. Lista cerrada. */
 const RAZONES: Record<string, string> = {
   'guard.menu_insistence':
-    'Se le mandó el menú tres veces y el pedido no avanza: probablemente no entiende cómo usar el botón.',
+    'El cliente no sabe armar su pedido: se le mandó el botón tres veces y sigue escribiendo por chat.',
   'guard.abuse': 'Mensajes agresivos. El agente dejó de responder para no discutir.',
+};
+
+/** Encabezado por regla. Lo primero que se lee en el grupo. */
+const TITULOS: Record<string, string> = {
+  'guard.menu_insistence': '🙋 Cliente no sabe armar su pedido',
+  'guard.abuse': '🚫 Conversación cortada por agresión',
 };
 
 export interface HandoffAlertInput {
@@ -71,7 +77,7 @@ export function buildHandoffAlertMessage(input: HandoffAlertInput): string {
   const razon = RAZONES[input.rule] ?? input.rule;
 
   const lineas = [
-    '🙋 Conversación para atender a mano',
+    TITULOS[input.rule] ?? '🙋 Conversación para atender a mano',
     '',
     razon,
     '',

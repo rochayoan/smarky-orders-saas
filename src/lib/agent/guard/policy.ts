@@ -109,7 +109,7 @@ export interface GuardThresholds {
   aiRepeat: number;
   abuseMessages: number;
   menuInsistence: number;
-  menuInsistenceTurns30m: number;
+  menuInsistenceFollowUps: number;
 }
 
 /**
@@ -138,13 +138,21 @@ export interface GuardThresholds {
  *                        en Bolivia varias de esas palabras se usan como
  *                        énfasis y no contra nadie ("qué mierda de calor"). Dos
  *                        ya no es una forma de hablar, es una andanada.
- *   menuInsistence 3     TRES envíos del menú en la misma ventana de historial.
- *   + turns30m 3         La conjunción es la que separa al cliente atascado del
- *                        cliente contento: pedir el menú tres veces a lo largo
- *                        del día —almuerzo, cena, y otra vez— es normalísimo y
- *                        no debe pausar nada. Tres veces DENTRO de la misma
- *                        sesión activa es alguien al que el botón no le está
- *                        resolviendo el problema.
+ *   menuInsistence 3     TRES envíos del menú en la misma media hora.
+ *   + followUps 2        Y que el cliente siga escribiendo DESPUÉS del último.
+ *
+ *                        La segunda mitad es la que separa al atascado del que
+ *                        entendió. Tres menús solos no prueban nada: el botón se
+ *                        reenvía a propósito cada vez que alguien pregunta cómo
+ *                        o dónde pedir, así que tres en dos minutos es una
+ *                        conversación normal. Lo que dice "no le sirve el botón"
+ *                        es que después de tenerlo delante siga escribiendo por
+ *                        chat.
+ *
+ *                        Dos y no uno: un mensaje después del menú es lo más
+ *                        común que hay —"gracias", "ahí veo", "perdón, ya lo
+ *                        abro"—. Con el umbral en uno, el flujo del 28-08-2026
+ *                        habría escalado a un cliente que acababa de entender.
  */
 export const GUARD_THRESHOLDS: GuardThresholds = {
   turnFlood30m: 40,
@@ -155,7 +163,7 @@ export const GUARD_THRESHOLDS: GuardThresholds = {
   aiRepeat: 2,
   abuseMessages: 2,
   menuInsistence: 3,
-  menuInsistenceTurns30m: 3,
+  menuInsistenceFollowUps: 2,
 };
 
 export interface GuardDecision {
@@ -193,7 +201,7 @@ export function decideGuard(
 
   if (
     metrics.menuSends >= thresholds.menuInsistence &&
-    metrics.turns30m >= thresholds.menuInsistenceTurns30m
+    metrics.customerMessagesAfterLastMenu >= thresholds.menuInsistenceFollowUps
   ) {
     return { level: 'auto_pause', rule: 'guard.menu_insistence' };
   }

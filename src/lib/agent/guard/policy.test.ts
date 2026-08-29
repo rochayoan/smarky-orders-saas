@@ -10,6 +10,7 @@ const CALMA: GuardMetrics = {
   aiRepeatRun: 0,
   lastAiNormalized: null,
   menuSends: 0,
+  customerMessagesAfterLastMenu: 0,
   abusiveMessages: 0,
   historySize: 4,
   saturated: false,
@@ -242,25 +243,36 @@ describe('decideGuard — guard.abuse', () => {
 });
 
 describe('decideGuard — guard.menu_insistence', () => {
-  it('tres menús en una sesión activa escalan a una persona', () => {
-    expect(decideGuard(con({ menuSends: 3, turns30m: 3 }))).toEqual({
+  it('tres menús y el cliente sigue escribiendo: escala a una persona', () => {
+    expect(decideGuard(con({ menuSends: 3, customerMessagesAfterLastMenu: 2 }))).toEqual({
       level: 'auto_pause',
       rule: 'guard.menu_insistence',
     });
   });
 
-  it('dos menús no bastan', () => {
-    expect(decideGuard(con({ menuSends: 2, turns30m: 9 })).level).toBe('normal');
+  it('dos menús no bastan, por mucho que escriba', () => {
+    expect(decideGuard(con({ menuSends: 2, customerMessagesAfterLastMenu: 6 })).level).toBe(
+      'normal',
+    );
   });
 
-  it('tres menús REPARTIDOS EN EL DÍA no pausan a nadie', () => {
-    // El caso que la conjunción existe para proteger: alguien que pidió al
-    // mediodía, otra vez a la tarde y otra a la noche. Tres envíos, cero prisa.
-    expect(decideGuard(con({ menuSends: 3, turns30m: 1 })).level).toBe('normal');
+  it('EL FLUJO DEL 28-08-2026: tres botones y el cliente entendió', () => {
+    // Tres menús en dos minutos —el botón se reenvía a propósito cuando
+    // preguntan dónde se pide— y después UN mensaje: una disculpa. Ese cliente
+    // no puede quedarse sin agente.
+    expect(decideGuard(con({ menuSends: 3, customerMessagesAfterLastMenu: 1 })).level).toBe(
+      'normal',
+    );
+  });
+
+  it('tres menús y ni un mensaje después: está usando el botón', () => {
+    expect(decideGuard(con({ menuSends: 3, customerMessagesAfterLastMenu: 0 })).level).toBe(
+      'normal',
+    );
   });
 
   it('cede ante la agresión: el motivo más grave manda', () => {
-    const m = con({ menuSends: 5, turns30m: 6, abusiveMessages: 2 });
+    const m = con({ menuSends: 5, customerMessagesAfterLastMenu: 4, abusiveMessages: 2 });
     expect(decideGuard(m).rule).toBe('guard.abuse');
   });
 });
