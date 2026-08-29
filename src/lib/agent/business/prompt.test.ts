@@ -108,12 +108,21 @@ describe('prompt — hechos con respaldo', () => {
     // caso de arriba). Se descuenta de forma LITERAL —las dos horas exactas— en
     // vez de relajar el patrón: así, cualquier OTRA cifra que aparezca sigue
     // poniendo este test en rojo, que es para lo que existe.
-    const sinHorario = LA_FIJA_SYSTEM_PROMPT.replaceAll('18:00', '')
-      .replaceAll('23:00', '')
-      // El enlace de Maps lleva dígitos dentro del identificador. Se descuenta
-      // entero y literal, igual que las horas: no es un dato del negocio que
-      // pueda quedar desactualizado sin que nadie lo note, es una URL fija.
-      .replaceAll('https://maps.app.goo.gl/RswU1CdCKenA3B76A?g_st=ic', '');
+    // Los ÚNICOS datos del negocio que el prompt tiene permitido llevar, cada
+    // uno por una decisión explícita: el horario, el enlace de Maps y la
+    // referencia de la dirección. Se descuentan LITERALES —no se relaja el
+    // patrón— para que cualquier OTRA cifra siga poniendo el test en rojo, que
+    // es exactamente para lo que existe.
+    const PERMITIDOS = [
+      '18:00',
+      '23:00',
+      'https://maps.app.goo.gl/RswU1CdCKenA3B76A?g_st=ic',
+      '5to anillo',
+    ];
+    const sinHorario = PERMITIDOS.reduce(
+      (texto, literal) => texto.replaceAll(literal, ''),
+      LA_FIJA_SYSTEM_PROMPT,
+    );
 
     expect(sinHorario).not.toMatch(/\bBs\.?\s*\d/i);
     expect(sinHorario).not.toMatch(/\d+[.,]\d{2}/);
@@ -480,6 +489,16 @@ describe('prompt — la ubicación', () => {
   it('exige copiarlo tal cual y prohíbe inventar otro', () => {
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/se copia TAL CUAL/);
     expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/no armes otro enlace de mapas/);
+  });
+
+  it('lleva la referencia del local, y prohíbe ampliarla', () => {
+    // Una dirección a medias manda a alguien a dar vueltas, y una inventada lo
+    // manda a otro lado. El agente solo sabe esta línea.
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/5to anillo/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(/Santos Dumont, al lado del cajero del Banco Unión/);
+    expect(LA_FIJA_SYSTEM_PROMPT).toMatch(
+      /no\s+agregues calles, números ni puntos de referencia que no estén escritos/,
+    );
   });
 
   it('la vieja regla ya no le prohíbe dar la dirección', () => {
