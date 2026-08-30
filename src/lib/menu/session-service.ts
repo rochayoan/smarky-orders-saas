@@ -53,9 +53,20 @@ function defaultDeps(): MenuSessionServiceDeps {
   const secret = env.MENU_SESSION_SECRET;
   if (!secret) throw new Error('MENU_SESSION_SECRET not configured');
 
+  // FAIL-CLOSED (Fase 1). Antes había aquí un fallback al deployment de La
+  // Fija. En una plataforma con más de un negocio ese default es peligroso:
+  // una instalación sin `APP_BASE_URL` habría mandado a SUS clientes al menú de
+  // OTRO restaurante, y el enlace habría parecido correcto. Preferimos no
+  // enviar el enlace a enviarlo mal.
+  //
+  // Mismo criterio que `MENU_SESSION_SECRET` arriba y que `getDeliveryConfig()`:
+  // solo el NOMBRE de la variable aparece en el error, nunca su valor.
+  const appBaseUrl = env.APP_BASE_URL;
+  if (!appBaseUrl) throw new Error('APP_BASE_URL not configured');
+
   const repo = createMenuSessionRepository(getSupabaseAdmin());
   return {
-    appBaseUrl: env.APP_BASE_URL ?? 'https://la-fija-orders.vercel.app',
+    appBaseUrl,
     secret,
     envPhoneNumberId: env.KAPSO_PHONE_NUMBER_ID ?? null,
     findValidByPhone: (phone) => repo.findValidByPhone(phone),

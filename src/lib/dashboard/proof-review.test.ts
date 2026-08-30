@@ -14,7 +14,15 @@ import { PAYMENT_PROOF_MATCH_METHODS } from '@/types/database';
  * por accidente.
  */
 
-const src = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+// Los saltos se normalizan a LF al LEER, que es donde entra la dependencia de
+// plataforma: en un checkout Windows (`core.autocrlf=true`) el archivo llega con
+// CRLF, y cualquier recorte estructural que busque `'\n}\n'` no encontraría nada
+// —`indexOf` devuelve -1— dejando un bloque que se extiende hasta el final del
+// archivo. Normalizar aquí, en el borde, hace que los recortes de abajo
+// delimiten lo mismo en Windows y en CI. No cambia QUÉ se audita: solo quita los
+// `\r`.
+const src = (rel: string) =>
+  readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 
 describe('5D.9J — qué adjudica un pedido', () => {
   it('los seis métodos que atan el comprobante a un pedido', () => {

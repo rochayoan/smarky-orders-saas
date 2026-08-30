@@ -1,10 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createMenuSessionWithUrl, type MenuSessionServiceDeps } from './session-service';
 import { generateMenuSessionToken, hashMenuSessionToken } from './session-token';
 import type { MenuSession } from '@/types';
 
 const SECRET = 'test-secret-menu-session';
-const APP = 'https://la-fija-orders.vercel.app';
+// Host de PRUEBA, deliberadamente neutro: la base real llega siempre inyectada
+// (o por `APP_BASE_URL`), y este módulo ya no tiene ningún dominio por defecto.
+const APP = 'https://app.example.test';
 
 function session(over: Partial<MenuSession> = {}): MenuSession {
   const sourceId = over.source_message_id ?? 'wamid.OLD';
@@ -156,5 +160,51 @@ describe('createMenuSessionWithUrl — creación (sin sesión vigente)', () => {
         d,
       ),
     ).rejects.toThrow(/no phone_number_id available/);
+  });
+});
+
+/**
+ * Fase 1 — `APP_BASE_URL` es FAIL-CLOSED.
+ *
+ * Antes, `defaultDeps()` caía a `https://la-fija-orders.vercel.app` cuando la
+ * variable faltaba. En una plataforma con más de un negocio ese default manda a
+ * los clientes de UNA instalación al menú de OTRA, con un enlace que además
+ * parece correcto. Ahora falta la variable ⇒ no se construye ninguna URL.
+ *
+ * Se prueban las dos mitades del contrato: que LANZA (comportamiento) y que el
+ * dominio de La Fija ya no está escrito en el módulo (regresión).
+ */
+describe('createMenuSessionWithUrl — APP_BASE_URL fail-closed (Fase 1)', () => {
+  it('sin APP_BASE_URL → lanza nombrando la variable, y no construye ninguna URL', async () => {
+    vi.resetModules();
+    // Lo mínimo para pasar de `getServerEnv()` y del guard del secreto, que van
+    // ANTES: así lo que se prueba es este guard y no otro.
+    vi.stubEnv('SUPABASE_URL', 'https://example.supabase.co');
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service-role-key-for-test');
+    vi.stubEnv('MENU_SESSION_SECRET', SECRET);
+    // Cadena vacía = ausente para `env.ts` (la preprocesa a undefined). Se fija
+    // explícitamente para no depender del entorno de la máquina que ejecuta.
+    vi.stubEnv('APP_BASE_URL', '');
+
+    const fresh = await import('./session-service');
+
+    await expect(
+      fresh.createMenuSessionWithUrl({
+        source_message_id: 'wamid.NOBASE',
+        customer_phone: '59170000000',
+        phone_number_id_from_event: 'pnid-evento',
+      }),
+    ).rejects.toThrow('APP_BASE_URL not configured');
+
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it('el módulo no conserva ningún fallback al deployment de La Fija', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('./session-service.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(source).not.toContain('la-fija-orders.vercel.app');
   });
 });
