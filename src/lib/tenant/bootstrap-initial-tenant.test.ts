@@ -63,11 +63,19 @@ describe('2A.2A — el script existe y está donde debe', () => {
    * El bootstrap son DATOS de un restaurante concreto, no esquema. En
    * `migrations/` haría nacer «La Fija» en todo entorno nuevo, y el segundo
    * restaurante pediría otra migración.
+   *
+   * Lo que se fija es que el bootstrap viva FUERA de `migrations/` y que no
+   * consuma un número de migración — ni con su nombre actual ni renombrado con
+   * prefijo (`0029_initial_tenant.sql`). NO se fija que ningún número concreto
+   * esté libre: `0029` es la migración de `tenant_id` de la fase 2B.1 y debe
+   * existir.
    */
   it('NO está en supabase/migrations/: no consume número de migración', () => {
     const migraciones = readdirSync(join(RAIZ, 'migrations'));
+    expect(existsSync(join(DIRECTORIO, ARCHIVO))).toBe(true);
     expect(migraciones).not.toContain(ARCHIVO);
-    expect(migraciones.some((f) => f.startsWith('0029'))).toBe(false);
+    expect(migraciones.filter((f) => f.includes('initial-tenant'))).toEqual([]);
+    expect(migraciones.filter((f) => f.includes('initial_tenant'))).toEqual([]);
     expect(existsSync(join(RAIZ, 'migrations', ARCHIVO))).toBe(false);
   });
 
