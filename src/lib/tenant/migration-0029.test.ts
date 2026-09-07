@@ -125,11 +125,10 @@ describe('0029 — el archivo y su forma', () => {
     expect(archivos).toEqual([ARCHIVO]);
   });
 
-  it('vive en supabase/migrations/ y es la última', () => {
+  it('vive en supabase/migrations/ y existe exactamente un 0029', () => {
     const migraciones = readdirSync(RAIZ_MIGRACIONES).filter((f) => f.endsWith('.sql')).sort();
     expect(migraciones).toContain(ARCHIVO);
-    expect(migraciones[migraciones.length - 1]).toBe(ARCHIVO);
-    expect(migraciones.some((f) => f.startsWith('0030'))).toBe(false);
+    expect(migraciones.filter((f) => f.startsWith('0029'))).toEqual([ARCHIVO]);
   });
 
   it('es UNA sola transacción explícita: begin; ... commit;', () => {
