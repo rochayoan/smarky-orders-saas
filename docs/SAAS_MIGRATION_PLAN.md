@@ -29,12 +29,12 @@ eje `tenant`; **no reemplaza el motor**.
 
 ```text
 FASE 0   ✅ Audit
-FASE 1      Baseline SaaS
-FASE 2      Tenant Core
-FASE 3      DB Isolation & Integrity
-FASE 4      Tenantize Existing Engines
+FASE 1   ✅ Baseline SaaS
+FASE 2   🟡 Tenant Core                 (esquema ✅ · datos iniciales 🟡 2C.0)
+FASE 3   🟡 DB Isolation & Integrity    (columnas y FKs inertes ✅ · NOT NULL, UNIQUE y RLS ⏳)
+FASE 4   🟡 Tenantize Existing Engines  (resolver ✅ sin cablear · provenance ✅ esquema)
 FASE 5      Dynamic Tenant Configuration
-FASE 6      Kapso Platform / Setup Link
+FASE 6      WhatsApp Providers: Kapso + Meta Cloud API directa
 FASE 7      Auth / Dashboard / Metrics
 FASE 8      Self-Service Onboarding
 FASE 9      Tenant A/B QA
@@ -42,15 +42,18 @@ FASE 10     La Fija Cutover
 FASE 11     Hardening
 ```
 
+El detalle de qué está hecho, y con qué migración o commit, está en
+[Estado actual](#estado-actual--registro-de-subfases).
+
 | Fase | Alcance |
 |---|---|
 | **0 · Audit** ✅ | Auditoría técnica read-only. Mapa de dependencias single-tenant, invariantes a preservar, riesgos y modelo objetivo |
-| **1 · Baseline SaaS** | Identidad técnica del repositorio, documentación real, y eliminación de defaults que apunten al deployment de La Fija. **Cero cambios de dominio** |
+| **1 · Baseline SaaS** ✅ | Identidad técnica del repositorio, documentación real, y eliminación de defaults que apunten al deployment de La Fija. **Cero cambios de dominio**. Residuos conocidos y asignados a la Fase 5: `PAYMENT_QR_URL` y el branding del menú |
 | **2 · Tenant Core** | `tenants`, `profiles`, `memberships`, `locations`, `whatsapp_connections`. El eje existe, pero todavía no manda |
 | **3 · DB Isolation & Integrity** | `tenant_id` en las tablas de dominio, claves únicas compuestas, FKs compuestas, y RLS. La base deja de depender de que el código acierte |
 | **4 · Tenantize Existing Engines** | Scope explícito en cada query y RPC: pagos, pedidos, notificaciones, sesiones, storage, agente. Incluye el lock de routing y todo lo que hoy se apoya solo en el teléfono |
 | **5 · Dynamic Tenant Configuration** | Menú, categorías, tarifas de delivery, métodos de pago, QR, horarios, identidad del agente y branding pasan de código a datos por tenant |
-| **6 · Kapso Platform / Setup Link** | Onboarding de WhatsApp por tenant y resolución del tenant desde el `phone_number_id` del evento |
+| **6 · WhatsApp Providers** | Arquitectura multiproveedor: cada conexión de WhatsApp usa **Kapso** o **Meta Cloud API directa**, con credenciales por conexión. Onboarding por tenant (Kapso Setup Link / Meta Embedded Signup). Ver [Proveedores de WhatsApp](#proveedores-de-whatsapp--kapso--meta-cloud-api-directa) |
 | **7 · Auth / Dashboard / Metrics** | Supabase Auth, roles `owner` / `staff`, plano `platform_admin` separado, y métricas por tenant |
 | **8 · Self-Service Onboarding** | Alta autónoma de un restaurante de principio a fin |
 | **9 · Tenant A/B QA** | Verificación adversarial con dos tenants simultáneos (ver más abajo) |
@@ -61,6 +64,51 @@ El orden **no es negociable** entre 2 → 3 → 4. Cambiar una clave única a
 compuesta (`tenant_id`, …) mientras haya queries sin scope convierte un error
 ruidoso de clave duplicada en una **escritura silenciosa sobre el tenant
 equivocado**.
+
+---
+
+## ESTADO ACTUAL — registro de subfases
+
+Las fases 2, 3 y 4 se están ejecutando como **un solo bloque con subfases
+numeradas `2X`**. Es la numeración que usan las migraciones, los tests y los
+commits. Este registro es la fuente de verdad de lo que está hecho.
+
+| Subfase | Qué | Artefacto | Fase oficial | Estado |
+|---|---|---|---|---|
+| 2A | Tenant core: `tenants`, `profiles`, `memberships`, `locations`, `whatsapp_connections` | `0027_tenant_core` | 2 | ✅ |
+| 2A.1 | Hardening: `search_path`, privilegios, índice | `0028_supabase_hardening` | 2 | ✅ |
+| 2A.2A | Bootstrap del tenant `la-fija` | `bootstrap/initial-tenant.sql` | 2 | ✅ |
+| 2B.1 | `tenant_id` en 13 tablas de dominio (nullable salvo `menu_items`), FKs compuestas **inertes** (MATCH SIMPLE con NULL) | `0029_domain_tenant_id` | 3 (parcial) | ✅ |
+| 2C.1 | Resolver canónico `phone_number_id → whatsapp_connections → TenantContext`, fail-closed | `src/lib/tenant/` | 4 (parcial) | ✅ sin cablear |
+| 2C.P1 | Provenance durable del canal: `whatsapp_connection_id` + `channel_phone_number_id` en 5 raíces | `0030_channel_provenance` | 4 (parcial) | ✅ esquema, sin backfill |
+| **2C.0** | **Bootstrap de la sede y la conexión de WhatsApp de La Fija** | `bootstrap/initial-location-connection.sql` | 2 | 🟡 en repo; **sin aplicar** |
+| 2C.P2 | Cablear el resolver al webhook; que las rutas de escritura y las RPC rellenen `tenant_id` y el canal; envío por el número de la conexión, sin fallback a `KAPSO_PHONE_NUMBER_ID` | código + RPC | 4 | ⏳ |
+| 2B.2 | `NOT NULL` en `tenant_id` (y canal donde aplique, tabla por tabla) | migración | 3 | ⏳ |
+| 2E | UNIQUE naturales por tenant (`code`, `order_number`, `customer_phone`…), contador de pedidos por tenant | migración + RPC | 3 | ⏳ |
+| — | RLS con políticas | migración | 3 / 7 | ⏳ |
+
+**Por qué el bloque no sigue el corte 2 → 3 → 4 al pie de la letra.** La regla
+que protege el orden es la de la clave única: ninguna UNIQUE compuesta antes de
+que todas las queries lleven scope. Esa regla se respeta, porque 2E va después
+de 2C.P2. Lo que se adelantó es solo lo que es **inerte**: columnas nullable sin
+default, FKs compuestas que no se aplican mientras haya NULL, y un resolver que
+ningún camino del runtime llama. Nada de eso puede producir una escritura sobre
+el tenant equivocado.
+
+**Hoy el runtime sigue siendo single-tenant.** Ningún archivo fuera de
+`src/lib/tenant/` importa el resolver. `KAPSO_PHONE_NUMBER_ID` sigue decidiendo
+por qué número se envía. Las columnas `tenant_id` nuevas nacen NULL en cada
+escritura, salvo en `menu_items`.
+
+### Siguiente paso: 2C.0 → 2C.P2
+
+1. **Aplicar 2C.0** manualmente (ver [SETUP](./SETUP.md#bootstraps-de-datos)).
+   Debe aplicarse **antes de cualquier migración 0031**: sus guardas exigen
+   exactamente 30 migraciones con la última `0030`.
+2. Postflight de solo lectura: el resolver devuelve el tenant `la-fija` para el
+   `phone_number_id` real y `unknown_channel` para cualquier otro.
+3. **2C.P2**, diseñado ya contra la interfaz de proveedor de la Fase 6 (ver
+   abajo), para no cablear el webhook dos veces.
 
 ---
 
@@ -130,30 +178,91 @@ Su retirada es una fase posterior y necesita antes que el dashboard cubra el
 mismo trabajo operativo. Desconectarlo primero dejaría al negocio real sin la
 vía por la que hoy decide pagos.
 
-### Kapso
+### Proveedores de WhatsApp — Kapso + Meta Cloud API directa
 
-Objetivo:
+**Objetivo decidido:** Smarky Orders soportará **dos proveedores** de WhatsApp,
+elegidos **por conexión** y no por deployment:
+
+- **Kapso**, el proveedor actual: BSP sobre WhatsApp Cloud API, con Setup Link
+  para el onboarding.
+- **Meta Cloud API directa**: Graph API, app propia de Meta y Embedded Signup.
+
+Un tenant puede tener conexiones de proveedores distintos, y una conexión puede
+**migrar** de un proveedor al otro sin perder su identidad.
 
 ```text
 tenant
-→ Kapso customer
-→ Setup Link
-→ phone_number_id
-→ whatsapp_connections
+→ whatsapp_connections (provider = kapso | meta_cloud)
+→ phone_number_id   ← único global, mismo espacio de nombres en ambos (lo define Meta)
+→ adapter del proveedor → transporte / webhook / media
 ```
 
-Hoy hay **un solo** `phone_number_id`, **un solo** secreto de webhook y un
-cliente HTTP cacheado a nivel de módulo con ese número fijo.
+#### Estado de partida (lo que hay en HEAD)
 
-> **No implementar Kapso Platform ni Setup Link todavía.** Es la Fase 6.
+Todo el canal está acoplado a Kapso, y en un solo sitio cada cosa:
 
-Dos puntos que la Fase 6 deberá cerrar y que conviene tener presentes desde
-antes:
+| Pieza | Acoplamiento actual |
+|---|---|
+| Ingreso | Ruta `/api/kapso/webhook`. HMAC en `X-Webhook-Signature` con `KAPSO_WEBHOOK_SECRET` global. Sobre de Kapso (`x-webhook-event`, lotes `batch`/`data[]`, `kapso.media_url`) |
+| Envío | `src/lib/kapso/client.ts`: singleton de módulo con `KAPSO_API_KEY` y `KAPSO_PHONE_NUMBER_ID` del entorno, `X-API-Key` contra `api.kapso.ai/meta/whatsapp/v24.0`. `KapsoTransport` cae al número del entorno si no se le pasa uno |
+| Media | Política SSRF con allowlist exacta de `app.kapso.ai` y su bucket R2 |
+| Base | `whatsapp_connections_provider_check` admite solo `'kapso'` (0027) |
+| Neutral ya hoy | El **resolver** de 2C.1, el `TenantContext` y la provenance de 0030 no saben de proveedor. Las cargas de mensaje ya tienen forma Graph API, porque Kapso hace de proxy de Meta |
 
-- `phone_number_id` debe ser **único global** en `whatsapp_connections`: es lo
-  que hace posible la resolución inversa desde el webhook.
-- Un `phone_number_id` desconocido debe **rechazarse**, nunca caer a un tenant
-  por defecto.
+#### Diseño de la arquitectura (a cerrar en la Fase 6)
+
+1. **Interfaz `WhatsAppProvider` con un adapter por proveedor.** Cubre
+   verificación de firma sobre el raw body, normalización del sobre a eventos
+   internos (con `phone_number_id` y orden del lote), envío, descarga de media
+   y su política de URLs. El motor (inbox durable, claims, recovery,
+   notificaciones) consume solo los eventos normalizados y el contexto.
+2. **El proveedor sale de la conexión, nunca del entorno ni del evento.** En
+   el ingreso, la ruta identifica el proveedor y su adapter verifica la firma.
+   Después, el `phone_number_id` resuelve la conexión, y su `provider` tiene
+   que coincidir con el adapter que verificó. Si no coincide, se rechaza
+   (`integrity_error`).
+3. **Una ruta de ingreso por proveedor**, por ejemplo `/api/kapso/webhook` y
+   `/api/meta/webhook`. Meta exige además el handshake `GET`
+   (`hub.mode` / `hub.verify_token` / `hub.challenge`) y firma con
+   `X-Hub-Signature-256` usando el app secret. Ambas rutas escriben en el
+   **mismo** inbox durable, con el proveedor registrado en el evento.
+4. **Credenciales por conexión, fuera de la base.** API key de Kapso, access
+   token de System User de Meta y secretos de webhook irán a un almacén de
+   secretos. `whatsapp_connections` guarda como mucho una **referencia** a
+   ellos, como ya dejó escrito 0027. El singleton de módulo del cliente
+   desaparece: el cliente se obtiene por `connectionId`.
+5. **Migración de esquema:** ampliar el CHECK a `provider in ('kapso',
+   'meta_cloud')` y añadir los identificadores que exige Meta (WABA id, app)
+   como datos, nunca como credenciales.
+6. **Cambio de proveedor = transición de la MISMA fila.** `phone_number_id` es
+   único global aunque la conexión esté desconectada, y la provenance de 0030
+   apunta a `whatsapp_connection_id`. Pasar un número de Kapso a Meta actualiza
+   `provider` y la referencia de credenciales de la conexión existente, con
+   historial auditado. Así los pedidos y comprobantes antiguos siguen apuntando
+   a una conexión válida.
+
+#### Lo que esto exige ANTES de la Fase 6
+
+- **2C.P2 se cablea contra la interfaz, no contra Kapso.** El resolver se llama
+  después de verificar la firma y de normalizar el sobre, y el envío recibe el
+  número desde el `TenantContext`. Cablearlo directamente sobre
+  `handleKapsoWebhook` obligaría a rehacerlo.
+- No se añade ningún `if (provider === 'kapso')` disperso: el proveedor se
+  decide en un solo punto, el registro de adapters.
+
+#### Reglas que siguen vigentes
+
+- `phone_number_id` es **único global** en `whatsapp_connections`, para los dos
+  proveedores: es lo que hace posible la resolución inversa desde el webhook.
+- Un `phone_number_id` desconocido se **rechaza**, nunca cae a un tenant ni a
+  un proveedor por defecto.
+- HMAC sobre raw body, inbox durable e idempotencia por WAMID se parametrizan
+  **por el dato** (qué secreto, qué cabecera), nunca se reimplementan por
+  proveedor.
+
+> **No implementar Kapso Platform, Setup Link, Embedded Signup ni el adapter
+> de Meta todavía.** Es la Fase 6. Lo único que se adelanta es que 2C.P2
+> respete la frontera de la interfaz.
 
 ---
 
@@ -169,7 +278,10 @@ de producto, el mismo número de pedido visible y el mismo importe:
 - un webhook de A **nunca** resuelve B;
 - el owner de A **nunca** lee datos de B;
 - el staff de A **nunca** modifica recursos de B;
-- el almacenamiento **nunca** entrega a A un archivo de B.
+- el almacenamiento **nunca** entrega a A un archivo de B;
+- con A en **Kapso** y B en **Meta Cloud API directa**, un evento firmado por
+  un proveedor **nunca** se acepta para una conexión del otro, y una respuesta
+  **nunca** sale por el proveedor ni por el número equivocado.
 
 Debe verificarse con pedidos y comprobantes **simultáneos**, no secuenciales, y
 contra PostgreSQL real. La suite de evals existente ya encontró por esta vía un

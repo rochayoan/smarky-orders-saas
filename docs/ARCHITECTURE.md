@@ -11,9 +11,19 @@ El plan por fases vive en [`SAAS_MIGRATION_PLAN.md`](./SAAS_MIGRATION_PLAN.md).
 
 # CURRENT STATE
 
-Lo que realmente existe hoy. **Sistema single-tenant.** No hay `tenant_id` en
-ninguna tabla, ni resolución de tenant en ningún punto de entrada, ni
-autorización por negocio.
+Lo que realmente existe hoy. **El runtime es single-tenant.** El eje tenant ya
+existe en el esquema (0027–0030) y en un módulo de código (`src/lib/tenant/`),
+pero **todavía no manda**:
+
+- ningún punto de entrada resuelve el tenant: el resolver existe y **ningún
+  camino del runtime lo llama**;
+- las columnas `tenant_id` del dominio nacen NULL en cada escritura, salvo en
+  `menu_items`;
+- no hay autorización por negocio, ni políticas RLS.
+
+Ver [Eje tenant — lo que ya existe](#eje-tenant--lo-que-ya-existe) y el
+registro de subfases en
+[`SAAS_MIGRATION_PLAN.md`](./SAAS_MIGRATION_PLAN.md#estado-actual--registro-de-subfases).
 
 ## Visión general
 
@@ -39,7 +49,7 @@ autorización por negocio.
                    ▼                                ▼
         ┌──────────────────────┐        ┌───────────────────────────────┐
         │ Supabase / Postgres  │        │ OpenAI · Mapbox · R2 · Telegram│
-        │ 13 tablas · 40+ RPC  │        └───────────────────────────────┘
+        │ 18 tablas · 40+ RPC  │        └───────────────────────────────┘
         └──────────────────────┘
                    ▲
                    │ POST {} cada minuto (Bearer)
@@ -50,7 +60,8 @@ autorización por negocio.
         └───────────────────────────────────────┘
 ```
 
-Un solo restaurante, una sucursal, un número de WhatsApp.
+En la práctica: un solo restaurante, una sucursal, un número de WhatsApp, un
+proveedor (Kapso).
 
 ## Flujo de pedido real
 
@@ -66,7 +77,16 @@ manda el botón del menú; no anota pedidos ni decide pagos.
 
 ## Modelo de datos
 
-**13 tablas**, 26 migraciones SQL de aplicación manual (`supabase/migrations/`).
+**18 tablas** (13 de dominio + 5 del eje tenant), 30 migraciones SQL de
+aplicación manual (`supabase/migrations/`), más 2 bootstraps de datos
+(`supabase/bootstrap/`).
+
+### Dominio (heredado)
+
+Las 13 tienen `tenant_id` desde 0029: nullable, sin default y con FKs
+compuestas **inertes** mientras haya NULL. La excepción es `menu_items`, que
+tiene `NOT NULL` y está rellenado. Las claves únicas siguen siendo **globales**
+(lo cambia 2E).
 
 | Tabla | Papel |
 |---|---|
@@ -84,6 +104,24 @@ manda el botón del menú; no anota pedidos ni decide pagos.
 | `payment_proofs` | comprobantes: captura, análisis y evidencia |
 | `payment_attempts` | episodio de cobro; un solo intento vivo por pedido |
 
+Desde 0030, cinco raíces (`orders`, `payment_proofs`, `payment_attempts`,
+`menu_sessions`, `agent_conversations`) tienen además `whatsapp_connection_id`
+(FK compuesta con `tenant_id`) y `channel_phone_number_id` (el hecho
+histórico). Ambas son nullable y **ninguna ruta las rellena todavía** (2C.P2).
+
+### Eje tenant (0027)
+
+| Tabla | Papel | Filas hoy |
+|---|---|---|
+| `tenants` | el negocio; `slug` validado | 1 (`la-fija`, bootstrap 2A.2A) |
+| `profiles` | perfil global de un `auth.users` | 0 |
+| `memberships` | usuario ↔ tenant con rol | 0 |
+| `locations` | sedes; como mucho una primaria activa por tenant | 0 → 1 con 2C.0 |
+| `whatsapp_connections` | canal: `provider`, `phone_number_id` **único global**, `status`; sin credenciales | 0 → 1 con 2C.0 |
+
+Las filas que se indican son el estado documentado en las cabeceras de los
+scripts. 2C.0 está en el repositorio, pero no se ha aplicado.
+
 **RLS habilitado en todas las tablas, sin políticas.** `anon` y `authenticated`
 están cerrados por completo; todo el acceso es `service_role`, que bypassa RLS.
 Hoy el aislamiento no lo da la base: lo da el hecho de que solo hay un negocio.
@@ -99,7 +137,30 @@ Hoy el aislamiento no lo da la base: lo da el hecho de que solo hay un negocio.
 | API internas | Bearer `VERCEL_INTERNAL_TOKEN`; **el caller no elige el trabajo** |
 | Telegram | `secret_token` + HMAC en el callback + membresía viva del grupo |
 
-No existe identidad de usuario, ni roles, ni membresías.
+No existe identidad de usuario en el runtime. Las tablas `profiles` y
+`memberships` (roles `owner` / `staff`) existen, están vacías y nadie las lee.
+
+## Eje tenant — lo que ya existe
+
+| Pieza | Dónde | Estado |
+|---|---|---|
+| Esquema del eje | `0027_tenant_core` | aplicado; vacío salvo el tenant |
+| `tenant_id` en el dominio | `0029_domain_tenant_id` | aplicado; inerte (nullable, FKs con NULL no se comprueban) |
+| Provenance del canal | `0030_channel_provenance` | aplicado; sin rellenar |
+| `TenantContext` | `src/lib/tenant/context.ts` | módulo puro. `tenantId`, `phoneNumberId` (obligatorio), `locationId`, `connectionId` |
+| Resolver | `src/lib/tenant/resolver.ts` + `resolver-repository.ts` | implementado y testeado; **no importado por el runtime** |
+| Tenant inicial | `supabase/bootstrap/initial-tenant.sql` | aplicado |
+| Sede + conexión iniciales | `supabase/bootstrap/initial-location-connection.sql` | en el repositorio; **pendiente de aplicar** |
+
+El resolver es **fail-closed**. Solo devuelve un contexto si la conexión
+existe, está `connected` y su tenant está `active`. En cualquier otro caso
+lanza un error tipado: `invalid_phone_number_id`, `unknown_channel`,
+`connection_not_connected`, `tenant_not_active`, `integrity_error` o
+`resolver_unavailable` (este último es el único reintentable). Nunca cae a un
+tenant por defecto.
+
+Hoy el resolver **no puede resolver nada**, porque `whatsapp_connections` está
+vacía. Lo desbloquea 2C.0.
 
 ## Recuperación
 
@@ -126,7 +187,9 @@ Son **compartidos por diseño**: no hay ni habrá un Worker por restaurante.
 
 # TARGET STATE
 
-**Nada de esta sección está implementado.** Es el diseño hacia el que se migra.
+**Nada de esta sección manda todavía en el runtime.** Es el diseño hacia el que
+se migra. La única pieza con código es el resolver del webhook (2C.1), que
+existe pero no está conectado.
 
 ## Tenant resolution — la ley fundamental
 
@@ -139,9 +202,9 @@ auth.uid()
 → tenant
 
 Webhook:
-verified event
+verified event (adapter del proveedor)
 → phone_number_id
-→ whatsapp_connection
+→ whatsapp_connection   (su provider debe coincidir con el adapter)
 → tenant
 
 Checkout:
@@ -155,6 +218,31 @@ mostrar**; cualquier acción sensible se revalida server-side contra la sesión.
 Para los Workers, la fila reclamada **trae** su tenant: el despertador sigue sin
 saber nada. Para las RPC de dominio, el tenant se deriva del recurso (por
 ejemplo, del pedido), nunca del argumento.
+
+## Canal de WhatsApp multiproveedor
+
+Cada `whatsapp_connection` usa **Kapso** o **Meta Cloud API directa**. El
+proveedor es un dato de la conexión, no del deployment.
+
+```text
+/api/kapso/webhook ─┐                      ┌─ KapsoAdapter ─┐
+                    ├─ adapter.verify ─────┤                ├─ eventos normalizados
+/api/meta/webhook  ─┘  (raw body, HMAC)    └─ MetaAdapter  ─┘   → inbox durable (único)
+                                                                → resolver (phone_number_id)
+                                                                → motor (sin saber de proveedor)
+envío: TenantContext.connectionId → conexión → adapter → credenciales por conexión
+```
+
+- El motor (inbox, claims, recovery, notificaciones, pagos) **no conoce el
+  proveedor**: consume eventos normalizados y un `TenantContext`.
+- Credenciales por conexión, en un almacén de secretos. En la base, como mucho,
+  una referencia.
+- Cambiar una conexión de proveedor es una transición de la **misma** fila: el
+  `phone_number_id` y el `whatsapp_connection_id` de la provenance se conservan.
+
+Diseño, estado de partida y reglas en
+[`SAAS_MIGRATION_PLAN.md`](./SAAS_MIGRATION_PLAN.md#proveedores-de-whatsapp--kapso--meta-cloud-api-directa)
+(Fase 6).
 
 ## Principio
 

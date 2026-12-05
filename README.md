@@ -9,12 +9,30 @@ motor existente**: no es una reescritura.
 
 ## Estado actual
 
-**Baseline single-tenant heredada.** El comportamiento funcional es exactamente
-el de La Fija Orders: un negocio, una sucursal, un número de WhatsApp.
+**Migración multitenant en curso, con el runtime todavía single-tenant.** El
+comportamiento funcional es exactamente el de La Fija Orders: un negocio, una
+sucursal, un número de WhatsApp y un proveedor (Kapso).
 
-El eje `tenant` **todavía no existe** — ni en la base de datos, ni en el código,
-ni en la autorización. Introducirlo es el trabajo de las fases siguientes, y su
-plan vive en [`docs/SAAS_MIGRATION_PLAN.md`](docs/SAAS_MIGRATION_PLAN.md).
+El eje `tenant` **existe, pero todavía no manda**:
+
+- **Base de datos:** tenant core (0027), `tenant_id` en las 13 tablas de
+  dominio (0029) y provenance del canal (0030). Las columnas son nullable y las
+  FKs compuestas están inertes; el único tenant es `la-fija`.
+- **Código:** `src/lib/tenant/` con `TenantContext` y un resolver fail-closed
+  `phone_number_id → whatsapp_connections → tenant`. **Ningún camino del
+  runtime lo llama todavía.**
+- **Autorización:** sin cambios. Contraseña compartida en el dashboard, sin
+  políticas RLS.
+
+Subfase actual: **2C.0**, el bootstrap de la sede y la conexión de WhatsApp,
+en el repositorio y pendiente de aplicar. Después viene **2C.P2**: conectar el
+resolver al webhook.
+
+Un objetivo de roadmap es que cada conexión de WhatsApp pueda usar **Kapso o
+Meta Cloud API directa** (Fase 6, arquitectura multiproveedor).
+
+Plan y registro de subfases:
+[`docs/SAAS_MIGRATION_PLAN.md`](docs/SAAS_MIGRATION_PLAN.md).
 
 El estado real por capa, separado entre lo que existe hoy y lo que se
 construirá, está en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -57,7 +75,7 @@ parametriza **el dato**, nunca el mecanismo.
 | Aplicación | Next.js 16 (App Router, React 19), TypeScript |
 | Hosting | Vercel (runtime Node.js) |
 | Base de datos | Supabase / PostgreSQL — migraciones SQL manuales |
-| WhatsApp | Kapso (WhatsApp Cloud API) |
+| WhatsApp | Kapso (WhatsApp Cloud API). Objetivo: Kapso + Meta Cloud API directa, por conexión |
 | Almacenamiento | Cloudflare R2 (privado, S3 API) |
 | Cron / recuperación | Cloudflare Workers |
 | Mapas | Mapbox Directions |
@@ -79,9 +97,11 @@ src/
     orders/       pedidos, checkout web y notificaciones
     payment-proof/ comprobantes de pago, routing y revisión
     storage/      Cloudflare R2
+    tenant/       TenantContext, resolver de tenant y tests de migraciones/bootstraps
     webhook/      recepción, firma e inbox durable
 supabase/
-  migrations/     26 migraciones SQL, aplicación MANUAL
+  migrations/     30 migraciones SQL (esquema), aplicación MANUAL
+  bootstrap/      datos iniciales por entorno (tenant, sede, conexión), aplicación MANUAL
 cloudflare/       dos Workers de recuperación (cron), compartidos
 docs/             arquitectura, runbooks y plan de migración
 evals/            evals contra PostgreSQL real (concurrencia, dinero)
@@ -136,7 +156,11 @@ secretos ni valores de entorno.**
 
 Las migraciones de `supabase/migrations/` se aplican **manualmente**, en orden, y
 son de sentido único. Ninguna se ejecuta automáticamente en el arranque ni en el
-build. Ver `docs/SETUP.md`.
+build.
+
+Los scripts de `supabase/bootstrap/` son **datos**, no esquema. No consumen
+número de migración. Se aplican una vez por entorno, con guardas que abortan si
+el estado no es exactamente el previsto. Ver `docs/SETUP.md`.
 
 ## Remotes
 

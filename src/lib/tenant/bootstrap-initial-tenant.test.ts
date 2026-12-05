@@ -53,10 +53,24 @@ const TABLAS_VETADAS = [
   'menu_send_deliveries',
 ];
 
+/**
+ * Bootstraps conocidos, en orden de aplicación. Lista CERRADA: un archivo nuevo
+ * en `supabase/bootstrap/` tiene que añadirse aquí a propósito, con su propio
+ * test estático. Lo que se fija no es que este sea el único, sino que no
+ * aparezca ninguno sin que nadie lo haya revisado.
+ *
+ *   initial-tenant.sql               2A.2A — el tenant `la-fija`
+ *   initial-location-connection.sql  2C.0  — su sede y su conexión de WhatsApp
+ */
+const BOOTSTRAPS_CONOCIDOS = ['initial-location-connection.sql', 'initial-tenant.sql'];
+
 describe('2A.2A — el script existe y está donde debe', () => {
-  it('vive en supabase/bootstrap/, y es el único archivo del directorio', () => {
-    const archivos = readdirSync(DIRECTORIO).filter((f) => f.endsWith('.sql'));
-    expect(archivos).toEqual([ARCHIVO]);
+  it('vive en supabase/bootstrap/, junto solo a bootstraps conocidos', () => {
+    const archivos = readdirSync(DIRECTORIO)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+    expect(archivos).toContain(ARCHIVO);
+    expect(archivos).toEqual([...BOOTSTRAPS_CONOCIDOS].sort());
   });
 
   /**
