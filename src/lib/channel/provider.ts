@@ -1,13 +1,13 @@
 /**
  * CONTRATO DE PROVEEDOR — lo que cada proveedor de WhatsApp tiene que cumplir.
  *
- * Solo TIPOS. Las implementaciones llegan en F3 (recibir) y F4 (enviar) del
- * plan de Meta Cloud API, y en 2C.P2 la de Kapso.
+ * Solo TIPOS. Implementaciones: F3 (recibir, `providers/meta-cloud/inbound.ts`),
+ * F4 (enviar) del plan de Meta Cloud API, y en 2C.P2 la de Kapso.
  *
  * ── El orden de una entrada, que este contrato fija ──────────────────────────
  *
- *   1. verifyWebhook(rawBody, headers)   firma sobre el CUERPO CRUDO, antes de
- *                                        interpretar un solo byte
+ *   1. verifyWebhook(rawBody, headers)   firma sobre los BYTES del cuerpo, antes
+ *                                        de decodificar o interpretar uno solo
  *   2. parseWebhook(json)                sobre del proveedor → eventos internos
  *   3. resolver de 2C.1                  event.phoneNumberId → TenantContext
  *                                        (y el provider de la conexión tiene
@@ -73,8 +73,23 @@ export interface TemplateStatusEvent {
 
 export type ChannelEvent = InboundMessageEvent | DeliveryStatusEvent | TemplateStatusEvent;
 
+/**
+ * Un elemento del sobre que no se pudo normalizar (sin WAMID, remitente con
+ * formato imposible…). Se descarta ESE elemento, no el sobre entero: un
+ * mensaje raro no puede tumbar los demás del mismo lote.
+ *
+ * `reason` es un código corto. Nunca lleva datos del payload.
+ */
+export interface RejectedWebhookItem {
+  readonly reason: string;
+}
+
 export type WebhookParseResult =
-  | { readonly ok: true; readonly events: readonly ChannelEvent[] }
+  | {
+      readonly ok: true;
+      readonly events: readonly ChannelEvent[];
+      readonly rejected: readonly RejectedWebhookItem[];
+    }
   | { readonly ok: false; readonly reason: string };
 
 // ── Salida ───────────────────────────────────────────────────────────────────
@@ -108,9 +123,22 @@ export type SendResult =
 
 // ── El contrato ──────────────────────────────────────────────────────────────
 
-export interface WhatsAppProvider {
+/**
+ * La mitad que RECIBE. Separada de la que envía para que el webhook no tenga
+ * en la mano nada capaz de hacer red: verificar y normalizar son funciones
+ * puras sobre lo que ya llegó.
+ */
+export interface WhatsAppInboundProvider {
   readonly id: WhatsAppProviderId;
-  verifyWebhook(rawBody: string, headers: WebhookHeaders): WebhookVerification;
+  /** `rawBody` son los BYTES recibidos: la firma se calcula sobre ellos. */
+  verifyWebhook(rawBody: Uint8Array, headers: WebhookHeaders): WebhookVerification;
   parseWebhook(body: unknown): WebhookParseResult;
+}
+
+/** La mitad que ENVÍA (F4). */
+export interface WhatsAppOutboundProvider {
+  readonly id: WhatsAppProviderId;
   send(target: SendTarget, message: OutboundMessage): Promise<SendResult>;
 }
+
+export interface WhatsAppProvider extends WhatsAppInboundProvider, WhatsAppOutboundProvider {}

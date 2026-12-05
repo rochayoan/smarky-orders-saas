@@ -18,6 +18,7 @@ sandbox/meta-cloud/supabase/
     20261205100100_tenant_core.sql            copia LITERAL de 0027
     20261205100200_connection_tenant_key.sql  clave (tenant_id, id) de 0030
     20261205100300_whatsapp_channel.sql       módulo de canal multiproveedor (lo nuevo)
+    20261205100400_channel_ingest.sql         RPC de ingesta idempotente del webhook (F3)
   bootstrap/
     demo-tenant-meta-connection.sql   tenant smarky-demo + sede + conexión meta_cloud
 ```
@@ -83,6 +84,39 @@ Variables, **solo** en ese proyecto y **solo** como server-side:
 
 **Nunca** definas ninguna variable `META_*` en el proyecto de Production.
 
+### 4. Webhook en la app de Meta
+
+- **Callback URL:** `https://<deployment-del-sandbox>/api/meta/webhook`
+- **Verify token:** el mismo valor de `META_WEBHOOK_VERIFY_TOKEN`.
+- **Campos:** `messages` (entrantes y estados). `message_template_status_update`
+  se acepta pero no se persiste: la fuente de verdad de las plantillas es la
+  Graph API.
+
+Comportamiento de la ruta:
+
+| Situación | Respuesta |
+|---|---|
+| `META_CLOUD_ENABLED` distinto de `true` (Production) | 404, sin tocar la base |
+| Encendido pero incompleto | 500 y log `meta_webhook.config_error` con los nombres de variable |
+| Cuerpo de más de 1 MiB | 413 |
+| Sin firma, firma mal formada o inválida | 401, sin parsear ni consultar nada |
+| Firmado pero no es JSON UTF-8 válido | 400 |
+| Canal desconocido, de Kapso, desconectado o tenant suspendido | 200, evento descartado y contado en el log |
+| Base o resolver caídos | **500**: Meta reintenta, y el reintento no duplica |
+| Todo escrito | 200 |
+
+Postflight de una prueba real (solo lectura, en el sandbox):
+
+```sql
+select m.direction, m.status, m.message_type, right(c.contact_wa_id, 4) as contacto_last4,
+       m.message_timestamp
+  from public.whatsapp_messages m
+  join public.whatsapp_conversations c
+    on c.id = m.conversation_id and c.tenant_id = m.tenant_id
+ order by m.message_timestamp desc
+ limit 20;
+```
+
 ## Credenciales: qué va dónde
 
 | Dato | Dónde vive | Por qué |
@@ -103,10 +137,13 @@ secretos viajan envueltos en `Secret`, que imprime `[redacted]` en logs,
 ## Promoción a Production (Fase 6, más adelante)
 
 1. Aplicar 2C.0 en Production.
-2. Copiar `20261205100300_whatsapp_channel.sql` a `supabase/migrations/` con el
-   **siguiente número libre** (0031 si nada lo ha ocupado antes).
-3. Actualizar el test de no interferencia de `sandbox-schema.test.ts`, que hoy
-   exige que Production no contenga el módulo.
+2. Copiar `20261205100300_whatsapp_channel.sql` y después
+   `20261205100400_channel_ingest.sql` a `supabase/migrations/` con los
+   **siguientes números libres** (0031 y 0032 si nada los ha ocupado antes).
+3. Actualizar los tests de no interferencia de `sandbox-schema.test.ts` y
+   `channel-ingest-sql.test.ts`, que hoy exigen que Production no contenga el
+   módulo.
 
-La migración solo depende de `tenants`, `whatsapp_connections` (0027), la clave
-de 0030 y `set_updated_at()`. Production ya tiene las cuatro.
+La migración del canal solo depende de `tenants`, `whatsapp_connections`
+(0027), la clave de 0030 y `set_updated_at()`. Production ya tiene las cuatro.
+La de ingesta solo depende de la del canal.

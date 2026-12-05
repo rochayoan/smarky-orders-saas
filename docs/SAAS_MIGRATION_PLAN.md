@@ -113,7 +113,7 @@ app). Embedded Signup no es requisito previo.
 | F0 | Requisitos de Meta: verificación del negocio, app de Meta, número, System User | ⏳ fuera del repo |
 | **F1** | Sandbox aislado: `sandbox/meta-cloud/` (workdir de Supabase propio), configuración fail-closed, credenciales por referencia | 🟡 en rama `feat/meta-cloud-api-review`; sin aplicar |
 | **F2** | Esquema del canal multiproveedor: `whatsapp_conversations`, `whatsapp_messages`, `provider = kapso \| meta_cloud` | 🟡 en rama; sin aplicar |
-| F3 | Recibir: `/api/meta/webhook` (handshake GET, `X-Hub-Signature-256`, normalización) | ⏳ |
+| **F3** | Recibir: `/api/meta/webhook` (handshake GET, `X-Hub-Signature-256` sobre los bytes, normalización, tenant + proveedor, persistencia idempotente vía RPC, estados monótonos; 200 solo después de escribir) | 🟡 en rama; sin aplicar |
 | F4 | Enviar: transporte Graph, ventana de 24 h, plantillas fuera de ventana | ⏳ |
 | F5 | Consola de conversaciones (solo sandbox) | ⏳ |
 | F6 | Plantillas: listar, crear y borrar vía `/{waba_id}/message_templates` | ⏳ |
@@ -126,7 +126,17 @@ de La Fija, y ninguna variable `META_*` en Production. Runbook en
 **Numeración de migraciones:** el sandbox usa versiones de 14 dígitos fuera de
 `supabase/migrations/`, así que no consume números `00NN` ni toca la historia
 de Production. La migración del canal se **promueve** a Production después de
-aplicar 2C.0, con el siguiente número libre.
+aplicar 2C.0, con el siguiente número libre (y la de ingesta de F3, con el
+siguiente).
+
+**Ingesta (F3):** el webhook de Meta responde 200 **solo después** de que las
+funciones `channel_record_inbound_message` / `channel_apply_delivery_status`
+terminen. Un fallo de infraestructura responde 500 y Meta reenvía; el índice
+único (conexión, WAMID) y las transiciones que solo avanzan hacen inocuo el
+reenvío. La conexión tiene que ser del tenant resuelto **y** del proveedor
+`meta_cloud`, comprobado en la misma transacción que escribe. Limitación
+conocida hasta F4: un estado de un WAMID que aún no existe como saliente se
+confirma como `unknown_message` y no se guarda.
 
 **Módulo de canal (`src/lib/channel/`):** vocabulario de proveedores, contrato
 `WhatsAppProvider`, credenciales por referencia con lista blanca, y

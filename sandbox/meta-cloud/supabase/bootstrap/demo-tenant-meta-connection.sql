@@ -25,7 +25,7 @@
 --
 -- ── CÓMO SE EJECUTA ─────────────────────────────────────────────────────────
 --
--- Una vez, en el proyecto Supabase del SANDBOX, después de las 4 migraciones
+-- Una vez, en el proyecto Supabase del SANDBOX, después de las 5 migraciones
 -- de `sandbox/meta-cloud/supabase/migrations/`:
 --
 --   1. copiar este archivo fuera del repo;
@@ -79,8 +79,8 @@ begin
   select count(*), max(version) into v_migraciones, v_ultima
     from supabase_migrations.schema_migrations;
 
-  if v_migraciones <> 4 or v_ultima <> '20261205100300' then
-    raise exception 'bootstrap sandbox abortado: se esperaban 4 migraciones con ultima 20261205100300; hay % con ultima %',
+  if v_migraciones <> 5 or v_ultima <> '20261205100400' then
+    raise exception 'bootstrap sandbox abortado: se esperaban 5 migraciones con ultima 20261205100400; hay % con ultima %',
       v_migraciones, coalesce(v_ultima, '(ninguna)');
   end if;
 

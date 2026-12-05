@@ -37,14 +37,21 @@ function importaciones(f: string): string[] {
 }
 
 /** Lo único de `@/lib` que el canal puede usar. */
-const PERMITIDOS = new Set(['@/lib/tenant/context', '@/lib/env/env']);
+const PERMITIDOS = new Set([
+  '@/lib/tenant/context',
+  '@/lib/env/env',
+  // F3: resolver PURO de 2C.1 (no su repositorio, que importa Supabase).
+  '@/lib/tenant/resolver',
+  // F3: comparación en tiempo constante, compartida con Kapso.
+  '@/lib/security/compare',
+]);
 
 describe('aislamiento del módulo de canal', () => {
   it('hay código que comprobar', () => {
     expect(PRODUCCION.length).toBeGreaterThan(0);
   });
 
-  it('solo importa de sí mismo, del contexto de tenant y del esquema de entorno', () => {
+  it('solo importa de sí mismo y de los módulos puros permitidos', () => {
     for (const f of ARCHIVOS) {
       for (const spec of importaciones(f)) {
         const relativo = spec.startsWith('./') || spec.startsWith('../');
@@ -73,9 +80,53 @@ describe('aislamiento del módulo de canal', () => {
     }
   });
 
-  it('el código de producción del canal no hace red todavía (F3/F4)', () => {
+  it('el código de producción del canal no hace red (hasta F4)', () => {
     for (const f of PRODUCCION) {
       expect(codigo(f), relative(DIR, f)).not.toMatch(/\bfetch\s*\(/);
+    }
+  });
+});
+
+describe('aislamiento — lo permitido es puro de verdad', () => {
+  const LIB = join(DIR, '..');
+
+  it('los módulos permitidos no arrastran Supabase, red ni entorno', () => {
+    for (const spec of PERMITIDOS) {
+      const f = join(LIB, `${spec.replace('@/lib/', '')}.ts`);
+      for (const imp of importaciones(f)) {
+        const ok = imp.startsWith('./') || imp.startsWith('node:') || imp === 'zod' || imp === 'server-only';
+        expect(ok, `${spec} importa ${imp}`).toBe(true);
+      }
+      if (spec !== '@/lib/env/env') {
+        expect(codigo(f), spec).not.toContain('process.env');
+      }
+      expect(codigo(f), spec).not.toMatch(/\bfetch\s*\(/);
+    }
+  });
+});
+
+describe('aislamiento — la ruta de Meta solo cablea', () => {
+  const RUTA = join(DIR, '..', '..', 'app', 'api', 'meta', 'webhook', 'route.ts');
+
+  it('no importa nada del motor comercial ni del webhook de Kapso', () => {
+    const permitidos = new Set([
+      '@/lib/env/env',
+      '@/lib/log',
+      '@/lib/supabase/server',
+      '@/lib/tenant/resolver-repository',
+      '@/lib/tenant/resolver',
+    ]);
+    for (const spec of importaciones(RUTA)) {
+      const ok = spec.startsWith('@/lib/channel/') || permitidos.has(spec);
+      expect(ok, `route.ts importa ${spec}`).toBe(true);
+    }
+  });
+
+  it('no confirma antes de persistir: sin after() ni trabajo diferido', () => {
+    for (const f of [RUTA, ...PRODUCCION]) {
+      const c = codigo(f);
+      expect(c, relative(DIR, f)).not.toMatch(/\bafter\s*\(/);
+      expect(c, relative(DIR, f)).not.toMatch(/\bwaitUntil\s*\(/);
     }
   });
 });
