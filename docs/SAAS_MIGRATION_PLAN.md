@@ -100,6 +100,40 @@ el tenant equivocado.
 por qué número se envía. Las columnas `tenant_id` nuevas nacen NULL en cada
 escritura, salvo en `menu_items`.
 
+### Pista Meta Cloud API — App Review
+
+**Prioridad:** la aprobación de Smarky como Meta Tech Provider. Esta pista
+corre **en paralelo** a la migración multitenant y **no depende de que
+termine**. App Review exige verificación del negocio y dos vídeos (un mensaje
+enviado desde la app y recibido en WhatsApp, y una plantilla creada desde la
+app). Embedded Signup no es requisito previo.
+
+| Fase | Qué | Estado |
+|---|---|---|
+| F0 | Requisitos de Meta: verificación del negocio, app de Meta, número, System User | ⏳ fuera del repo |
+| **F1** | Sandbox aislado: `sandbox/meta-cloud/` (workdir de Supabase propio), configuración fail-closed, credenciales por referencia | 🟡 en rama `feat/meta-cloud-api-review`; sin aplicar |
+| **F2** | Esquema del canal multiproveedor: `whatsapp_conversations`, `whatsapp_messages`, `provider = kapso \| meta_cloud` | 🟡 en rama; sin aplicar |
+| F3 | Recibir: `/api/meta/webhook` (handshake GET, `X-Hub-Signature-256`, normalización) | ⏳ |
+| F4 | Enviar: transporte Graph, ventana de 24 h, plantillas fuera de ventana | ⏳ |
+| F5 | Consola de conversaciones (solo sandbox) | ⏳ |
+| F6 | Plantillas: listar, crear y borrar vía `/{waba_id}/message_templates` | ⏳ |
+| F7 | Vídeos y envío del App Review | ⏳ |
+
+**Aislamiento:** proyecto de Supabase y de Vercel propios, número que no es el
+de La Fija, y ninguna variable `META_*` en Production. Runbook en
+[`sandbox/meta-cloud/README.md`](../sandbox/meta-cloud/README.md).
+
+**Numeración de migraciones:** el sandbox usa versiones de 14 dígitos fuera de
+`supabase/migrations/`, así que no consume números `00NN` ni toca la historia
+de Production. La migración del canal se **promueve** a Production después de
+aplicar 2C.0, con el siguiente número libre.
+
+**Módulo de canal (`src/lib/channel/`):** vocabulario de proveedores, contrato
+`WhatsAppProvider`, credenciales por referencia con lista blanca, y
+configuración de Meta cerrada por defecto. No importa nada del motor
+comercial; un test lo garantiza. Es el futuro adaptador de la Fase 6: el día
+de la integración, el motor dependerá del canal y no al revés.
+
 ### Siguiente paso: 2C.0 → 2C.P2
 
 1. **Aplicar 2C.0** manualmente (ver [SETUP](./SETUP.md#bootstraps-de-datos)).

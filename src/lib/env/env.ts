@@ -34,6 +34,27 @@ const serverEnvSchema = z.object({
   KAPSO_PHONE_NUMBER_ID: optionalString,
   /** Override opcional de la URL base de la API de Kapso (ver client.ts). */
   KAPSO_API_BASE_URL: optionalUrl,
+
+  /**
+   * WhatsApp Cloud API DIRECTA (Meta). Solo existen en el deployment del
+   * SANDBOX de Meta; en Production NO se definen, y sin ellas el módulo queda
+   * apagado (ver `src/lib/channel/providers/meta-cloud/config.ts`).
+   *
+   *   META_CLOUD_ENABLED          interruptor; solo la cadena exacta `true` enciende
+   *   META_APP_SECRET             firma `X-Hub-Signature-256` de los webhooks
+   *   META_WEBHOOK_VERIFY_TOKEN   handshake GET del webhook (`hub.verify_token`)
+   *   META_GRAPH_API_VERSION      versión de la Graph API (`v24.0`); el HOST no es
+   *                               configurable, es una constante del adaptador
+   *   META_SYSTEM_USER_TOKEN      token de envío. NO lo lee la configuración: lo
+   *                               resuelve la conexión vía `credential_ref`
+   *                               (`env:META_SYSTEM_USER_TOKEN`), con lista blanca
+   */
+  META_CLOUD_ENABLED: optionalString,
+  META_APP_SECRET: optionalString,
+  META_WEBHOOK_VERIFY_TOKEN: optionalString,
+  META_GRAPH_API_VERSION: optionalString,
+  META_SYSTEM_USER_TOKEN: optionalString,
+
   APP_BASE_URL: optionalUrl,
   /** Secreto para generar tokens de sesión de menú (HMAC-SHA256). Fase 5.2B. */
   MENU_SESSION_SECRET: optionalString,

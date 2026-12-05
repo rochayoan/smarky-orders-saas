@@ -1,0 +1,41 @@
+# Supabase CLI — SANDBOX de Meta Cloud API (App Review). NO es Production.
+#
+# Directorio de trabajo PROPIO, separado de `supabase/` en la raíz. El de la
+# raíz está enlazado (`supabase link`) al proyecto de Production; este tiene su
+# propio `.temp/` y su propio enlace. Todo comando del sandbox se ejecuta con:
+#
+#   supabase --workdir sandbox/meta-cloud <comando>
+#
+# Nunca desde la raíz del repositorio. Ver sandbox/meta-cloud/README.md.
+#
+# Puertos locales desplazados (+1000) respecto al stack de Production para que
+# ambos puedan correr a la vez en local sin pisarse.
+
+project_id = "smarky-meta-sandbox"
+
+[api]
+enabled = true
+port = 55321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 55322
+shadow_port = 55320
+major_version = 17
+
+[db.migrations]
+enabled = true
+
+[db.seed]
+# Sin seed: los datos del sandbox se crean con el bootstrap explícito y guardado.
+enabled = false
+
+[studio]
+enabled = true
+port = 55323
+
+[local_smtp]
+enabled = true
+port = 55324

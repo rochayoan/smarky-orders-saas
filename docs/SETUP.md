@@ -50,6 +50,7 @@ Reglas:
 | Supabase | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | **Únicas obligatorias para el esquema.** `service_role` omite RLS: solo backend |
 | App | `APP_BASE_URL`, `MENU_SESSION_SECRET`, `VERCEL_INTERNAL_TOKEN`, `WEBHOOK_ASYNC_ACK` | Bearer de `/api/internal/*` y `/api/flow/order-summary`; firma de sesiones de menú |
 | WhatsApp (Kapso) | `KAPSO_API_KEY`, `KAPSO_WEBHOOK_SECRET`, `KAPSO_PHONE_NUMBER_ID`, `KAPSO_API_BASE_URL` | Credenciales **globales** de un solo canal. `KAPSO_API_BASE_URL` solo para pruebas locales; en producción se omite. Ver la nota de abajo |
+| WhatsApp (Meta Cloud API) | `META_CLOUD_ENABLED`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, `META_GRAPH_API_VERSION`, `META_SYSTEM_USER_TOKEN` | **Solo en el deployment del sandbox de Meta. Nunca en Production.** Sin `META_CLOUD_ENABLED=true` el módulo está apagado; encendido a medias es un error explícito. Ver [`sandbox/meta-cloud/README.md`](../sandbox/meta-cloud/README.md) |
 | Dashboard | `DASHBOARD_PASSWORD`, `DASHBOARD_SESSION_SECRET` | Contraseña compartida y firma de cookie |
 | Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_CALLBACK_SECRET` | Alertas y decisiones de comprobante desde el grupo |
 | Almacenamiento | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`, `PAYMENT_PROOF_STORAGE_NAMESPACE`, `PAYMENT_PROOF_RETENTION_DAYS` | Comprobantes de pago en R2 privado |
