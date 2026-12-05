@@ -32,6 +32,7 @@
 
 import { safeCompare } from '@/lib/security/compare';
 import { ChannelIngestRetryableError, ingestChannelEvents, type IngestDeps } from '../../ingest';
+import type { ChannelLogger } from '../../logger';
 import type { MetaCloudConfig } from './config';
 import { MetaCloudConfigError } from './config';
 import { createMetaCloudInbound } from './inbound';
@@ -43,12 +44,7 @@ export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 /** El challenge se devuelve tal cual: se exige que sea inocuo. */
 const CHALLENGE = /^[A-Za-z0-9_-]{1,128}$/;
 
-type Campos = Record<string, unknown>;
-export interface ChannelLogger {
-  info(message: string, fields?: Campos): void;
-  warn(message: string, fields?: Campos): void;
-  error(message: string, fields?: Campos): void;
-}
+export type { ChannelLogger };
 
 export interface MetaWebhookDeps {
   /** Lee la configuración. Puede lanzar `MetaCloudConfigError`. */
@@ -202,6 +198,7 @@ export async function handleMetaWebhookPost(request: Request, deps: MetaWebhookD
       duplicate: resumen.duplicate,
       applied: resumen.applied,
       stale: resumen.stale,
+      buffered: resumen.buffered,
       unknown_message: resumen.unknown_message,
       ignored: resumen.ignored,
       rejected: resumen.rejected,

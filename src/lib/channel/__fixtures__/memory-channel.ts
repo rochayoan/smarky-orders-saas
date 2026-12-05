@@ -1,20 +1,23 @@
 /**
- * DOBLE DE PRUEBA del canal: resolver + almacén en memoria.
+ * DOBLE DE PRUEBA del canal: resolver + almacenes en memoria.
  *
- * Reproduce la semántica de `20261205100400_channel_ingest.sql` —la guarda de
- * conexión, la deduplicación por (canal, WAMID) y las transiciones de estado—
- * para probar la ingesta y el webhook sin base. Lo que aquí se simula, en SQL
- * lo garantiza la transacción; `channel-ingest-sql.test.ts` comprueba que el
- * SQL dice lo mismo.
+ * Reproduce la semántica de las RPC del sandbox —la guarda de conexión, la
+ * deduplicación por (canal, WAMID), las transiciones de estado, el buffer de
+ * estados tempranos, la ventana de 24 h y la idempotencia del envío— para
+ * probar ingesta, webhook y envío sin base. Lo que aquí se simula, en SQL lo
+ * garantiza la transacción; `channel-ingest-sql.test.ts` y
+ * `channel-outbound-sql.test.ts` comprueban que el SQL dice lo mismo.
  *
  * Solo lo importan tests.
  */
 
 import { resolveTenantByPhoneNumberId, type TenantResolverRepository } from '@/lib/tenant/resolver';
 import type { TenantContext } from '@/lib/tenant/context';
-import type { MessageStatus, MessageType, WhatsAppProviderId } from '../providers';
+import type { OutboundStore } from '../outbound-store';
+import type { DeliveryStatus, MessageStatus, MessageType, WhatsAppProviderId } from '../providers';
 import { canApplyDeliveryStatus } from '../status-transitions';
 import { ChannelStoreError, type ChannelStore } from '../store';
+import { isCustomerServiceWindowOpen } from '../window';
 
 export interface MemoryConnection {
   readonly id: string;
@@ -24,6 +27,7 @@ export interface MemoryConnection {
   readonly status: string;
   readonly tenantStatus: string;
   readonly locationId: string | null;
+  readonly credentialRef?: string | null;
 }
 
 export interface StoredConversation {
@@ -37,23 +41,45 @@ export interface StoredConversation {
 }
 
 export interface StoredMessage {
+  readonly id: string;
   readonly tenantId: string;
   readonly connectionId: string;
   readonly conversationId: string;
   readonly provider: WhatsAppProviderId;
   readonly direction: 'inbound' | 'outbound';
-  readonly providerMessageId: string;
+  providerMessageId: string | null;
   readonly messageType: MessageType;
   readonly body: string | null;
+  readonly templateName: string | null;
+  readonly clientRequestId: string | null;
   status: MessageStatus;
   statusUpdatedAt: Date | null;
   errorCode: string | null;
 }
 
-export function createMemoryChannel(connections: readonly MemoryConnection[]) {
+export interface PendingStatus {
+  readonly tenantId: string;
+  readonly connectionId: string;
+  readonly providerMessageId: string;
+  readonly status: DeliveryStatus;
+  readonly statusTimestamp: Date;
+  readonly errorCode: string | null;
+  consumed: boolean;
+}
+
+const RANGO: Record<DeliveryStatus, number> = { sent: 1, delivered: 2, read: 3, failed: 4 };
+
+export function createMemoryChannel(
+  connections: readonly MemoryConnection[],
+  options: { now?: () => Date } = {},
+) {
+  const now = options.now ?? (() => new Date());
   const conversations: StoredConversation[] = [];
   const messages: StoredMessage[] = [];
+  const pendingStatuses: PendingStatus[] = [];
   let writes = 0;
+  let ids = 0;
+  const nuevoId = () => `00000000-0000-4000-8000-${String(++ids).padStart(12, '0')}`;
 
   const repository: TenantResolverRepository = {
     async findByPhoneNumberId(phoneNumberId) {
@@ -69,39 +95,49 @@ export function createMemoryChannel(connections: readonly MemoryConnection[]) {
     },
   };
 
-  /** Gemela de `channel_assert_connection`. */
-  function assertConnection(ctx: TenantContext, provider: WhatsAppProviderId): void {
-    const c = connections.find((x) => x.id === ctx.connectionId && x.tenantId === ctx.tenantId);
+  /** Gemela de `channel_assert_connection_owner`. */
+  function assertOwner(tenantId: string, connectionId: string, provider: WhatsAppProviderId): MemoryConnection {
+    const c = connections.find((x) => x.id === connectionId && x.tenantId === tenantId);
     if (!c) throw new ChannelStoreError('channel_connection_not_found', false);
     if (c.provider !== provider) throw new ChannelStoreError('channel_provider_mismatch', false);
+    return c;
+  }
+
+  /** Gemela de `channel_assert_connection`. */
+  function assertConnection(tenantId: string, connectionId: string, provider: WhatsAppProviderId): MemoryConnection {
+    const c = assertOwner(tenantId, connectionId, provider);
     if (c.status !== 'connected') throw new ChannelStoreError('channel_connection_not_connected', false);
     if (c.tenantStatus !== 'active') throw new ChannelStoreError('channel_tenant_not_active', false);
+    return c;
+  }
+
+  function conversacion(tenantId: string, connectionId: string, contactWaId: string): StoredConversation {
+    let conv = conversations.find((c) => c.connectionId === connectionId && c.contactWaId === contactWaId);
+    if (!conv) {
+      conv = {
+        id: nuevoId(),
+        tenantId,
+        connectionId,
+        contactWaId,
+        contactName: null,
+        lastInboundAt: null,
+        lastMessageAt: null,
+      };
+      conversations.push(conv);
+    }
+    return conv;
   }
 
   const store: ChannelStore = {
-    async recordInbound(ctx, provider, event) {
-      assertConnection(ctx, provider);
+    async recordInbound(ctx: TenantContext, provider, event) {
+      assertConnection(ctx.tenantId, ctx.connectionId, provider);
       if (messages.some((m) => m.connectionId === ctx.connectionId && m.providerMessageId === event.providerMessageId)) {
         return 'duplicate';
       }
-      let conv = conversations.find(
-        (c) => c.connectionId === ctx.connectionId && c.contactWaId === event.contactWaId,
-      );
-      if (!conv) {
-        conv = {
-          id: `conv-${conversations.length + 1}`,
-          tenantId: ctx.tenantId,
-          connectionId: ctx.connectionId,
-          contactWaId: event.contactWaId,
-          contactName: event.contactName,
-          lastInboundAt: null,
-          lastMessageAt: null,
-        };
-        conversations.push(conv);
-      } else if (event.contactName) {
-        conv.contactName = event.contactName;
-      }
+      const conv = conversacion(ctx.tenantId, ctx.connectionId, event.contactWaId);
+      if (event.contactName) conv.contactName = event.contactName;
       messages.push({
+        id: nuevoId(),
         tenantId: ctx.tenantId,
         connectionId: ctx.connectionId,
         conversationId: conv.id,
@@ -110,6 +146,8 @@ export function createMemoryChannel(connections: readonly MemoryConnection[]) {
         providerMessageId: event.providerMessageId,
         messageType: event.messageType,
         body: event.body,
+        templateName: null,
+        clientRequestId: null,
         status: 'received',
         statusUpdatedAt: null,
         errorCode: null,
@@ -121,30 +159,170 @@ export function createMemoryChannel(connections: readonly MemoryConnection[]) {
       return 'inserted';
     },
 
+    /** Gemela de la versión de 20261205100500 (con buffer). */
     async applyDeliveryStatus(ctx, provider, event) {
-      assertConnection(ctx, provider);
+      assertConnection(ctx.tenantId, ctx.connectionId, provider);
       const m = messages.find(
         (x) =>
           x.tenantId === ctx.tenantId &&
           x.connectionId === ctx.connectionId &&
-          x.providerMessageId === event.providerMessageId &&
-          x.direction === 'outbound',
+          x.providerMessageId === event.providerMessageId,
       );
-      if (!m) return 'unknown_message';
-      if (!canApplyDeliveryStatus(m.status, event.status)) return 'stale';
-      m.status = event.status;
-      m.statusUpdatedAt = event.timestamp;
-      m.errorCode = event.status === 'failed' ? (event.error?.code ?? null) : null;
-      writes += 1;
-      return 'applied';
+      if (m && m.direction === 'outbound') {
+        if (!canApplyDeliveryStatus(m.status, event.status)) return 'stale';
+        m.status = event.status;
+        m.statusUpdatedAt = event.timestamp;
+        m.errorCode = event.status === 'failed' ? (event.error?.code ?? null) : null;
+        writes += 1;
+        return 'applied';
+      }
+      if (m) return 'unknown_message'; // WAMID de un entrante
+      const existe = pendingStatuses.some(
+        (p) =>
+          p.connectionId === ctx.connectionId &&
+          p.providerMessageId === event.providerMessageId &&
+          p.status === event.status,
+      );
+      if (!existe) {
+        pendingStatuses.push({
+          tenantId: ctx.tenantId,
+          connectionId: ctx.connectionId,
+          providerMessageId: event.providerMessageId,
+          status: event.status,
+          statusTimestamp: event.timestamp,
+          errorCode: event.status === 'failed' ? (event.error?.code ?? null) : null,
+          consumed: false,
+        });
+        writes += 1;
+      }
+      return 'buffered';
     },
   };
 
-  /** Un saliente ya registrado (lo que en F4 hará el envío). */
+  const outbound: OutboundStore = {
+    async beginOutbound(input) {
+      const c = assertConnection(input.tenantId, input.connectionId, input.provider);
+      const previo = messages.find(
+        (m) =>
+          m.tenantId === input.tenantId &&
+          m.connectionId === input.connectionId &&
+          m.clientRequestId === input.clientRequestId,
+      );
+      if (previo) {
+        return {
+          outcome: 'existing',
+          messageId: previo.id,
+          status: previo.status,
+          providerMessageId: previo.providerMessageId,
+        };
+      }
+      const m = input.message;
+      const existente = conversations.find(
+        (x) => x.connectionId === input.connectionId && x.contactWaId === m.to,
+      );
+      if (m.kind !== 'template' && !isCustomerServiceWindowOpen(existente?.lastInboundAt ?? null, now())) {
+        return { outcome: 'window_closed' };
+      }
+      const conv = conversacion(input.tenantId, input.connectionId, m.to);
+      const id = nuevoId();
+      messages.push({
+        id,
+        tenantId: input.tenantId,
+        connectionId: input.connectionId,
+        conversationId: conv.id,
+        provider: input.provider,
+        direction: 'outbound',
+        providerMessageId: null,
+        messageType: m.kind,
+        body: m.kind === 'text' ? m.body : null,
+        templateName: m.kind === 'template' ? m.name : null,
+        clientRequestId: input.clientRequestId,
+        status: 'pending',
+        statusUpdatedAt: null,
+        errorCode: null,
+      });
+      const t = now();
+      conv.lastMessageAt = !conv.lastMessageAt || t > conv.lastMessageAt ? t : conv.lastMessageAt;
+      writes += 1;
+      return {
+        outcome: 'created',
+        messageId: id,
+        phoneNumberId: c.phoneNumberId,
+        credentialRef: c.credentialRef ?? null,
+        locationId: c.locationId,
+      };
+    },
+
+    /** Gemela de `channel_mark_outbound_sent`. */
+    async markSent(ref, providerMessageId) {
+      assertOwner(ref.tenantId, ref.connectionId, ref.provider);
+      const m = messages.find(
+        (x) =>
+          x.id === ref.messageId &&
+          x.tenantId === ref.tenantId &&
+          x.connectionId === ref.connectionId &&
+          x.direction === 'outbound',
+      );
+      if (!m) throw new ChannelStoreError('channel_outbound_not_found', false);
+      if (m.providerMessageId !== null) {
+        if (m.providerMessageId === providerMessageId) return m.status;
+        throw new ChannelStoreError('channel_outbound_conflict', false);
+      }
+      if (m.status !== 'pending') throw new ChannelStoreError('channel_outbound_conflict', false);
+      m.status = 'sent';
+      m.providerMessageId = providerMessageId;
+      m.statusUpdatedAt = now();
+      const pendientes = pendingStatuses
+        .filter(
+          (p) =>
+            !p.consumed &&
+            p.tenantId === ref.tenantId &&
+            p.connectionId === ref.connectionId &&
+            p.providerMessageId === providerMessageId,
+        )
+        .sort(
+          (a, b) =>
+            a.statusTimestamp.getTime() - b.statusTimestamp.getTime() || RANGO[a.status] - RANGO[b.status],
+        );
+      for (const p of pendientes) {
+        if (canApplyDeliveryStatus(m.status, p.status)) {
+          m.status = p.status;
+          m.statusUpdatedAt = p.statusTimestamp;
+          m.errorCode = p.status === 'failed' ? p.errorCode : null;
+        }
+        p.consumed = true;
+      }
+      writes += 1;
+      return m.status;
+    },
+
+    /** Gemela de `channel_mark_outbound_failed`. */
+    async markFailed(ref, errorCode) {
+      assertOwner(ref.tenantId, ref.connectionId, ref.provider);
+      const m = messages.find(
+        (x) =>
+          x.id === ref.messageId &&
+          x.tenantId === ref.tenantId &&
+          x.connectionId === ref.connectionId &&
+          x.direction === 'outbound',
+      );
+      if (!m) throw new ChannelStoreError('channel_outbound_not_found', false);
+      if (m.status === 'pending' && m.providerMessageId === null) {
+        m.status = 'failed';
+        m.errorCode = errorCode && errorCode.trim() !== '' ? errorCode : 'unknown';
+        m.statusUpdatedAt = now();
+        writes += 1;
+      }
+      return m.status;
+    },
+  };
+
+  /** Un saliente ya registrado con WAMID, sin pasar por el envío. */
   function seedOutbound(connectionId: string, providerMessageId: string, status: MessageStatus = 'sent'): StoredMessage {
     const c = connections.find((x) => x.id === connectionId);
     if (!c) throw new Error('fixture: conexión inexistente');
     const m: StoredMessage = {
+      id: nuevoId(),
       tenantId: c.tenantId,
       connectionId,
       conversationId: 'conv-seed',
@@ -153,6 +331,8 @@ export function createMemoryChannel(connections: readonly MemoryConnection[]) {
       providerMessageId,
       messageType: 'text',
       body: 'hola',
+      templateName: null,
+      clientRequestId: null,
       status,
       statusUpdatedAt: null,
       errorCode: null,
@@ -161,12 +341,25 @@ export function createMemoryChannel(connections: readonly MemoryConnection[]) {
     return m;
   }
 
+  /** Un cliente que escribió en `at` (abre la ventana de 24 h). */
+  function seedInboundAt(connectionId: string, contactWaId: string, at: Date): StoredConversation {
+    const c = connections.find((x) => x.id === connectionId);
+    if (!c) throw new Error('fixture: conexión inexistente');
+    const conv = conversacion(c.tenantId, connectionId, contactWaId);
+    conv.lastInboundAt = at;
+    conv.lastMessageAt = at;
+    return conv;
+  }
+
   return {
     repository,
     store,
+    outbound,
     conversations,
     messages,
+    pendingStatuses,
     seedOutbound,
+    seedInboundAt,
     writes: () => writes,
     resolveTenant: (phoneNumberId: string) => resolveTenantByPhoneNumberId(phoneNumberId, { repository }),
   };
@@ -185,6 +378,7 @@ export const CONN_A: MemoryConnection = {
   status: 'connected',
   tenantStatus: 'active',
   locationId: null,
+  credentialRef: 'env:META_SYSTEM_USER_TOKEN',
 };
 
 export const CONN_B: MemoryConnection = {
@@ -195,6 +389,7 @@ export const CONN_B: MemoryConnection = {
   status: 'connected',
   tenantStatus: 'active',
   locationId: null,
+  credentialRef: 'env:META_SYSTEM_USER_TOKEN',
 };
 
 /** Un canal de KAPSO: un evento firmado por Meta nunca debe escribir aquí. */

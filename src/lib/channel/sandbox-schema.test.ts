@@ -36,6 +36,7 @@ const CORE = '20261205100100_tenant_core.sql';
 const KEY = '20261205100200_connection_tenant_key.sql';
 const CANAL = '20261205100300_whatsapp_channel.sql';
 const INGESTA = '20261205100400_channel_ingest.sql';
+const SALIDA = '20261205100500_channel_outbound.sql';
 
 /** El motor comercial: tablas que el sandbox no debe necesitar ni tocar. */
 const TABLAS_COMERCIALES = [
@@ -55,8 +56,8 @@ const TABLAS_COMERCIALES = [
 ];
 
 describe('sandbox — directorio y numeración propios', () => {
-  it('tiene exactamente las cinco migraciones previstas, en orden', () => {
-    expect(SBX_FILES).toEqual([BASE, CORE, KEY, CANAL, INGESTA]);
+  it('tiene exactamente las seis migraciones previstas, en orden', () => {
+    expect(SBX_FILES).toEqual([BASE, CORE, KEY, CANAL, INGESTA, SALIDA]);
   });
 
   it('versiones de 14 dígitos: imposibles de confundir con `00NN_` de Production', () => {

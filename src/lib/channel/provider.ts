@@ -111,14 +111,32 @@ export interface SendTarget {
   readonly credential: Secret;
 }
 
+/**
+ * Desenlace de un envío. La distinción que importa es SI SALIÓ:
+ *
+ *   ok          el proveedor lo aceptó y dio su id (WAMID)
+ *   rejected    el proveedor dijo que NO, de forma definitiva (4xx). No salió.
+ *   unknown     no se sabe: timeout, red, 5xx, respuesta ilegible. PUEDE haber
+ *               salido. Reenviar podría duplicarlo en el teléfono del cliente,
+ *               así que NUNCA se reintenta solo.
+ */
 export type SendResult =
   | { readonly ok: true; readonly providerMessageId: string }
   | {
       readonly ok: false;
-      readonly error: 'http_error' | 'timeout' | 'network_error' | 'invalid_response';
-      readonly status?: number;
+      readonly outcome: 'rejected';
+      /** HTTP; 0 si el envío ni se intentó (petición inválida). */
+      readonly status: number;
       /** Código de error del proveedor, si lo dio. Nunca el cuerpo entero. */
-      readonly providerErrorCode?: string;
+      readonly providerErrorCode: string | null;
+      /** Título corto del error, acotado. Se guarda; no se registra en logs. */
+      readonly providerErrorTitle: string | null;
+    }
+  | {
+      readonly ok: false;
+      readonly outcome: 'unknown';
+      readonly cause: 'timeout' | 'network_error' | 'server_error' | 'invalid_response';
+      readonly status?: number;
     };
 
 // ── El contrato ──────────────────────────────────────────────────────────────

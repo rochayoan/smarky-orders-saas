@@ -19,6 +19,7 @@ sandbox/meta-cloud/supabase/
     20261205100200_connection_tenant_key.sql  clave (tenant_id, id) de 0030
     20261205100300_whatsapp_channel.sql       módulo de canal multiproveedor (lo nuevo)
     20261205100400_channel_ingest.sql         RPC de ingesta idempotente del webhook (F3)
+    20261205100500_channel_outbound.sql       envío en tres pasos, ventana de 24 h, estados tempranos (F4)
   bootstrap/
     demo-tenant-meta-connection.sql   tenant smarky-demo + sede + conexión meta_cloud
 ```
@@ -117,6 +118,37 @@ select m.direction, m.status, m.message_type, right(c.contact_wa_id, 4) as conta
  limit 20;
 ```
 
+### 5. Envío (F4)
+
+Punto de entrada: `sendViaMetaCloud` (`src/lib/channel-runtime/meta-cloud.ts`).
+Todavía no hay interfaz: la consola de F5 lo llamará con el tenant y la
+conexión del usuario autenticado y una `clientRequestId` (UUID) por intención
+de envío.
+
+| Desenlace | Significado | Qué hacer |
+|---|---|---|
+| `ok` | Meta lo aceptó; WAMID registrado | — |
+| `window_closed` | Texto libre fuera de las 24 h | Usar una plantilla |
+| `provider_rejected` | Meta dijo que no (4xx); queda `failed` con su código | Corregir y enviar con otra clave |
+| `delivery_unknown` | Timeout/5xx: **puede haber llegado**; queda `pending` | No reenviar sin comprobar en el teléfono |
+| `in_progress` / `previously_failed` | Clave ya usada | Nada se reenvía |
+| `record_failed` | Salió, pero el WAMID no se pudo guardar | Reconciliar con el WAMID del log `channel_send.record_failed` |
+
+Postflight de un envío (solo lectura, en el sandbox):
+
+```sql
+select m.status, m.message_type, m.template_name, m.error_code,
+       m.provider_message_id is not null as tiene_wamid, m.created_at
+  from public.whatsapp_messages m
+ where m.direction = 'outbound'
+ order by m.created_at desc
+ limit 20;
+
+-- estados que llegaron antes que su saliente y siguen sin reclamar
+select status, count(*) from public.whatsapp_pending_statuses
+ where consumed_at is null group by status;
+```
+
 ## Credenciales: qué va dónde
 
 | Dato | Dónde vive | Por qué |
@@ -137,13 +169,14 @@ secretos viajan envueltos en `Secret`, que imprime `[redacted]` en logs,
 ## Promoción a Production (Fase 6, más adelante)
 
 1. Aplicar 2C.0 en Production.
-2. Copiar `20261205100300_whatsapp_channel.sql` y después
-   `20261205100400_channel_ingest.sql` a `supabase/migrations/` con los
-   **siguientes números libres** (0031 y 0032 si nada los ha ocupado antes).
-3. Actualizar los tests de no interferencia de `sandbox-schema.test.ts` y
-   `channel-ingest-sql.test.ts`, que hoy exigen que Production no contenga el
-   módulo.
+2. Copiar, en este orden, `20261205100300_whatsapp_channel.sql`,
+   `20261205100400_channel_ingest.sql` y `20261205100500_channel_outbound.sql`
+   a `supabase/migrations/` con los **siguientes números libres** (0031, 0032
+   y 0033 si nada los ha ocupado antes).
+3. Actualizar los tests de no interferencia de `sandbox-schema.test.ts`,
+   `channel-ingest-sql.test.ts` y `channel-outbound-sql.test.ts`, que hoy
+   exigen que Production no contenga el módulo.
 
 La migración del canal solo depende de `tenants`, `whatsapp_connections`
 (0027), la clave de 0030 y `set_updated_at()`. Production ya tiene las cuatro.
-La de ingesta solo depende de la del canal.
+Las de ingesta y envío dependen solo de las anteriores del canal.

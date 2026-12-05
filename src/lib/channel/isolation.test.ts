@@ -80,9 +80,30 @@ describe('aislamiento del módulo de canal', () => {
     }
   });
 
-  it('el código de producción del canal no hace red (hasta F4)', () => {
+  it('ningún archivo usa el fetch GLOBAL: la red solo entra inyectada', () => {
     for (const f of PRODUCCION) {
       expect(codigo(f), relative(DIR, f)).not.toMatch(/\bfetch\s*\(/);
+      expect(codigo(f), relative(DIR, f)).not.toContain('globalThis.fetch');
+    }
+  });
+
+  it('solo el transporte de Meta recibe un fetch, y con host fijo y sin redirecciones', () => {
+    const TRANSPORTE = join('providers', 'meta-cloud', 'transport.ts');
+    const conFetch = PRODUCCION.filter(
+      (f) => !f.includes('__fixtures__') && /\bfetch\s*:\s*typeof fetch\b/.test(codigo(f)),
+    ).map((f) => relative(DIR, f));
+    expect(conFetch).toEqual([TRANSPORTE]);
+
+    const t = codigo(join(DIR, TRANSPORTE));
+    expect(t).toContain("redirect: 'error'");
+    expect(t).toContain('if (!isGraphBaseUrl(options.graphBaseUrl)) throw');
+    expect(t).toContain('`${graphBaseUrl}/${phoneNumberId}/messages`');
+  });
+
+  it('nada del canal resuelve credenciales fuera de credentials.ts', () => {
+    for (const f of PRODUCCION) {
+      if (f.endsWith('credentials.ts')) continue;
+      expect(codigo(f), relative(DIR, f)).not.toMatch(/new Secret\(\s*(env|deps\.credentials)/);
     }
   });
 });
@@ -128,5 +149,31 @@ describe('aislamiento — la ruta de Meta solo cablea', () => {
       expect(c, relative(DIR, f)).not.toMatch(/\bafter\s*\(/);
       expect(c, relative(DIR, f)).not.toMatch(/\bwaitUntil\s*\(/);
     }
+  });
+});
+
+describe('aislamiento — el cableado de runtime del envío', () => {
+  const RUNTIME = join(DIR, '..', 'channel-runtime', 'meta-cloud.ts');
+
+  it('es server-only y solo importa canal, entorno, log y Supabase', () => {
+    const imports = importaciones(RUNTIME);
+    expect(imports[0]).toBe('server-only');
+    const permitidos = new Set(['server-only', '@/lib/env/env', '@/lib/log', '@/lib/supabase/server']);
+    for (const spec of imports) {
+      expect(spec.startsWith('@/lib/channel/') || permitidos.has(spec), `meta-cloud.ts importa ${spec}`).toBe(true);
+    }
+  });
+
+  it('solo entrega al canal la variable de la lista blanca, nunca el entorno entero', () => {
+    const c = codigo(RUNTIME);
+    expect(c).toContain('credentials: { META_SYSTEM_USER_TOKEN: env.META_SYSTEM_USER_TOKEN }');
+    expect(c).not.toMatch(/credentials:\s*env\b/);
+    expect(c).not.toContain('process.env');
+  });
+
+  it('apagado → error explícito; nunca otro proveedor', () => {
+    const c = codigo(RUNTIME);
+    expect(c).toContain('if (!config.enabled) throw new MetaCloudDisabledError()');
+    expect(c).not.toMatch(/kapso/i);
   });
 });

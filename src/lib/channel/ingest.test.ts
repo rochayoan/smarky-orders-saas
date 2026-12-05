@@ -114,8 +114,29 @@ describe('ingesta — aislamiento por tenant y proveedor', () => {
       }),
     );
     const r = await ingestChannelEvents(lote, { provider: 'meta_cloud', resolveTenant: ch.resolveTenant, store: ch.store });
-    expect(r).toMatchObject({ unknown_message: 1, applied: 0 });
+    // En A no hay saliente con ese WAMID: queda en el buffer DE A, no toca B.
+    expect(r).toMatchObject({ buffered: 1, applied: 0 });
     expect(deB.status).toBe('sent');
+    expect(ch.pendingStatuses).toEqual([
+      expect.objectContaining({ tenantId: TENANT_A, connectionId: CONN_A.id, providerMessageId: 'wamid.OUT' }),
+    ]);
+  });
+
+  it('un estado que llega antes que su saliente se guarda, no se pierde; repetido no se apila', async () => {
+    const ch = createMemoryChannel([CONN_A]);
+    const lote = eventos(
+      metaEnvelope({
+        phoneNumberId: CONN_A.phoneNumberId,
+        statuses: [
+          { id: 'wamid.EARLY', status: 'sent', timestamp: '1764900000' },
+          { id: 'wamid.EARLY', status: 'delivered', timestamp: '1764900001' },
+        ],
+      }),
+    );
+    const deps = { provider: 'meta_cloud' as const, resolveTenant: ch.resolveTenant, store: ch.store };
+    expect(await ingestChannelEvents(lote, deps)).toMatchObject({ buffered: 2, unknown_message: 0 });
+    expect(await ingestChannelEvents(lote, deps)).toMatchObject({ buffered: 2 });
+    expect(ch.pendingStatuses).toHaveLength(2);
   });
 
   it('un evento de Meta para un canal de KAPSO se rechaza sin escribir', async () => {

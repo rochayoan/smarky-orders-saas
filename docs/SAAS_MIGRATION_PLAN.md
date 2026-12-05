@@ -114,7 +114,7 @@ app). Embedded Signup no es requisito previo.
 | **F1** | Sandbox aislado: `sandbox/meta-cloud/` (workdir de Supabase propio), configuración fail-closed, credenciales por referencia | 🟡 en rama `feat/meta-cloud-api-review`; sin aplicar |
 | **F2** | Esquema del canal multiproveedor: `whatsapp_conversations`, `whatsapp_messages`, `provider = kapso \| meta_cloud` | 🟡 en rama; sin aplicar |
 | **F3** | Recibir: `/api/meta/webhook` (handshake GET, `X-Hub-Signature-256` sobre los bytes, normalización, tenant + proveedor, persistencia idempotente vía RPC, estados monótonos; 200 solo después de escribir) | 🟡 en rama; sin aplicar |
-| F4 | Enviar: transporte Graph, ventana de 24 h, plantillas fuera de ventana | ⏳ |
+| **F4** | Enviar: transporte Graph (texto y plantillas), ventana de 24 h en la base, idempotencia por petición, a lo sumo una vez, estados tempranos guardados y aplicados al registrar el WAMID | 🟡 en rama; sin aplicar; sin interfaz (F5) |
 | F5 | Consola de conversaciones (solo sandbox) | ⏳ |
 | F6 | Plantillas: listar, crear y borrar vía `/{waba_id}/message_templates` | ⏳ |
 | F7 | Vídeos y envío del App Review | ⏳ |
@@ -126,17 +126,43 @@ de La Fija, y ninguna variable `META_*` en Production. Runbook en
 **Numeración de migraciones:** el sandbox usa versiones de 14 dígitos fuera de
 `supabase/migrations/`, así que no consume números `00NN` ni toca la historia
 de Production. La migración del canal se **promueve** a Production después de
-aplicar 2C.0, con el siguiente número libre (y la de ingesta de F3, con el
-siguiente).
+aplicar 2C.0, con el siguiente número libre, seguida de la de ingesta (F3) y
+la de envío (F4), en ese orden.
 
 **Ingesta (F3):** el webhook de Meta responde 200 **solo después** de que las
 funciones `channel_record_inbound_message` / `channel_apply_delivery_status`
 terminen. Un fallo de infraestructura responde 500 y Meta reenvía; el índice
 único (conexión, WAMID) y las transiciones que solo avanzan hacen inocuo el
 reenvío. La conexión tiene que ser del tenant resuelto **y** del proveedor
-`meta_cloud`, comprobado en la misma transacción que escribe. Limitación
-conocida hasta F4: un estado de un WAMID que aún no existe como saliente se
-confirma como `unknown_message` y no se guarda.
+`meta_cloud`, comprobado en la misma transacción que escribe. Desde F4, un
+estado de un WAMID que todavía no está registrado como saliente se guarda en
+`whatsapp_pending_statuses` y se aplica al registrarlo (ver abajo).
+
+**Envío (F4):** `sendChannelMessage` (`src/lib/channel/send.ts`), cableado
+para Meta en `src/lib/channel-runtime/meta-cloud.ts`. Tres pasos:
+
+1. `channel_begin_outbound` comprueba tenant, conexión y proveedor, aplica la
+   ventana de 24 h con el reloj de la base y registra el saliente como
+   `pending`. El texto libre solo sale dentro de la ventana; las plantillas
+   salen siempre.
+2. Graph API.
+3. `channel_mark_outbound_sent` (WAMID, y aplica los estados que llegaron
+   antes) o `channel_mark_outbound_failed`.
+
+Garantías y límites:
+
+- **A lo sumo una vez.** La Graph API no tiene clave de idempotencia: no hay
+  reintento automático, un timeout o un 5xx deja el saliente `pending`
+  (`delivery_unknown`), y repetir la misma `clientRequestId` no reenvía.
+- **Sin carreras.** Estados y registro del WAMID toman el mismo advisory lock
+  por (conexión, WAMID).
+- **Número y credencial de la conexión.** El número de envío y la referencia
+  a la credencial salen de la conexión en la base; la credencial pasa por la
+  lista blanca.
+- **Pendiente:**
+  - reconciliar los `pending` huérfanos tras un `delivery_unknown`;
+  - limpiar los estados en espera que nunca se reclaman, por ejemplo los de
+    mensajes enviados con el mismo número desde fuera de la app.
 
 **Módulo de canal (`src/lib/channel/`):** vocabulario de proveedores, contrato
 `WhatsAppProvider`, credenciales por referencia con lista blanca, y

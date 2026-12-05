@@ -29,7 +29,7 @@ import type { DeliveryStatusEvent, InboundMessageEvent } from './provider';
 import type { WhatsAppProviderId } from './providers';
 
 export type InboundRecordOutcome = 'inserted' | 'duplicate';
-export type StatusApplyOutcome = 'applied' | 'stale' | 'unknown_message';
+export type StatusApplyOutcome = 'applied' | 'stale' | 'buffered' | 'unknown_message';
 
 export interface ChannelStore {
   recordInbound(
@@ -59,6 +59,8 @@ export const TERMINAL_STORE_REASONS = [
   'channel_connection_not_connected',
   'channel_tenant_not_active',
   'channel_invalid_input',
+  'channel_outbound_not_found',
+  'channel_outbound_conflict',
 ] as const;
 
 /**
@@ -97,7 +99,7 @@ export function classifyRpcError(error: { code?: string | null; message?: string
   return new ChannelStoreError(code !== '' ? `sqlstate_${code}` : 'rpc_failed', true);
 }
 
-async function llamar(client: ChannelRpcClient, fn: string, args: Record<string, unknown>): Promise<unknown> {
+export async function callChannelRpc(client: ChannelRpcClient, fn: string, args: Record<string, unknown>): Promise<unknown> {
   let resultado: Awaited<ReturnType<ChannelRpcClient['rpc']>>;
   try {
     resultado = await client.rpc(fn, args);
@@ -110,12 +112,12 @@ async function llamar(client: ChannelRpcClient, fn: string, args: Record<string,
 }
 
 const INBOUND: readonly string[] = ['inserted', 'duplicate'] satisfies InboundRecordOutcome[];
-const STATUS: readonly string[] = ['applied', 'stale', 'unknown_message'] satisfies StatusApplyOutcome[];
+const STATUS: readonly string[] = ['applied', 'stale', 'buffered', 'unknown_message'] satisfies StatusApplyOutcome[];
 
 export function createRpcChannelStore(client: ChannelRpcClient): ChannelStore {
   return {
     async recordInbound(context, provider, event) {
-      const data = await llamar(client, 'channel_record_inbound_message', {
+      const data = await callChannelRpc(client, 'channel_record_inbound_message', {
         p_tenant_id: context.tenantId,
         p_connection_id: context.connectionId,
         p_provider: provider,
@@ -135,7 +137,7 @@ export function createRpcChannelStore(client: ChannelRpcClient): ChannelStore {
     },
 
     async applyDeliveryStatus(context, provider, event) {
-      const data = await llamar(client, 'channel_apply_delivery_status', {
+      const data = await callChannelRpc(client, 'channel_apply_delivery_status', {
         p_tenant_id: context.tenantId,
         p_connection_id: context.connectionId,
         p_provider: provider,

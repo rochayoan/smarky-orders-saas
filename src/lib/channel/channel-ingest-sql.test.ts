@@ -110,9 +110,10 @@ describe('ingesta SQL — tenant y proveedor en la misma transacción', () => {
     }
   });
 
-  it('los motivos terminales que lanza el SQL son los que TypeScript reconoce', () => {
+  it('todo motivo terminal que lanza este SQL lo reconoce TypeScript', () => {
     const lanzados = [...c.matchAll(/message = '([a-z_]+)(?::[a-z_]+)?'/g)].map((m) => m[1]);
-    expect(new Set(lanzados)).toEqual(new Set(TERMINAL_STORE_REASONS));
+    expect(lanzados.length).toBeGreaterThan(0);
+    for (const m of lanzados) expect(TERMINAL_STORE_REASONS, m).toContain(m);
   });
 
   it('el mensaje entrante se escribe con el tenant y el proveedor de los parámetros', () => {

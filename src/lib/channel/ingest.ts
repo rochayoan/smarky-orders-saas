@@ -47,6 +47,8 @@ export interface IngestSummary {
   duplicate: number;
   applied: number;
   stale: number;
+  /** Estado de un saliente cuyo WAMID aún no está registrado: guardado. */
+  buffered: number;
   unknown_message: number;
   ignored: number;
   rejected: number;
@@ -74,6 +76,7 @@ function resumenVacio(): IngestSummary {
     duplicate: 0,
     applied: 0,
     stale: 0,
+    buffered: 0,
     unknown_message: 0,
     ignored: 0,
     rejected: 0,

@@ -16,5 +16,14 @@ export default defineConfig({
   test: {
     include: ['src/**/*.test.ts'],
     environment: 'node',
+    // Una veintena de tests hacen `await import('@/app/api/.../route')` DENTRO
+    // del test: la primera importación transforma y carga todo el grafo de la
+    // ruta (next/server, supabase-js…), y ese tiempo cuenta contra el timeout
+    // del test. En reposo cabe de sobra en los 5 s por defecto; con la CPU
+    // ocupada (lint, tsc o build en paralelo) el tiempo de import se triplicó
+    // y tests sin ningún fallo lógico caían por timeout de forma intermitente.
+    // 20 s sigue cortando un test colgado, sin castigar un import en frío.
+    testTimeout: 20_000,
+    hookTimeout: 20_000,
   },
 });
