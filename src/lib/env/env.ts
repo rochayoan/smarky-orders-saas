@@ -54,6 +54,14 @@ const serverEnvSchema = z.object({
   META_WEBHOOK_VERIFY_TOKEN: optionalString,
   META_GRAPH_API_VERSION: optionalString,
   META_SYSTEM_USER_TOKEN: optionalString,
+  /**
+   * Consola de conversaciones (F5, `/conversaciones`). Secreto HMAC (>=32
+   * chars) de la cookie de sesión de la consola, que lleva usuario y tenant.
+   * Distinto de DASHBOARD_SESSION_SECRET a propósito: una cookie del panel no
+   * sirve en la consola ni al revés. Sin él, o sin META_CLOUD_ENABLED=true, la
+   * consola no existe (404).
+   */
+  CHANNEL_CONSOLE_SESSION_SECRET: optionalString,
 
   APP_BASE_URL: optionalUrl,
   /** Secreto para generar tokens de sesión de menú (HMAC-SHA256). Fase 5.2B. */

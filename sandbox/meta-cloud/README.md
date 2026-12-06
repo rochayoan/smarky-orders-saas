@@ -79,6 +79,7 @@ Variables, **solo** en ese proyecto y **solo** como server-side:
 | `META_WEBHOOK_VERIFY_TOKEN` | cadena aleatoria de 24 caracteres o más que eliges tú; la misma se configura en Meta |
 | `META_GRAPH_API_VERSION` | p. ej. `v24.0` |
 | `META_SYSTEM_USER_TOKEN` | token del System User. La conexión lo referencia como `env:META_SYSTEM_USER_TOKEN` |
+| `CHANNEL_CONSOLE_SESSION_SECRET` | cadena aleatoria de 32 caracteres o más; firma la sesión de la consola `/conversaciones` (F5). Sin ella la consola responde 404 |
 
 **No** definas en el sandbox `KAPSO_*`, `TELEGRAM_*`, `R2_*`, `OPENAI_*` ni
 `DASHBOARD_*` de Production: el MVP no las necesita.
@@ -121,7 +122,7 @@ select m.direction, m.status, m.message_type, right(c.contact_wa_id, 4) as conta
 ### 5. Envío (F4)
 
 Punto de entrada: `sendViaMetaCloud` (`src/lib/channel-runtime/meta-cloud.ts`).
-Todavía no hay interfaz: la consola de F5 lo llamará con el tenant y la
+La consola de F5 (sección 6) lo llama con el tenant y la
 conexión del usuario autenticado y una `clientRequestId` (UUID) por intención
 de envío.
 
@@ -148,6 +149,38 @@ select m.status, m.message_type, m.template_name, m.error_code,
 select status, count(*) from public.whatsapp_pending_statuses
  where consumed_at is null group by status;
 ```
+
+### 6. Consola de conversaciones (F5)
+
+`https://<deployment-del-sandbox>/conversaciones`. Existe solo con
+`META_CLOUD_ENABLED=true` y `CHANNEL_CONSOLE_SESSION_SECRET`; si falta
+cualquiera de las dos, 404.
+
+Acceso: un usuario de Supabase Auth del proyecto **sandbox** con **una**
+membresía `owner` o `staff` en el tenant del sandbox.
+
+1. Supabase → Authentication → Users → *Add user* (correo + contraseña,
+   «Auto confirm»). Copia su `id`.
+2. Membresía (en el SQL editor del **sandbox**, nunca en Production):
+
+   ```sql
+   insert into public.memberships (user_id, tenant_id, role)
+   values ('<id-del-usuario>', '<tenant-del-sandbox>', 'owner');
+   ```
+
+Comportamiento:
+
+| Situación | Resultado |
+|---|---|
+| Correo o contraseña incorrectos | «Correo o contraseña incorrectos» |
+| Usuario sin membresía, o con varias | No entra (no se elige un negocio en silencio) |
+| Membresía revocada o tenant suspendido | Fuera en la siguiente petición, sin esperar a que caduque la cookie (8 h) |
+| Conversación de otro tenant en la URL | «Esta conversación no existe» |
+| Ventana de 24 h cerrada | Solo se puede elegir «Plantilla» |
+| Último saliente sin WAMID tras 60 s | ⚠ **Entrega desconocida**; enviar otro exige marcar «Entiendo que el cliente podría recibir los dos» |
+| «Enviar» dos veces con el mismo borrador | Misma `clientRequestId`: un solo mensaje |
+
+La página se actualiza sola cada 10 s mientras la pestaña está visible.
 
 ## Credenciales: qué va dónde
 

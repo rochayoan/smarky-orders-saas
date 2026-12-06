@@ -114,8 +114,8 @@ app). Embedded Signup no es requisito previo.
 | **F1** | Sandbox aislado: `sandbox/meta-cloud/` (workdir de Supabase propio), configuración fail-closed, credenciales por referencia | 🟡 en rama `feat/meta-cloud-api-review`; sin aplicar |
 | **F2** | Esquema del canal multiproveedor: `whatsapp_conversations`, `whatsapp_messages`, `provider = kapso \| meta_cloud` | 🟡 en rama; sin aplicar |
 | **F3** | Recibir: `/api/meta/webhook` (handshake GET, `X-Hub-Signature-256` sobre los bytes, normalización, tenant + proveedor, persistencia idempotente vía RPC, estados monótonos; 200 solo después de escribir) | 🟡 en rama; sin aplicar |
-| **F4** | Enviar: transporte Graph (texto y plantillas), ventana de 24 h en la base, idempotencia por petición, a lo sumo una vez, estados tempranos guardados y aplicados al registrar el WAMID | 🟡 en rama; sin aplicar; sin interfaz (F5) |
-| F5 | Consola de conversaciones (solo sandbox) | ⏳ |
+| **F4** | Enviar: transporte Graph (texto y plantillas), ventana de 24 h en la base, idempotencia por petición, a lo sumo una vez, estados tempranos guardados y aplicados al registrar el WAMID | 🟡 en rama; sin aplicar |
+| **F5** | Consola `/conversaciones`: bandeja, historial, envío, estados de entrega, ventana de 24 h; autorización por membresía del tenant; «entrega desconocida» exige confirmación antes de otro envío | 🟡 en rama; sin desplegar |
 | F6 | Plantillas: listar, crear y borrar vía `/{waba_id}/message_templates` | ⏳ |
 | F7 | Vídeos y envío del App Review | ⏳ |
 
@@ -164,6 +164,27 @@ Garantías y límites:
   - limpiar los estados en espera que nunca se reclaman, por ejemplo los de
     mensajes enviados con el mismo número desde fuera de la app.
 
+
+**Consola (F5):** `/conversaciones`, separada del panel `/dashboard` (que usa
+contraseña compartida y es de La Fija). Lista de conversaciones, historial,
+envío de texto y plantillas, estados de entrega y ventana de 24 h.
+
+- **Autorización por tenant.** Login con Supabase Auth; el usuario necesita
+  **una** membresía `owner`/`staff` en un tenant activo (`memberships`, 0027).
+  La cookie `smarky_console` firma usuario **y** tenant; cada petición vuelve a
+  comprobar membresía y estado del tenant. Ninguna acción recibe tenant,
+  conexión ni destinatario del cliente: salen de la sesión y de la
+  conversación leída dentro del tenant. Una conversación de otro negocio da
+  «no existe».
+- **Entrega desconocida.** Un saliente `pending` sin WAMID con más de 60 s es
+  «Entrega desconocida» (ámbar): puede haber llegado. Si el último saliente de
+  la conversación está así (o todavía enviándose), el servidor exige una
+  confirmación explícita antes de enviar otro. El compositor conserva la
+  `clientRequestId` mientras el borrador no cambie: pulsar «Enviar» otra vez
+  tras un timeout no duplica.
+- **Aislada.** Solo importa del módulo de canal y de infraestructura
+  (env, Supabase, Next); un test lo garantiza. Apagada (404) sin
+  `META_CLOUD_ENABLED=true` y `CHANNEL_CONSOLE_SESSION_SECRET`.
 **Módulo de canal (`src/lib/channel/`):** vocabulario de proveedores, contrato
 `WhatsAppProvider`, credenciales por referencia con lista blanca, y
 configuración de Meta cerrada por defecto. No importa nada del motor
