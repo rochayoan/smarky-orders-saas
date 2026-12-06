@@ -116,7 +116,7 @@ app). Embedded Signup no es requisito previo.
 | **F3** | Recibir: `/api/meta/webhook` (handshake GET, `X-Hub-Signature-256` sobre los bytes, normalización, tenant + proveedor, persistencia idempotente vía RPC, estados monótonos; 200 solo después de escribir) | 🟡 en rama; sin aplicar |
 | **F4** | Enviar: transporte Graph (texto y plantillas), ventana de 24 h en la base, idempotencia por petición, a lo sumo una vez, estados tempranos guardados y aplicados al registrar el WAMID | 🟡 en rama; sin aplicar |
 | **F5** | Consola `/conversaciones`: bandeja, historial, envío, estados de entrega, ventana de 24 h; autorización por membresía del tenant; «entrega desconocida» exige confirmación antes de otro envío | 🟡 en rama; sin desplegar |
-| F6 | Plantillas: listar, crear y borrar vía `/{waba_id}/message_templates` | ⏳ |
+| **F6** | Plantillas: listar, consultar estado y crear vía `/{waba_id}/message_templates`; enviar plantillas aprobadas desde el compositor con variables validadas; crear solo `owner` | 🟡 en rama; sin desplegar (borrar: pendiente) |
 | F7 | Vídeos y envío del App Review | ⏳ |
 
 **Aislamiento:** proyecto de Supabase y de Vercel propios, número que no es el
@@ -185,6 +185,35 @@ envío de texto y plantillas, estados de entrega y ventana de 24 h.
 - **Aislada.** Solo importa del módulo de canal y de infraestructura
   (env, Supabase, Next); un test lo garantiza. Apagada (404) sin
   `META_CLOUD_ENABLED=true` y `CHANNEL_CONSOLE_SESSION_SECRET`.
+
+**Plantillas (F6):** página `/conversaciones/plantillas` y selector de
+plantillas aprobadas en el compositor. Sin migración: la fuente de verdad es
+la Graph API.
+
+- **Siempre dentro de la WABA del tenant.** La WABA sale de las conexiones
+  Meta conectadas del tenant de la sesión; el cliente nunca la nombra. No se
+  usa `GET /{template_id}`: el token del System User ve varias WABA y un id
+  bastaría para leer plantillas de otro negocio. La paginación usa el cursor
+  `after`, nunca la URL `paging.next` del servidor. Con conexiones en dos WABA
+  distintas el tenant queda en `multiple_wabas` hasta que exista un selector.
+- **Roles.** Ver y enviar: `owner` y `staff`. Crear: solo `owner`.
+- **Variables.** Al crear: `{{1}}..{{n}}` sin saltos, un ejemplo por variable,
+  ni al principio ni al final del cuerpo, cabecera con como mucho una. Al
+  enviar: la plantilla se vuelve a buscar en la WABA de la conexión de la
+  conversación, tiene que estar `APPROVED`, y cada variable tiene que estar
+  presente, sin sobrantes, sin saltos de línea/tabuladores ni más de 4 espacios
+  seguidos (error 132018 de Meta). Cabeceras multimedia y botones de copia,
+  OTP o flujo se listan pero no se envían desde la consola.
+- **Caché.** El listado se cachea 60 s por tenant + WABA; «Consultar estado»
+  y «Actualizar desde WhatsApp» van siempre a Meta; crear invalida la caché.
+- **Crear no se reintenta.** Un timeout al crear es «puede existir»: la
+  persona mira la lista antes de repetir (Meta rechaza el duplicado por nombre
+  e idioma).
+- **Historial.** El texto final ya sustituido se guarda en `body` del saliente
+  (el esquema lo admite para plantillas); a Meta solo van nombre, idioma y
+  componentes.
+- **Pendiente:** borrar plantillas; persistir `message_template_status_update`
+  del webhook (hoy se acepta y no se guarda); selector de WABA.
 **Módulo de canal (`src/lib/channel/`):** vocabulario de proveedores, contrato
 `WhatsAppProvider`, credenciales por referencia con lista blanca, y
 configuración de Meta cerrada por defecto. No importa nada del motor

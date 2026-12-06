@@ -5,6 +5,12 @@ import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { createRpcOutboundStore } from '@/lib/channel/outbound-store';
 import { readMetaCloudConfig } from '@/lib/channel/providers/meta-cloud/config';
 import { createMetaCloudOutbound } from '@/lib/channel/providers/meta-cloud/transport';
+import { createMetaTemplatesApi } from '@/lib/channel/providers/meta-cloud/templates-api';
+import {
+  createMemoryTemplateCache,
+  createTemplateService,
+  type TemplateService,
+} from '@/lib/channel/template-service';
 import {
   sendChannelMessage,
   type SendMessageOutcome,
@@ -41,6 +47,28 @@ export async function sendViaMetaCloud(request: SendMessageRequest): Promise<Sen
     store: createRpcOutboundStore({ rpc: (fn, args) => supabase.rpc(fn, args) }),
     // Solo las variables de la lista blanca; nada más del entorno entra.
     credentials: { META_SYSTEM_USER_TOKEN: env.META_SYSTEM_USER_TOKEN },
+    logger: log,
+  });
+}
+
+/**
+ * Caché del listado de plantillas, por proceso. Indexada por tenant + WABA
+ * (ver `template-service.ts`); la consulta de estado no la usa.
+ */
+const templateCache = createMemoryTemplateCache();
+
+/** Plantillas por Meta Cloud API (F6). Apagado → `MetaCloudDisabledError`. */
+export function getMetaTemplateService(): TemplateService {
+  const env = getServerEnv();
+  const config = readMetaCloudConfig(env);
+  if (!config.enabled) throw new MetaCloudDisabledError();
+
+  return createTemplateService({
+    api: createMetaTemplatesApi({ graphBaseUrl: config.graphBaseUrl, fetch: globalThis.fetch }),
+    // Solo las variables de la lista blanca; nada más del entorno entra.
+    credentials: { META_SYSTEM_USER_TOKEN: env.META_SYSTEM_USER_TOKEN },
+    cache: templateCache,
+    nowMs: () => Date.now(),
     logger: log,
   });
 }

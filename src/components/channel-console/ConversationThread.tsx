@@ -1,4 +1,5 @@
 import type { ConversationThread as Thread } from '@/lib/channel-console/repository';
+import type { ComposerTemplatesResult } from '@/lib/channel-console/templates';
 import {
   deliveryState,
   formatMessageTime,
@@ -11,7 +12,15 @@ import { Composer } from './Composer';
 import { DeliveryBadge } from './DeliveryBadge';
 import { WindowBadge } from './WindowBadge';
 
-export function ConversationThread({ thread, nowMs }: { thread: Thread; nowMs: number }) {
+export function ConversationThread({
+  thread,
+  nowMs,
+  templates,
+}: {
+  thread: Thread;
+  nowMs: number;
+  templates: ComposerTemplatesResult;
+}) {
   const { conversation, messages } = thread;
   const ventana = windowView(conversation.lastInboundAt, nowMs);
   const pendiente = lastOutboundNeedsAcknowledgment(messages, nowMs);
@@ -66,6 +75,7 @@ export function ConversationThread({ thread, nowMs }: { thread: Thread; nowMs: n
         conversationId={conversation.id}
         windowOpen={ventana.open}
         pendingState={pendiente.required ? pendiente.state : null}
+        templates={templates}
       />
     </section>
   );

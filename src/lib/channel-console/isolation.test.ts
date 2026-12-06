@@ -15,6 +15,8 @@ const DIRS = ['lib/channel-console', 'components/channel-console', 'app/conversa
 function archivos(dir: string): string[] {
   return readdirSync(dir).flatMap((n) => {
     const p = join(dir, n);
+    // Los fixtures son ayudas de test (importan vitest), no código de la consola.
+    if (n === '__fixtures__') return [];
     if (statSync(p).isDirectory()) return archivos(p);
     return /\.tsx?$/.test(p) && !p.endsWith('.test.ts') ? [p] : [];
   });
@@ -56,7 +58,7 @@ describe('aislamiento de la consola', () => {
   });
 
   it('los módulos puros no tocan el entorno, la red ni Next', () => {
-    for (const n of ['view.ts', 'session-token.ts', 'access.ts', 'repository.ts', 'service.ts']) {
+    for (const n of ['view.ts', 'session-token.ts', 'access.ts', 'repository.ts', 'service.ts', 'templates.ts', 'template-messages.ts']) {
       const t = readFileSync(join(RAIZ, 'lib/channel-console', n), 'utf8');
       expect(t, n).not.toMatch(/process\.env|fetch\(|server-only|from 'next/);
     }
@@ -67,6 +69,13 @@ describe('aislamiento de la consola', () => {
     expect(acciones).not.toMatch(/formData\.get\(['"](tenant|connection|to['"]|phone|recipient)/i);
     // La acción de envío verifica la sesión por su cuenta.
     expect(acciones.slice(acciones.indexOf('consoleSendAction'))).toMatch(/getConsoleAccess\(\)/);
+  });
+
+  it('crear plantillas exige el rol de la SESIÓN, no uno del formulario', () => {
+    const acciones = readFileSync(join(RAIZ, 'app/conversaciones/actions.ts'), 'utf8');
+    expect(acciones).not.toMatch(/formData\.get\(['"]role/);
+    expect(acciones).not.toMatch(/campo\(formData, ['"](role|tenant|waba|connection)/i);
+    expect(acciones).toContain('role: access.role');
   });
 
   it('el JSON crudo del proveedor nunca se lee', () => {

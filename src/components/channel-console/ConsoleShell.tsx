@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { consoleLogoutAction } from '@/app/conversaciones/actions';
 
 /**
@@ -22,17 +23,33 @@ function Brand() {
   );
 }
 
+const NAV = [
+  { href: '/conversaciones', label: 'Conversaciones', icon: '💬' },
+  { href: '/conversaciones/plantillas', label: 'Plantillas', icon: '📝' },
+] as const;
+
 function Nav({ onNavigate }: { onNavigate?: () => void }) {
+  const pathname = usePathname();
   return (
     <nav className="flex flex-1 flex-col gap-1 px-3">
-      <Link
-        href="/conversaciones"
-        onClick={onNavigate}
-        className="flex items-center gap-3 rounded-lg bg-zinc-900 px-3 py-2 text-sm font-medium text-white dark:bg-white dark:text-zinc-900"
-      >
-        <span aria-hidden>💬</span>
-        Conversaciones
-      </Link>
+      {NAV.map((item) => {
+        const active = pathname === item.href;
+        return (
+          <Link
+            key={item.href}
+            href={item.href}
+            onClick={onNavigate}
+            className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition ${
+              active
+                ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900'
+                : 'text-zinc-600 hover:bg-black/[0.04] dark:text-zinc-300 dark:hover:bg-white/[0.06]'
+            }`}
+          >
+            <span aria-hidden>{item.icon}</span>
+            {item.label}
+          </Link>
+        );
+      })}
     </nav>
   );
 }

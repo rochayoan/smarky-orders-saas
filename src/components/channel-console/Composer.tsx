@@ -3,7 +3,10 @@
 import { useActionState, useState } from 'react';
 import { consoleSendAction, type ConsoleSendState } from '@/app/conversaciones/actions';
 import type { ConsoleSendResult } from '@/lib/channel-console/service';
+import type { ComposerTemplate, ComposerTemplatesResult } from '@/lib/channel-console/templates';
+import { accountErrorText, valueErrorText } from '@/lib/channel-console/template-messages';
 import type { DeliveryState } from '@/lib/channel-console/view';
+import { paramValueError } from '@/lib/channel/templates';
 
 const inicial: ConsoleSendState = { result: null, submittedRequestId: null };
 
@@ -31,6 +34,16 @@ function explicar(r: Extract<ConsoleSendResult, { ok: false }>): { tone: 'warn' 
       return { tone: 'error', text: 'Este envío ya falló antes. Cambia el mensaje para intentarlo de nuevo.' };
     case 'provider_rejected':
       return { tone: 'error', text: `WhatsApp rechazó el mensaje${r.detail ? ` (código ${r.detail})` : ''}.` };
+    case 'invalid_variables':
+      return { tone: 'error', text: 'Revisa las variables marcadas.' };
+    case 'template_not_found':
+      return { tone: 'error', text: 'La plantilla ya no existe en WhatsApp. No se envió nada.' };
+    case 'template_not_approved':
+      return { tone: 'error', text: 'La plantilla ya no está aprobada. No se envió nada.' };
+    case 'template_unsupported':
+      return { tone: 'error', text: 'Esta plantilla no se puede enviar desde la consola.' };
+    case 'templates_unavailable':
+      return { tone: 'error', text: 'No se pudo comprobar la plantilla con WhatsApp. No se envió nada.' };
     case 'invalid_request':
       return { tone: 'error', text: 'Revisa el mensaje: falta contenido o el formato no es válido.' };
     case 'not_found':
@@ -43,20 +56,38 @@ function explicar(r: Extract<ConsoleSendResult, { ok: false }>): { tone: 'warn' 
   }
 }
 
+const MARCADOR = /\{\{([^{}]*)\}\}/g;
+
+function vistaPrevia(t: ComposerTemplate, valores: Record<string, string>): string {
+  const sustituir = (texto: string, componente: 'header' | 'body') =>
+    texto.replace(MARCADOR, (todo, n: string) => valores[`${componente}:${n.trim()}`]?.trim() || todo);
+  return [t.header ? sustituir(t.header, 'header') : null, sustituir(t.body, 'body'), t.footer]
+    .filter((x): x is string => !!x)
+    .join('\n\n');
+}
+
+const claveDe = (t: ComposerTemplate) => `${t.name}|${t.language}`;
+
+const INPUT =
+  'w-full rounded-lg border border-black/10 bg-white px-3 py-2 text-sm shadow-sm focus:border-zinc-400 focus:outline-none disabled:opacity-50 dark:border-white/15 dark:bg-zinc-950';
+
 export function Composer({
   conversationId,
   windowOpen,
   pendingState,
+  templates,
 }: {
   conversationId: string;
   windowOpen: boolean;
   /** Estado del último saliente si no tiene desenlace (`sending`/`unknown`). */
   pendingState: DeliveryState | null;
+  /** Plantillas APROBADAS de la WABA de esta conversación. */
+  templates: ComposerTemplatesResult;
 }) {
   const [kind, setKind] = useState<'text' | 'template'>(windowOpen ? 'text' : 'template');
   const [body, setBody] = useState('');
-  const [templateName, setTemplateName] = useState('');
-  const [templateLanguage, setTemplateLanguage] = useState('es');
+  const [elegida, setElegida] = useState('');
+  const [valores, setValores] = useState<Record<string, string>>({});
   // La clave de petición vive mientras el borrador no cambie: pulsar «Enviar»
   // dos veces con lo mismo NUNCA produce dos mensajes.
   const [requestId, setRequestId] = useState(nuevaClave);
@@ -69,7 +100,7 @@ export function Composer({
       // aquí: tras cualquier fallo la clave se conserva, así que reintentar
       // el mismo borrador nunca envía dos veces.
       setBody('');
-      setTemplateName('');
+      setValores({});
       setAck(false);
       setRequestId(nuevaClave());
     }
@@ -85,11 +116,23 @@ export function Composer({
     if (enviadoConEstaClave) setRequestId(nuevaClave());
   };
 
+  const lista = templates.ok ? templates.templates : [];
+  const plantilla = lista.find((t) => claveDe(t) === elegida) ?? null;
   const modo = windowOpen ? kind : 'template';
   const pideConfirmacion =
     pendingState !== null || (resultado !== null && !resultado.ok && resultado.reason === 'needs_acknowledgment');
   const aviso = resultado && !resultado.ok && enviadoConEstaClave ? explicar(resultado) : null;
-  const vacio = modo === 'text' ? body.trim() === '' : templateName.trim() === '';
+
+  const erroresServidor = new Map(
+    resultado && !resultado.ok && enviadoConEstaClave ? (resultado.errors ?? []).map((e) => [e.key, e.code]) : [],
+  );
+  const errorLocal = (key: string, kindSlot: 'text' | 'url_suffix', max: number) => {
+    const v = valores[key];
+    return v === undefined || v === '' ? null : paramValueError(v, kindSlot, max);
+  };
+  const plantillaIncompleta =
+    !plantilla || plantilla.slots.some((s) => paramValueError(valores[s.key] ?? '', s.kind, s.maxLength) !== null);
+  const vacio = modo === 'text' ? body.trim() === '' : plantillaIncompleta;
 
   return (
     <form action={formAction} className="border-t border-black/[0.06] px-4 py-3 dark:border-white/10">
@@ -106,7 +149,7 @@ export function Composer({
               type="button"
               role="tab"
               aria-selected={modo === k}
-              disabled={deshabilitado}
+              disabled={deshabilitado || pending}
               onClick={() => editar(() => setKind(k))}
               title={deshabilitado ? 'Ventana de 24 h cerrada: solo plantillas' : undefined}
               className={`rounded-lg px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -130,28 +173,70 @@ export function Composer({
           maxLength={4096}
           placeholder="Escribe una respuesta…"
           disabled={pending}
-          className="w-full resize-y rounded-lg border border-black/10 bg-white px-3 py-2 text-sm shadow-sm focus:border-zinc-400 focus:outline-none disabled:opacity-50 dark:border-white/15 dark:bg-zinc-950"
+          className={`${INPUT} resize-y`}
         />
+      ) : !templates.ok ? (
+        <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/30 dark:text-red-300">
+          {accountErrorText(templates.reason)}
+        </p>
+      ) : lista.length === 0 ? (
+        <p className="rounded-lg bg-zinc-100 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+          No hay plantillas aprobadas que se puedan enviar desde aquí. Créalas en «Plantillas».
+        </p>
       ) : (
-        <div className="flex flex-wrap gap-2">
-          <input
-            name="templateName"
-            value={templateName}
-            onChange={(e) => editar(() => setTemplateName(e.target.value))}
-            placeholder="nombre_de_plantilla"
-            pattern="[a-z0-9_]{1,512}"
+        <div className="space-y-2">
+          <input type="hidden" name="templateName" value={plantilla?.name ?? ''} />
+          <input type="hidden" name="templateLanguage" value={plantilla?.language ?? ''} />
+          <select
+            aria-label="Plantilla aprobada"
+            value={elegida}
             disabled={pending}
-            className="min-w-0 flex-1 rounded-lg border border-black/10 bg-white px-3 py-2 font-mono text-sm shadow-sm focus:border-zinc-400 focus:outline-none disabled:opacity-50 dark:border-white/15 dark:bg-zinc-950"
-          />
-          <input
-            name="templateLanguage"
-            value={templateLanguage}
-            onChange={(e) => editar(() => setTemplateLanguage(e.target.value))}
-            placeholder="es"
-            pattern="[a-z]{2,3}(_[A-Z]{2})?"
-            disabled={pending}
-            className="w-24 rounded-lg border border-black/10 bg-white px-3 py-2 font-mono text-sm shadow-sm focus:border-zinc-400 focus:outline-none disabled:opacity-50 dark:border-white/15 dark:bg-zinc-950"
-          />
+            onChange={(e) =>
+              editar(() => {
+                setElegida(e.target.value);
+                setValores({});
+              })
+            }
+            className={INPUT}
+          >
+            <option value="">Elige una plantilla aprobada…</option>
+            {lista.map((t) => (
+              <option key={claveDe(t)} value={claveDe(t)}>
+                {t.name} · {t.language} · {t.category === 'MARKETING' ? 'Marketing' : t.category === 'UTILITY' ? 'Utilidad' : t.category}
+              </option>
+            ))}
+          </select>
+
+          {plantilla && (
+            <>
+              {plantilla.slots.length > 0 && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {plantilla.slots.map((s) => {
+                    const error = erroresServidor.get(s.key) ?? errorLocal(s.key, s.kind, s.maxLength);
+                    return (
+                      <label key={s.key} className="block text-xs text-zinc-600 dark:text-zinc-300">
+                        {s.label}
+                        <input
+                          name={`tv:${s.key}`}
+                          value={valores[s.key] ?? ''}
+                          maxLength={s.maxLength}
+                          disabled={pending}
+                          aria-invalid={error ? true : undefined}
+                          onChange={(e) => editar(() => setValores((v) => ({ ...v, [s.key]: e.target.value })))}
+                          className={`${INPUT} mt-1 ${error ? 'border-red-400 dark:border-red-500' : ''}`}
+                        />
+                        {error && <span className="mt-0.5 block text-red-600 dark:text-red-400">{valueErrorText(error)}</span>}
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="rounded-lg bg-zinc-50 px-3 py-2 text-sm dark:bg-zinc-950/40" aria-label="Vista previa">
+                <span className="mb-1 block text-[10px] font-medium uppercase tracking-wide text-zinc-400">Vista previa</span>
+                <p className="whitespace-pre-wrap break-words">{vistaPrevia(plantilla, valores)}</p>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -179,11 +264,7 @@ export function Composer({
           role="status"
           className={`text-xs ${aviso ? (aviso.tone === 'warn' ? 'text-amber-700 dark:text-amber-300' : 'text-red-600 dark:text-red-400') : 'text-zinc-400'}`}
         >
-          {aviso
-            ? aviso.text
-            : modo === 'template'
-              ? 'Las plantillas tienen que estar aprobadas en WhatsApp Manager.'
-              : ' '}
+          {aviso ? aviso.text : modo === 'template' ? 'Solo se listan plantillas aprobadas por WhatsApp.' : ' '}
         </p>
         <button
           type="submit"

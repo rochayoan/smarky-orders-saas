@@ -4,7 +4,8 @@ import { createClient } from '@supabase/supabase-js';
 import { getServerEnv } from '@/lib/env/env';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import { readMetaCloudConfig } from '@/lib/channel/providers/meta-cloud/config';
-import { sendViaMetaCloud } from '@/lib/channel-runtime/meta-cloud';
+import { getMetaTemplateService, sendViaMetaCloud } from '@/lib/channel-runtime/meta-cloud';
+import type { TemplateDraft } from '@/lib/channel/templates';
 import {
   authorizeConsoleSession,
   loginWithPassword,
@@ -14,6 +15,16 @@ import {
 } from './access';
 import { createConsoleRepository, type ConsoleDb, type ConsoleRepository } from './repository';
 import { sendFromConsole, type ConsoleSendInput, type ConsoleSendResult } from './service';
+import {
+  composerTemplatesFor,
+  createTenantTemplate,
+  listTenantTemplates,
+  tenantTemplateStatus,
+  type ComposerTemplatesResult,
+  type CreateTemplateResult,
+  type TemplateStatusResult,
+  type TenantTemplatesResult,
+} from './templates';
 import {
   CONSOLE_COOKIE,
   CONSOLE_SESSION_TTL_MS,
@@ -127,10 +138,42 @@ export async function getConsoleThread(tenantId: string, conversationId: string)
 }
 
 export async function sendConsoleMessage(tenantId: string, input: ConsoleSendInput): Promise<ConsoleSendResult> {
-  return sendFromConsole(tenantId, input, { repo: repo(), send: sendViaMetaCloud, nowMs: Date.now() });
+  return sendFromConsole(tenantId, input, {
+    repo: repo(),
+    send: sendViaMetaCloud,
+    templates: getMetaTemplateService(),
+    nowMs: Date.now(),
+  });
 }
 
 /** Reloj de la petición. Fuera de los componentes para que el render sea puro. */
 export function consoleNowMs(): number {
   return Date.now();
+}
+
+// ── Plantillas (F6) ──────────────────────────────────────────────────────────
+
+const templateDeps = () => ({ repo: repo(), templates: getMetaTemplateService() });
+
+export async function listConsoleTemplates(tenantId: string, fresh: boolean): Promise<TenantTemplatesResult> {
+  return listTenantTemplates(tenantId, { fresh }, templateDeps());
+}
+
+export async function getComposerTemplates(tenantId: string, connectionId: string): Promise<ComposerTemplatesResult> {
+  return composerTemplatesFor(tenantId, connectionId, templateDeps());
+}
+
+export async function getConsoleTemplateStatus(
+  tenantId: string,
+  name: string,
+  language: string,
+): Promise<TemplateStatusResult> {
+  return tenantTemplateStatus(tenantId, name, language, templateDeps());
+}
+
+export async function createConsoleTemplate(
+  access: { tenantId: string; role: string },
+  draft: TemplateDraft,
+): Promise<CreateTemplateResult> {
+  return createTenantTemplate(access, draft, templateDeps());
 }

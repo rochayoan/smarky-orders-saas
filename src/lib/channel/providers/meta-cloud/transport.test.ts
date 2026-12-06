@@ -166,3 +166,22 @@ describe('transporte Meta — ¿salió o no?', () => {
     expect(JSON.stringify(r)).not.toContain(TOKEN);
   });
 });
+
+describe('transporte Meta — plantillas con texto final (F6)', () => {
+  it('el `preview` NUNCA se envía a Meta: el mensaje lo arma la plantilla aprobada', () => {
+    const cuerpo = buildMetaMessageBody({
+      kind: 'template',
+      to: '5491100000001',
+      name: 'pedido_listo',
+      language: 'es',
+      components: [{ type: 'body', parameters: [{ type: 'text', text: 'Ana' }] }],
+      preview: 'Hola Ana — texto inventado',
+    });
+    expect(JSON.stringify(cuerpo)).not.toContain('texto inventado');
+    expect(cuerpo.template).toEqual({
+      name: 'pedido_listo',
+      language: { code: 'es' },
+      components: [{ type: 'body', parameters: [{ type: 'text', text: 'Ana' }] }],
+    });
+  });
+});

@@ -112,3 +112,27 @@ describe('repositorio de la consola — aislamiento por tenant', () => {
     await expect(createConsoleRepository(db).listConversations(T_A)).rejects.toBeInstanceOf(ConsoleRepositoryError);
   });
 });
+
+describe('repositorio de la consola — conexiones Meta (F6)', () => {
+  it('solo las del tenant, de Meta, conectadas y con WABA', async () => {
+    const t = tablasBase();
+    t.whatsapp_connections.push(
+      { id: 'c0000000-0000-4000-8000-0000000000k1', tenant_id: T_A, provider: 'kapso', status: 'connected', waba_id: '1', credential_ref: null },
+      { id: 'c0000000-0000-4000-8000-0000000000p1', tenant_id: T_A, provider: 'meta_cloud', status: 'pending', waba_id: '2', credential_ref: null },
+      { id: 'c0000000-0000-4000-8000-0000000000n1', tenant_id: T_A, provider: 'meta_cloud', status: 'connected', waba_id: null, credential_ref: null },
+    );
+    const { db, consultas } = createFakeDb(t);
+    const r = await createConsoleRepository(db).listMetaConnections(T_A);
+    expect(r).toEqual([
+      { id: 'c0000000-0000-4000-8000-00000000000a', wabaId: '102030405060', credentialRef: 'env:META_SYSTEM_USER_TOKEN', displayPhoneNumber: '+591 7000 0001' },
+    ]);
+    expect(consultas[0].eq).toContainEqual(['tenant_id', T_A]);
+    expect(consultas[0].eq).toContainEqual(['provider', 'meta_cloud']);
+  });
+
+  it('tenant inválido no consulta', async () => {
+    const { db, consultas } = createFakeDb(tablasBase());
+    expect(await createConsoleRepository(db).listMetaConnections('x')).toEqual([]);
+    expect(consultas).toHaveLength(0);
+  });
+});

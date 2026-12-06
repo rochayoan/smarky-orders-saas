@@ -155,3 +155,26 @@ describe('createRpcOutboundStore', () => {
     }
   });
 });
+
+describe('createRpcOutboundStore — texto final de plantillas (F6)', () => {
+  it('el `preview` va a `p_body` para el historial, pero no al payload', async () => {
+    const { client, llamadas } = cliente({ data: { outcome: 'window_closed' }, error: null });
+    const message = {
+      kind: 'template' as const,
+      to: '5491100000001',
+      name: 'pedido_listo',
+      language: 'es',
+      components: [{ type: 'body' }],
+      preview: 'Hola Ana, tu pedido está listo.',
+    };
+    await createRpcOutboundStore(client).beginOutbound({
+      tenantId: TENANT_A,
+      connectionId: CONN_A.id,
+      provider: 'meta_cloud',
+      clientRequestId: REQ_ID,
+      message,
+    });
+    expect(llamadas[0].args.p_body).toBe('Hola Ana, tu pedido está listo.');
+    expect(JSON.stringify(llamadas[0].args.p_payload)).not.toContain('Hola Ana');
+  });
+});

@@ -55,6 +55,11 @@ export function validateOutboundMessage(message: OutboundMessage): OutboundValid
         return { ok: false, reason: 'template_components_too_large' };
       }
     }
+    if (message.preview !== undefined) {
+      if (typeof message.preview !== 'string' || message.preview.trim() === '' || message.preview.length > MAX_TEXT_BODY_LENGTH) {
+        return { ok: false, reason: 'invalid_template_preview' };
+      }
+    }
     return { ok: true };
   }
 

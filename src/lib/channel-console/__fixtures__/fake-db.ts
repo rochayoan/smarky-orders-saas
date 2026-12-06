@@ -102,7 +102,13 @@ export function mensajeFila(over: Fila): Fila {
   };
 }
 
-export type Tablas = Record<'tenants' | 'memberships' | 'whatsapp_conversations' | 'whatsapp_messages', Fila[]>;
+export type Tablas = Record<
+  'tenants' | 'memberships' | 'whatsapp_connections' | 'whatsapp_conversations' | 'whatsapp_messages',
+  Fila[]
+>;
+
+export const WABA_A = '102030405060';
+export const WABA_B = '999888777666';
 
 export function tablasBase(): Tablas {
   return {
@@ -113,6 +119,10 @@ export function tablasBase(): Tablas {
     memberships: [
       { user_id: U_1, tenant_id: T_A, role: 'owner' },
       { user_id: U_2, tenant_id: T_B, role: 'staff' },
+    ],
+    whatsapp_connections: [
+      { id: CONN_A, tenant_id: T_A, provider: 'meta_cloud', status: 'connected', waba_id: WABA_A, credential_ref: 'env:META_SYSTEM_USER_TOKEN', display_phone_number: '+591 7000 0001' },
+      { id: CONN_B, tenant_id: T_B, provider: 'meta_cloud', status: 'connected', waba_id: WABA_B, credential_ref: 'env:META_SYSTEM_USER_TOKEN', display_phone_number: '+591 7000 0002' },
     ],
     whatsapp_conversations: [
       {

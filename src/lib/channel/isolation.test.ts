@@ -87,17 +87,28 @@ describe('aislamiento del módulo de canal', () => {
     }
   });
 
-  it('solo el transporte de Meta recibe un fetch, y con host fijo y sin redirecciones', () => {
+  it('solo los dos adaptadores HTTP de Meta reciben un fetch, con host fijo y sin redirecciones', () => {
     const TRANSPORTE = join('providers', 'meta-cloud', 'transport.ts');
+    const PLANTILLAS = join('providers', 'meta-cloud', 'templates-api.ts');
     const conFetch = PRODUCCION.filter(
       (f) => !f.includes('__fixtures__') && /\bfetch\s*:\s*typeof fetch\b/.test(codigo(f)),
     ).map((f) => relative(DIR, f));
-    expect(conFetch).toEqual([TRANSPORTE]);
+    expect(conFetch.sort()).toEqual([PLANTILLAS, TRANSPORTE].sort());
 
     const t = codigo(join(DIR, TRANSPORTE));
     expect(t).toContain("redirect: 'error'");
     expect(t).toContain('if (!isGraphBaseUrl(options.graphBaseUrl)) throw');
     expect(t).toContain('`${graphBaseUrl}/${phoneNumberId}/messages`');
+
+    const p = codigo(join(DIR, PLANTILLAS));
+    expect(p).toContain("redirect: 'error'");
+    expect(p).toContain('if (!isGraphBaseUrl(options.graphBaseUrl)) throw');
+    // Plantillas SOLO a través de la WABA: ni `/{template_id}` ni la URL
+    // `paging.next` que devuelve el servidor.
+    const urls = [...p.matchAll(/`\$\{graphBaseUrl\}\/([^`]*)`/g)].map((m) => m[1]);
+    expect(urls.length).toBeGreaterThan(0);
+    for (const u of urls) expect(u.startsWith('${wabaId}/message_templates'), u).toBe(true);
+    expect(p).not.toMatch(/peticion\(\s*(paging|json)\b/);
   });
 
   it('nada del canal resuelve credenciales fuera de credentials.ts', () => {

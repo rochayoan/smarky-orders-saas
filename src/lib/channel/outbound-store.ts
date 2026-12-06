@@ -140,7 +140,7 @@ export function createRpcOutboundStore(client: ChannelRpcClient): OutboundStore 
         p_client_request_id: input.clientRequestId,
         p_contact_wa_id: m.to,
         p_message_type: m.kind,
-        p_body: m.kind === 'text' ? m.body : null,
+        p_body: m.kind === 'text' ? m.body : (m.preview ?? null),
         p_template_name: m.kind === 'template' ? m.name : null,
         p_template_language: m.kind === 'template' ? m.language : null,
         p_payload: outboundPayload(m),

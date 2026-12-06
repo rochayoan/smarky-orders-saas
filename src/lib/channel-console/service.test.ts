@@ -14,6 +14,7 @@ import {
   tablasBase,
   type Tablas,
 } from './__fixtures__/fake-db';
+import { createFakeTemplateService } from './__fixtures__/fake-templates';
 
 const REQ = 'f0000000-0000-4000-8000-000000000001';
 const OK: SendMessageOutcome = { ok: true, messageId: 'm', providerMessageId: 'wamid.N', status: 'sent', reused: false };
@@ -22,8 +23,9 @@ function preparar(mutar?: (t: Tablas) => void, outcome: SendMessageOutcome = OK)
   const t = tablasBase();
   mutar?.(t);
   const send = vi.fn<(r: SendMessageRequest) => Promise<SendMessageOutcome>>(async () => outcome);
-  const deps = { repo: createConsoleRepository(createFakeDb(t).db), send, nowMs: NOW };
-  return { send, deps };
+  const plantillas = createFakeTemplateService();
+  const deps = { repo: createConsoleRepository(createFakeDb(t).db), send, templates: plantillas.svc, nowMs: NOW };
+  return { send, deps, plantillas };
 }
 
 const input = (over: Partial<ConsoleSendInput> = {}): ConsoleSendInput => ({
@@ -71,14 +73,21 @@ describe('envío desde la consola', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('plantilla: nombre e idioma recortados', async () => {
+  it('plantilla aprobada: componentes de su definición y texto final para el historial', async () => {
     const { send, deps } = preparar();
-    await sendFromConsole(T_A, input({ kind: 'template', templateName: ' bienvenida ', templateLanguage: ' es ' }), deps);
+    const r = await sendFromConsole(
+      T_A,
+      input({ kind: 'template', templateName: ' pedido_listo ', templateLanguage: ' es ', templateParams: { 'body:1': 'Ana', 'body:2': 'A12' } }),
+      deps,
+    );
+    expect(r.ok).toBe(true);
     expect(send.mock.calls[0][0].message).toEqual({
       kind: 'template',
       to: '59170000001',
-      name: 'bienvenida',
+      name: 'pedido_listo',
       language: 'es',
+      components: [{ type: 'body', parameters: [{ type: 'text', text: 'Ana' }, { type: 'text', text: 'A12' }] }],
+      preview: 'Hola Ana, tu pedido A12 está listo.',
     });
   });
 
@@ -131,5 +140,75 @@ describe('envío desde la consola', () => {
       const { deps } = preparar(undefined, o);
       expect(await sendFromConsole(T_A, input(), deps)).toMatchObject({ ok: false, ...esperado });
     }
+  });
+});
+
+describe('envío de plantillas desde la consola (F6)', () => {
+  const plantilla = (over: Partial<ConsoleSendInput> = {}) =>
+    input({
+      kind: 'template',
+      templateName: 'pedido_listo',
+      templateLanguage: 'es',
+      templateParams: { 'body:1': 'Ana', 'body:2': 'A12' },
+      ...over,
+    });
+
+  it('la plantilla se busca en la WABA de la conexión DE LA CONVERSACIÓN', async () => {
+    const { deps, plantillas } = preparar();
+    await sendFromConsole(T_A, plantilla(), deps);
+    expect(plantillas.cuentas).toEqual([{ tenantId: T_A, wabaId: '102030405060', credentialRef: 'env:META_SYSTEM_USER_TOKEN' }]);
+  });
+
+  it('variables inválidas: error por variable y no se envía nada', async () => {
+    const { send, deps } = preparar();
+    const r = await sendFromConsole(T_A, plantilla({ templateParams: { 'body:1': 'Ana\nB', 'body:7': 'x' } }), deps);
+    expect(r).toEqual({
+      ok: false,
+      reason: 'invalid_variables',
+      errors: [
+        { key: 'body:7', code: 'unexpected' },
+        { key: 'body:1', code: 'no_line_breaks' },
+        { key: 'body:2', code: 'required' },
+      ],
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('inexistente, no aprobada o no soportada: no se envía', async () => {
+    const { send, deps } = preparar();
+    expect(await sendFromConsole(T_A, plantilla({ templateName: 'no_existe' }), deps)).toEqual({ ok: false, reason: 'template_not_found' });
+    expect(await sendFromConsole(T_A, plantilla({ templateName: 'promo_semana' }), deps)).toEqual({
+      ok: false,
+      reason: 'template_not_approved',
+      detail: 'PENDING',
+    });
+    expect(await sendFromConsole(T_A, plantilla({ templateName: 'con_imagen' }), deps)).toEqual({
+      ok: false,
+      reason: 'template_unsupported',
+      detail: 'unsupported_header_image',
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('sin conexión Meta conectada para la conversación → canal no disponible', async () => {
+    const { send, deps, plantillas } = preparar((t) => {
+      t.whatsapp_connections[0].status = 'disconnected';
+    });
+    expect(await sendFromConsole(T_A, plantilla(), deps)).toMatchObject({ ok: false, reason: 'connection_unavailable' });
+    expect(plantillas.cuentas).toHaveLength(0);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('la entrega desconocida se exige ANTES de consultar a Meta', async () => {
+    const { deps, plantillas } = preparar(conPendiente(5 * 60_000));
+    expect(await sendFromConsole(T_A, plantilla(), deps)).toMatchObject({ reason: 'needs_acknowledgment' });
+    expect(plantillas.cuentas).toHaveLength(0);
+  });
+
+  it('nombre o idioma con formato inválido y demasiadas variables → petición inválida', async () => {
+    const { deps } = preparar();
+    expect(await sendFromConsole(T_A, plantilla({ templateName: '../x' }), deps)).toMatchObject({ reason: 'invalid_request' });
+    const muchas = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`body:${i + 1}`, 'x']));
+    expect(await sendFromConsole(T_A, plantilla({ templateParams: muchas }), deps)).toMatchObject({ reason: 'invalid_request', detail: 'too_many_params' });
   });
 });

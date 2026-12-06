@@ -55,3 +55,13 @@ describe('validateOutboundMessage', () => {
     expect(validateOutboundMessage(m as never)).toEqual({ ok: false, reason });
   });
 });
+
+describe('validateOutboundMessage — preview de plantilla (F6)', () => {
+  const base = { kind: 'template' as const, to: '5491100000001', name: 'pedido_listo', language: 'es' };
+  it('opcional; si viene, no vacío y dentro del límite', () => {
+    expect(validateOutboundMessage(base)).toEqual({ ok: true });
+    expect(validateOutboundMessage({ ...base, preview: 'Hola.' })).toEqual({ ok: true });
+    expect(validateOutboundMessage({ ...base, preview: '  ' })).toEqual({ ok: false, reason: 'invalid_template_preview' });
+    expect(validateOutboundMessage({ ...base, preview: 'x'.repeat(4097) })).toEqual({ ok: false, reason: 'invalid_template_preview' });
+  });
+});

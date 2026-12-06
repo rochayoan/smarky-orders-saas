@@ -103,6 +103,12 @@ export type OutboundMessage =
       readonly language: string;
       /** Componentes con variables, en el formato de la Graph API. */
       readonly components?: readonly Readonly<Record<string, unknown>>[];
+      /**
+       * Texto final ya sustituido, SOLO para el historial (`whatsapp_messages.body`).
+       * Nunca se envía al proveedor: lo que llega al cliente lo arma Meta con
+       * la plantilla aprobada y los componentes.
+       */
+      readonly preview?: string;
     };
 
 /** Todo lo que un envío necesita, y nada que pueda caer a un valor del entorno. */

@@ -61,7 +61,16 @@ export interface Membership {
   readonly role: string;
 }
 
+export interface MetaConnection {
+  readonly id: string;
+  readonly wabaId: string;
+  readonly credentialRef: string | null;
+  readonly displayPhoneNumber: string | null;
+}
+
 export interface ConsoleRepository {
+  /** Conexiones Meta CONECTADAS y con WABA del tenant. */
+  listMetaConnections(tenantId: string): Promise<MetaConnection[]>;
   findMembership(userId: string, tenantId: string): Promise<{ role: string; tenantStatus: string } | null>;
   listMemberships(userId: string): Promise<Membership[]>;
   listConversations(tenantId: string): Promise<ConversationSummary[]>;
@@ -137,6 +146,25 @@ function conversacion(f: Fila, tenantId: string, ultimo: ConsoleMessageRow | nul
 
 export function createConsoleRepository(db: ConsoleDb): ConsoleRepository {
   return {
+    async listMetaConnections(tenantId) {
+      if (!UUID.test(tenantId)) return [];
+      const filas_ = await filas(
+        db
+          .from('whatsapp_connections')
+          .select('id, tenant_id, provider, status, waba_id, credential_ref, display_phone_number')
+          .eq('tenant_id', tenantId)
+          .eq('provider', 'meta_cloud')
+          .limit(20),
+      );
+      return filas_.flatMap((f) => {
+        const id = str(f.id);
+        const waba = str(f.waba_id);
+        // Defensa en profundidad: se re-comprueba todo lo que se filtró.
+        if (f.tenant_id !== tenantId || f.provider !== 'meta_cloud' || f.status !== 'connected' || !id || !waba) return [];
+        return [{ id, wabaId: waba, credentialRef: str(f.credential_ref), displayPhoneNumber: str(f.display_phone_number) }];
+      });
+    },
+
     async findMembership(userId, tenantId) {
       if (!UUID.test(userId) || !UUID.test(tenantId)) return null;
       const m = await filas(

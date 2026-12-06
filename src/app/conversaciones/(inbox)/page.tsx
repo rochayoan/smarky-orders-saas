@@ -3,6 +3,7 @@ import { notFound, redirect } from 'next/navigation';
 import { ConsoleRepositoryError } from '@/lib/channel-console/repository';
 import {
   consoleNowMs,
+  getComposerTemplates,
   getConsoleAccess,
   getConsoleConfig,
   getConsoleThread,
@@ -22,7 +23,11 @@ async function cargar(tenantId: string, conversationId: string | null) {
       listConsoleConversations(tenantId),
       conversationId ? getConsoleThread(tenantId, conversationId) : Promise.resolve(null),
     ]);
-    return { ok: true as const, conversations, thread };
+    // Plantillas aprobadas de la WABA de ESTA conversación (caché de 60 s).
+    const templates = thread
+      ? await getComposerTemplates(tenantId, thread.conversation.connectionId).catch(() => ({ ok: false as const, reason: 'unavailable' }))
+      : ({ ok: false as const, reason: 'no_connection' });
+    return { ok: true as const, conversations, thread, templates };
   } catch (error) {
     if (error instanceof ConsoleRepositoryError) return { ok: false as const };
     throw error;
@@ -65,7 +70,12 @@ export default async function ConversationsPage({
         </div>
         <div className={pedido ? '' : 'hidden lg:block'}>
           {datos.thread ? (
-            <ConversationThread key={datos.thread.conversation.id} thread={datos.thread} nowMs={nowMs} />
+            <ConversationThread
+              key={datos.thread.conversation.id}
+              thread={datos.thread}
+              nowMs={nowMs}
+              templates={datos.templates}
+            />
           ) : (
             <div className="grid min-h-[50vh] place-items-center rounded-xl border border-dashed border-black/10 px-4 text-center text-sm text-zinc-500 dark:border-white/15">
               {pedido ? 'Esta conversación no existe.' : 'Elige una conversación para ver el historial.'}

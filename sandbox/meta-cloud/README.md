@@ -182,6 +182,38 @@ Comportamiento:
 
 La página se actualiza sola cada 10 s mientras la pestaña está visible.
 
+### 7. Plantillas (F6)
+
+`https://<deployment-del-sandbox>/conversaciones/plantillas`.
+
+- La WABA es la de la conexión Meta **conectada** del tenant
+  (`whatsapp_connections.waba_id`). Sin ella: «no tiene un número conectado».
+- El token (`META_SYSTEM_USER_TOKEN`) necesita `whatsapp_business_management`
+  para listar y crear, además de `whatsapp_business_messaging` para enviar.
+- Crear: solo un usuario con membresía `owner`. La plantilla queda «En
+  revisión» hasta que Meta la apruebe; «Consultar estado» pregunta a Meta en
+  ese momento.
+- En una conversación, con la ventana cerrada, «Plantilla» muestra solo las
+  **aprobadas**; cada variable tiene su campo y una vista previa.
+
+| Situación | Resultado |
+|---|---|
+| Variable vacía, con salto de línea o sobrante | No se envía; se marca la variable |
+| Plantilla pausada o rechazada desde que se cargó la página | «Ya no está aprobada»; no se envía |
+| Timeout al crear | «Puede haberse creado»: actualizar la lista antes de repetir |
+| Meta rechaza la creación | Se muestra el mensaje de Meta (p. ej. nombre duplicado) |
+
+Postflight de un envío de plantilla (solo lectura, en el sandbox):
+
+```sql
+select m.status, m.template_name, m.template_language, m.body is not null as tiene_texto,
+       m.provider_message_id is not null as tiene_wamid, m.created_at
+  from public.whatsapp_messages m
+ where m.direction = 'outbound' and m.message_type = 'template'
+ order by m.created_at desc
+ limit 20;
+```
+
 ## Credenciales: qué va dónde
 
 | Dato | Dónde vive | Por qué |
