@@ -83,3 +83,15 @@ describe('aislamiento de la consola', () => {
     expect(repo.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/payload/);
   });
 });
+
+describe('cabeceras de seguridad de la consola', () => {
+  it('next.config prohíbe enmarcarla y no filtra su URL', async () => {
+    const { default: config } = await import('../../../next.config');
+    const reglas = (await config.headers?.()) ?? [];
+    const consola = reglas.find((r) => r.source === '/conversaciones/:path*');
+    const h = Object.fromEntries((consola?.headers ?? []).map((x) => [x.key, x.value]));
+    expect(h['X-Frame-Options']).toBe('DENY');
+    expect(h['Content-Security-Policy']).toContain("frame-ancestors 'none'");
+    expect(h['Referrer-Policy']).toBe('no-referrer');
+  });
+});

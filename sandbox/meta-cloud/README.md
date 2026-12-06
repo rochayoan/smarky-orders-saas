@@ -5,8 +5,9 @@ Cloud API: enviar, recibir, ver conversaciones y gestionar plantillas. Plan
 completo en
 [`docs/SAAS_MIGRATION_PLAN.md`](../../docs/SAAS_MIGRATION_PLAN.md#pista-meta-cloud-api--app-review).
 
-> **Nada de este directorio toca Production.** Otro proyecto de Supabase, otro
-> proyecto de Vercel, otro número de WhatsApp, otra numeración de migraciones.
+> **Nada de este directorio toca Production.** Otro proyecto de Supabase, otra
+> aplicación en Dokploy, otro número de WhatsApp, otra numeración de migraciones.
+> Procedimiento paso a paso: [`DEPLOY.md`](./DEPLOY.md).
 
 ## Qué hay aquí
 
@@ -42,7 +43,7 @@ reutilizadas siguen siendo idénticas a las de Production.
 ## Puesta en marcha (manual, cuando se apruebe ejecutarla)
 
 > Estos pasos **no** se han ejecutado. Requieren crear recursos nuevos en
-> Supabase, Vercel y Meta.
+> Supabase, Dokploy y Meta. Orden y comandos exactos: [`DEPLOY.md`](./DEPLOY.md).
 
 ### 1. Supabase: proyecto nuevo, nunca el de Production
 
@@ -67,9 +68,12 @@ Antes de `db push`, comprueba que
    devolver `0`.
 4. Aplica la copia en el SQL Editor **del proyecto sandbox** y bórrala después.
 
-### 3. Vercel: proyecto aparte, mismo repositorio
+### 3. Dokploy: aplicación aparte, mismo repositorio
 
-Variables, **solo** en ese proyecto y **solo** como server-side:
+Procedimiento completo (Nixpacks, Node 22, dominio y HTTPS, una réplica) en
+[`DEPLOY.md`](./DEPLOY.md#4-dokploy). Variables, resumen:
+
+**Solo** en esa aplicación:
 
 | Variable | Valor |
 |---|---|
